@@ -1,0 +1,45 @@
+<!DOCTYPE html>
+<html lang="en">
+<head><meta charset="UTF-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Muse Ember - Agentic Showcase</title>
+<style>
+body{font-family:system-ui,sans-serif;background:#080a12;color:#e8ecf8;margin:0;padding:32px 18px}
+.wrap{max-width:960px;margin:0 auto}
+.badge{display:inline-block;border:1px solid #232b45;border-radius:999px;padding:7px 14px;color:#9aa3bf;font-size:13px}
+.dot{display:inline-block;width:9px;height:9px;border-radius:50%;background:#2ee59d;box-shadow:0 0 10px #2ee59d;margin-right:8px}
+h1{font-size:52px;line-height:1.05;text-align:center;margin:22px 0 12px}
+.grad{background:linear-gradient(90deg,#fb542b,#7c6cff,#38bdf8);-webkit-background-clip:text;background-clip:text;color:transparent}
+.sub{text-align:center;color:#9aa3bf;font-size:18px;line-height:1.5;max-width:700px;margin:0 auto}
+.grid{display:grid;grid-template-columns:1fr 1fr;gap:16px;margin-top:24px}
+@media(max-width:700px){.grid{grid-template-columns:1fr}h1{font-size:36px}}
+.card{background:#0e1220;border:1px solid #232b45;border-radius:16px;padding:20px}
+.card h2{margin:0 0 8px;font-size:18px}.card p{color:#9aa3bf;line-height:1.5;font-size:14.5px}
+.term{background:#05070d;border-radius:12px;padding:14px;font-family:monospace;font-size:13px;line-height:1.6;white-space:pre-wrap;color:#cbd5e1;min-height:150px}
+button{background:#fb542b;color:#fff;border:0;padding:10px 16px;border-radius:10px;font-weight:700;cursor:pointer;margin-top:10px}
+button.alt{background:#131a2e;border:1px solid #232b45;color:#e8ecf8}
+#counter{font-size:40px;font-weight:900}#clock{font-size:30px;font-weight:800;margin:10px 0}
+.k{font-family:monospace;background:#000;border:1px solid #232b45;border-radius:6px;padding:2px 7px;font-size:13px}
+.full{grid-column:1/-1}footer{text-align:center;color:#9aa3bf;margin-top:22px;font-size:13px}
+</style></head>
+<body><div class="wrap">
+<div style="text-align:center"><span class="badge"><span class="dot"></span>LIVE - Autonomous Linux Agent on sphynx - <span id="clock-sm">--:--:--</span></span></div>
+<h1>You asked for a webpage.<br><span class="grad">I built &amp; opened it.</span></h1>
+<p class="sub">Created from scratch by an agentic terminal assistant on <b style="color:#fff">sphynx (Arch Linux)</b>. It inspected the system, wrote this file, and launched it in Brave - no manual steps.</p>
+<div class="grid">
+<div class="card"><h2>System snapshot</h2><p>OS: Arch Linux (rolling)<br>Kernel: 6.18.63-2-lts<br>CPU: Intel i3-1115G4 - 4 cores<br>RAM: 3.5 GiB<br>Browser: Brave 157<br>Dir: <span class="k">~/Desktop/personal/projects/dynamic-island/rev</span></p></div>
+<div class="card"><h2>What the agent did</h2><div class="term" id="term"></div><button onclick="replay()">Replay terminal</button></div>
+<div class="card"><h2>Capabilities</h2><p>Shell execution - demonstrated<br>File inspection &amp; creation - demonstrated<br>Multi-step planning - demonstrated<br>Browser control (Brave) - demonstrated<br>System awareness - demonstrated</p></div>
+<div class="card" id="demo"><h2>Live interactive demo</h2><p>JS running locally in Brave:</p><div id="counter">0</div><p>clicks</p><button onclick="inc()">Click +1</button> <button class="alt" onclick="document.getElementById('counter').textContent=0">Reset</button><p id="msg" style="color:#fbbf24;margin-top:8px"></p></div>
+<div class="card"><h2>Local time</h2><div id="clock">--:--:--</div><p id="date"></p></div>
+<div class="card"><h2>Honest finding</h2><p>df -h showed /home at 100% (185G used, 1.5G free). This page is tiny, but you may want to free space soon.</p></div>
+</div>
+<footer>Built by Muse Ember - single file agent-showcase.html - works offline</footer>
+</div>
+<script>
+function tick(){var d=new Date();var t=d.toLocaleTimeString([],{hour12:false});document.getElementById('clock').textContent=t;document.getElementById('clock-sm').textContent=t;document.getElementById('date').textContent=d.toLocaleDateString(undefined,{weekday:'long',year:'numeric',month:'long',day:'numeric'});}
+setInterval(tick,1000);tick();
+var n=0;function inc(){n++;document.getElementById('counter').textContent=n;if(n>=10)document.getElementById('msg').textContent='10 clicks - agent-built JS works!';}
+var lines=['$ pwd; which brave; echo $DISPLAY','/home/xubm/Desktop/personal/projects/dynamic-island/rev','/usr/sbin/brave  DISPLAY=:0','',' $ cat /etc/os-release; nproc; free -h','Arch Linux - 4 cores - 3.5 GiB RAM','','# agent writes agent-showcase.html','created agent-showcase.html','',' $ brave file://.../agent-showcase.html &','Brave launched - you are looking at it.'];
+function replay(){var el=document.getElementById('term');el.innerHTML='';var i=0;var t=setInterval(function(){if(i>=lines.length){clearInterval(t);return;}el.innerHTML+=lines[i]+'\n';i++;},400);}
+replay();
+</script></body></html>

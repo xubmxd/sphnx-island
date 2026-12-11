@@ -1,0 +1,407 @@
+# island-shell
+
+Rust Wayland layer-shell "dynamic island" for Hyprland. Immediate-mode rendering
+with tiny-skia into one 1000x680 logical surface (`SURF_W`/`SURF_H` in
+`src/island.rs`), scaled by `gfx::gscale()`.
+
+## Motion contract (do not regress)
+
+The animation is a direct port of the user's quickshell config
+(`~/.config/quickshell/shell.qml` and `components/*.qml`). That config is the
+source of truth. If it changes, re-read it and update this file; do not invent
+new timings.
+
+Exact reference values:
+
+| Element | Timing | Easing |
+|---|---|---|
+| Island width, height, radius | 400 ms | `OutQuint` |
+| Content opacity | 400 ms | `OutQuint` |
+| Content scale | 400 ms | `OutQuint` |
+| Toggle knob / slider fill | 150 ms | `OutCubic` |
+| OSD bar | 150 ms | `OutQuad` |
+| Power item selection | 200 ms | `OutQuint` |
+| Dashboard view fade | 230 ms | `OutCubic` |
+| Scroll | 200 ms | `OutQuint` |
+
+Content scale: `0.45 -> 1.0` when a state becomes active, `1.0 -> 0.45` when it
+leaves, about the island center (`transformOrigin: Item.Center`).
+`St::OmniExpanded` is the exception: `0.92 -> 1.0` from the island's **top**
+edge (`transformOrigin: Item.Top`).
+
+### Where it lives
+
+- `src/motion.rs` — `Tween { from, to, t, dur, ease }` and the easings.
+  `Tween::set()` mimics a QML `Behavior`: when the target changes it restarts
+  from the *current* value and runs the full duration again. `jump()` is
+  instant. There are no springs in this project.
+- `src/island.rs`
+  - `w`, `h`, `r` are `Tween::new(..., 0.4, out_quint)`.
+  - `set_state()` captures the currently visible content into the outgoing
+    slot and starts a new 400 ms cross-fade. Rapid A->B->A reversals resume
+    from the current opacity/scale (`out_a0/out_s0/in_a0/in_s0`).
+  - `content_anim()` = incoming `(alpha, scale)`, `outgoing_anim()` =
+    outgoing `(alpha, scale)`.
+  - `draw_content_pair()` renders **both** states during the fade, ordered by
+    `z_rank()` so the QML sibling stacking is preserved.
+  - Content is laid out in the **animating** island rect (`anchors.fill:
+    parent`), never in the destination size.
+- `src/gfx.rs` — `set_content_scale(scale, cx, cy)` / `reset_content_scale()`
+  apply a global scale-about-a-point to every shape (`tf()`) and to text
+  (`draw_text()` re-rasterizes at the scaled size). This is what makes the
+  0.45 -> 1.0 content scale crisp without an offscreen buffer.
+
+### Invariants
+
+- Never replace the island tweens with springs, lerp, or exponential
+  smoothing. OutQuint has no overshoot and a long tail; that is the look.
+- Never change a duration/easing without checking the quickshell reference.
+- Content must keep being laid out in the animating rect. Laying it out at the
+  target size causes a visible reflow/pop.
+- Keep the cross-fade: outgoing content fades to 0 and scales back to its base
+  while incoming fades in and scales up. Drawing only the incoming state
+  leaves the island empty for most of the 400 ms.
+- Any new state must be added to `base_scale()` (0.45 unless it is a top-origin
+  panel) and `z_rank()`.
+- `set_content_scale()` must be followed by `reset_content_scale()` before the
+  island mask is built, the timer bubble is drawn, or the background is drawn.
+  A leaked scale silently scales the clip mask.
+- Every animated value must be advanced in `step()`, retargeted in
+  `retarget()`, and included in `animating()`. Missing it in `animating()`
+  freezes the redraw loop mid-transition.
+- `main.rs` calls `gfx::set_snap(!island.morphing())`. `draw_text()` also
+  disables glyph snapping internally whenever content scale != 1.
+
+### Verifying animation changes
+
+1. `cargo test` (motion tests cover endpoints, retargeting, OutQuint shape).
+2. `cargo build --release`.
+3. For visual checks, temporarily add a `#[cfg(test)]` module in
+   `src/island.rs` that builds a `Ctx` (`Fonts::load`, `Theme::new`,
+   `Dash::new`, `Launcher::new`, `TimerModel::new`, empty notifications/music),
+   calls `retarget()` + `step(1.0/60.0)` + `render()` per frame, and saves
+   `Pixmap::save_png()` frames. Remove the module afterwards.
+
+## Working on this repo
+
+- `cargo test` and `cargo build --release` must pass.
+- The app is a live Wayland client. Do not kill a running `island-shell`
+  without asking; it is usually started manually from `target/release`.
+- Pre-existing warnings: unused `viewport` field (`main.rs`) and `tH` naming in
+  `slider()` (`island.rs`).
+
+## Wallpaper thumbnails: memory (do not regress)
+
+Browsing wallpapers used to peak around 110 MB RSS because every 4K image was fully decoded.
+`wallpaper.rs::decode_thumb()` now decodes thumbnail-sized data only:
+JPEG via `jpeg_decoder` DCT scaling, PNG streamed row by row with a box filter, other formats
+via the generic decoder. The format is sniffed from the header (JPEGs named `.png` exist).
+`sys::tune_malloc()` (called first in `main`) sends big buffers to mmap, and
+`sys::malloc_trim()` runs after each decode and when the picker closes.
+
+## Calendar notes (stage 8)
+
+QML source of truth: `CalendarView.qml`, `CalendarNoteCard.qml`, `CalendarUpcomingCard.qml`,
+`CalendarNotesService.qml`, `TodoCheckRow.qml`, and the `omni-calendar` block in `shell.qml`.
+
+- `St::OmniCalendar` has a **transparent island** (no fill, no border). Three cards are drawn
+  inside it by `cal_ui.rs`: Today/Upcoming (300), calendar (324), note editor (300), 12 px gaps.
+  Width = 24 + 324 (+312 if the left card exists) (+312 while the note card is mounted).
+- Tweens (all in `Island`): `cal_off` and `cal_x` 400 ms OutQuint (island centre shift keeps the
+  calendar card on the screen centre; `cal_x` slides the calendar when the left card appears),
+  `note_reveal` 380 ms OutBack(0.45) opening / 180 ms InCubic closing (`out_back_045`,
+  `in_cubic` in `motion.rs`), `note_scroll_a` and `left_scroll_a` 200 ms OutQuint.
+- The note card's inner column scales from its left edge (`gfx::set_local_transform`, applied
+  before the content scale) while the card background only fades.
+- Content scale centre is the *animating island centre* (`x + w/2`), not the surface centre,
+  because the island shifts in calendar mode.
+- `notes.rs`: `~/.config/quickshell/calendar-notes.json` (same file/format as the QML shell),
+  loaded when the calendar opens, flushed on close / month change / day change, autosaved 400 ms
+  after an edit, dropped 700 ms after the calendar closes (RAM).
+- `editor.rs`: multi-line editor (word wrap, caret, selection, mouse + double/triple click,
+  Ctrl+A/C/X/V/Z/Y, word jumps, PageUp/Down, undo grouping). Clipboard goes through
+  `wl-copy` / `wl-paste` (internal fallback). There is no clipping in the renderer, so
+  lines and rows are only drawn when fully inside their viewport.
+- Hover washes use `hover_act` (updated from pointer motion); `Act::CalClose` is the × button,
+  the background `Act::ToggleCalendar` hit collapses the calendar, `Act::Noop` shields the side cards.
+
+## Lyrics pill (stage 9)
+
+QML source of truth: `LyricsService.qml`, `LyricsPill.qml`, island order / eviction in `shell.qml`.
+
+- `lyrics.rs` runs the external `~/.local/bin/lyricsmpris --pipe` (JSON lines: `status` and
+  `line`), exactly like the QML service, including the `pkill` of orphaned backends, the 400 ms
+  bounce filter and the 2 s restart after the backend exits. The shell does no networking.
+- Island order is clock, omni, music, **lyrics**, timer. `Sel::Lyrics` / `St::Lyrics` exist only
+  while a track plays and the backend `has || loading`; a 150 ms eviction timer drops it.
+  `restore_lyrics` mirrors `restoreLyricsAfterTrackChange`.
+- State size: 40 px high, radius 20, width `clamp(138 + text, 200, 1000)` (morphs 400 ms OutQuint).
+  Click / swipe behave like `music-compact` (click opens `MusicExpanded`; no hover expand).
+- Line change: old line slides up 22 px and fades, new line slides in from below:
+  y 260 ms OutCubic, opacity 220 ms OutCubic (`lyr_y`, `lyr_a`). The visualizer is never hidden: when paused
+  it shows the balanced paused pattern (`vis_mix`), like the omni strip.
+- `z_rank(St::Lyrics) = 7`, `base_scale` default 0.45.
+- Lyrics text is not assumed to be Latin: the pill goes through the same shaped/fallback path as
+  the rest of the UI (see "Non-Latin text" below), so Hindi/Japanese/Urdu lines render normally.
+
+## Non-Latin text (fallback + shaping)
+
+- `gfx::text_width` / `gfx::draw_text` handle every script; callers (including `ui.rs`) never branch.
+- A string is shaped when any char is not covered by the primary face or belongs to a complex
+  script (Hebrew, Arabic, Indic, Thai, Lao, Myanmar, Khmer, Hangul, Kana, Han, combining marks).
+  Shaping = unicode-bidi visual runs -> rustybuzz (HarfBuzz) with the run direction -> per-face
+  sub-runs -> ab_glyph rasterization of the shaped glyph ids/offsets, so Devanagari conjuncts,
+  Arabic joining and RTL order are correct. Everything Inter covers keeps the old char-by-char
+  ab_glyph path, so Latin metrics, kerning and cost are unchanged.
+- Every glyph is outlined at exactly the size it is drawn (`px * gscale() * content_scale`).
+  ab_glyph caches outlines per `(glyph id, scale, position)` and the regular face shares that
+  cache, so a face askable at 1:1 (`gscale == 1.0 && content_scale == 1.0`, i.e. every 100%-scale
+  text line) could pick up another face's 1:1 outline. On the 100%-scale lyrics pill this made the
+  Devanagari->Latin fallback glyphs (a gap character, punctuation) 2048/1762 too wide, so the
+  spacing around those words jumped. Do not reintroduce a "nicer" scale for shaped runs.
+- Fallback faces are the Regular Noto files in `FB_CANDIDATES` (Devanagari, Arabic/Urdu, Hebrew,
+  Thai, CJK, ...), found through a font-name index of the usual font dirs, loaded lazily on first
+  use and cached in one global. Only the FontVec bytes are kept (no copies); no bold CJK is loaded
+  (the 38 MB weights), so non-Latin text is always Regular via this path.
+
+## Tide-island UI (stage 11) — look only, motion untouched
+
+Source: `tide-island-ui-implementation-spec.md`. **Only typography, the expanded player layout and
+the visualizer were taken from Tide. All motion stays ours** (400 ms OutQuint morph, content
+cross-fade/scale): do not adopt the spec's 280 ms timings.
+
+- `src/ui.rs`: named text styles (size / weight / tracking) used for both measuring and drawing:
+  `TRACK_TITLE`/`WORKSPACE`/`LYRIC` 16 DemiBold -0.15, `ARTIST` 14 Medium, `TIMELINE` 12 Medium,
+  `CLOCK` 17 Bold -0.25, `OSD_VALUE` 20 Bold -0.35.
+- `gfx::Fonts` resolves Inter Display -> Inter -> variable Inter (wght 400/500/600/700 through
+  ab_glyph `variable-fonts`) -> DejaVu/Liberation/Noto. Missing Medium falls back to Regular, missing
+  DemiBold to Bold. `gfx::set_tracking()` adds letter spacing in `text_width`/`draw_text`.
+- Expanded player (`OmniExpanded` and `MusicExpanded`): 410 x 165, radius 32, 20 px inset;
+  60 px artwork (radius 10), 16 px gap, title/artist group, 32x22 visualizer, 6 px progress track
+  with 12 px labels, 28 px transport boxes 50 px apart. Icons are vector (rounded double-triangles),
+  press feedback scales to 0.8 over 100 ms (`ctl_scale` tweens, `Island::set_press`).
+- Visualizer (`draw_visualizer`): 5 bars, 3 px wide / 3 px gap, expanded 6..22 px, compact 5..16 px,
+  deterministic staggered sine phases, balanced paused pattern; `vis_mix` tween blends playing
+  (120 ms) and paused (260 ms).
+- Omni strip: groups 16 px apart, 14 px padding, 220 px minimum, track name capped at 180 px,
+  no divider lines. Idle clock is 140 px wide.
+
+## Album art (stage 11)
+
+- Art is loaded by `mpris::load_art()` in a short-lived thread: `file://` / absolute paths are read
+  directly, `http(s)` is fetched with external `curl` (fallback `wget`) into `$XDG_RUNTIME_DIR`, decoded
+  and the temp file removed. The shell has no TLS/HTTP stack.
+- Decoding goes through `thumb::decode_cover()` (shared with the wallpaper picker): JPEG DCT scaling,
+  streamed PNG, generic fallback, format sniffed from the header. **Never use `image::open` for
+  these files: it guesses the format from the extension and the downloaded temp file has none.**
+- One 128x128 pixmap (64 KB) is kept for the current track; it is dropped when the track changes.
+- Failures are logged to `/tmp/island-ipc.log` (`art: ...`).
+
+## System tray (stage 13)
+
+QML source of truth: `TrayBar.qml`, `TrayItem.qml`, `TrayMenu.qml`, tray block in `shell.qml`.
+
+- `tray.rs`: we own `org.kde.StatusNotifierWatcher` (fallback: mirror an existing watcher) and act
+  as host. One worker thread polls every item (GetAll, 1.5 s), resolves icons (`icons.rs`: theme
+  lookup, PNG, SVG via resvg without text support, IconPixmap ARGB) and sends changes only. Menus are
+  fetched on demand (`com.canonical.dbusmenu` GetLayout, whole tree). `nm-applet` is hidden (`HIDDEN_IDS`).
+- `tray_ui.rs`: 32 px bubbles right-to-left from the island's left edge (-10 px), 8 px apart, fill
+  color0, ring = icon accent (2.5 px; attention = color1, 3 px, red dot). Entrance 300 ms OutQuint
+  (fade + scale 0.5->1), tooltip 200 ms OutQuint, menu 180 ms OutQuint (fade + scale 0.95->1, origin top).
+  Bubbles follow the *animating* island rect; they are drawn after the island mask (never clipped).
+- Mouse: left = Activate (or menu when `ItemIsMenu`), middle = SecondaryActivate, right = menu
+  (ContextMenu when the app has no dbusmenu), wheel = Scroll. Menu rows 32 px, submenus expand inline.
+  While a menu is open the input region is the whole surface; any other click closes it.
+- Memory: icon pixmaps are 36x36 (5 KB) per item; menus only exist while open.
+
+## Opaque covers must use the content alpha (do not regress)
+
+Scrolled lists (notification center, Wi-Fi list, Bluetooth list) draw a header "cover" rectangle over
+rows that scrolled underneath. The cover must be `rgba(color0, a)` with the content alpha `a`, never
+`1.0`: during a state cross-fade the outgoing content is drawn *on top of* the incoming one
+(z_rank), and an opaque cover stays visible until the outgoing content is dropped, then pops off.
+
+## Wallpaper picker (stage 14)
+
+QML source of truth: `WallpaperPicker.qml` + the `wallpaper` block in `shell.qml`.
+
+- `wallpaper.rs` (model: categories, wallpapers, search, cover-flow position, thumbnail cache) and
+  `wallpaper_ui.rs` (search pill, back label, cover-flow, names, delete overlay).
+- Width is `420 + 380 * (min(count,5)-1)/4` (420 for 0/1 items) and follows the *visible* count: a
+  search or a category with 2 files shrinks the pill, 5+ files give the full 800 x 280, radius 28.
+- Cover-flow path/scale/opacity identical to the QML PathView (`slot()`), 400 ms InOutQuad slide
+  (`MOVE_SECS`). Category cards centre the name at 16 DemiBold over a black 0.55 scrim (0.35 while
+  hovered). Wallpaper cards draw the 13 px file name under the card (elided in the middle, white
+  for the current one) and the QML white-0.1 2 px border.
+- Current card hover 1.03 / press 0.95 + white wash 0.1, 200 ms OutQuint (`wall_scale`,
+  `wall_hover`, `Island::set_wall_press`), identical to the gif picker.
+- Keys: Left/Right/Up/Down/Tab step, Enter opens/applies, Shift+Delete asks to delete. Esc clears
+  the search first, then leaves a category, then closes.
+- Thumbnails are 320x196, cached for the ±3 window only; decoding goes through
+  `thumb::decode_cover` (the low-memory path), never a full-size decode.
+- `open()` starts the same `reindex_all` backend process as the QML picker; its completion rescans.
+
+## GIF picker (stage 14)
+
+QML source of truth: `GifPicker.qml` + the `gif-picker` block in `shell.qml`. Local collection only
+(`~/Pictures/gifs`), no network.
+
+- `gifpicker.rs` (model, scan, re-index to `gifNN.gif` oldest-first, delete, apply via
+  `wallpaper-backend.sh apply`) and `gif_ui.rs` (cover-flow, names, search button/field, delete overlay).
+- Same cover-flow path and 400 ms in-out slide as the wallpaper picker. 800 x 280, radius 28.
+- Current card hover 1.03 / press 0.95 + white wash 0.1, 200 ms OutQuint (`gif_scale`, `gif_hover`).
+- **RAM rule:** a GIF is never decoded whole. Non-current cards show a cached first-frame thumbnail
+  (max 7). Only the current GIF plays: one worker thread decodes frame by frame
+  (`image` GifDecoder frames iterator), scales each frame to 320x196 and sends it; the UI reuses one
+  pixmap. Playback stops (thread quits) when the picker closes.
+- Keys: Left/Right, Enter applies, Shift+Delete asks to delete, Esc closes / leaves search. The search
+  field only takes text while focused (button toggles; Enter hands focus back to navigation).
+
+## Frame profiling and damage (stage 14)
+
+- All drawing is CPU (tiny-skia into shm buffers); the GPU only composites. A slow frame is either
+  slow drawing (`draw()` ms) or slow pacing (compositor / blur / big buffer).
+- `ISLAND_PROF=1 ./island-shell` logs every 2 s to `/tmp/island-ipc.log`:
+  `prof: frames=N draw avg/max ms | frame period avg/max ms late(>20ms)=K`.
+  draw ms high -> optimize our rendering (glyph cache, smaller mask work). draw ms low but period
+  high -> compositor side (Hyprland blur on the layer, iGPU load).
+- `targets()` is measure-heavy (text widths re-run shaping, so non-Latin text costs a HarfBuzz
+  call per string) and `retarget()` runs every draw, ~24 times per 400 ms morph. Destinations are
+  therefore cached in `target_cache` and re-measured on the frame the island settles
+  (`Island::settled()`); `draw_inner` sets `gfx::set_snap(true)` for that frame, because a settled
+  frame is snapped and the notification height is measured by rendering. `set_state()` must clear
+  the cache: the cached size belongs to the previous state, and while the cache survives the
+  cross-fade the island keeps the old rect (content animates inside a stale pill) and only resizes
+  after `trans` reaches `MORPH`. Anything else measured per draw should stay cheap.
+- **A destination measured before its data arrives must be re-measured.** `Island::invalidate_target()`
+  drops the cache when the model behind the size changes (`App` calls it when the wallpaper
+  count/view changes or a `Cats`/`Walls` scan lands), so the morph retargets to the final size
+  mid-flight. If a model change slips through, `targets_cached()` leaves `remeasure` set while the
+  shape is moving; `animating()` then asks for one more frame after the tween ends, and that
+  settled frame re-measures. Without this the wallpaper picker opened at its empty-list width
+  (420 px) with 13 categories, because the scan landed during the opening morph and the cached
+  420 was never revisited until the next key press.
+- A profiled run at a 1.25 monitor scale showed `draw` ~5-6 ms (p99 ~12-16 ms) inside a morph, so
+  the per-frame work is not the bottleneck; the frame period (7-12 ms average, 28-40 ms max) comes
+  from the compositor/blur and the ~1170x795 px client buffer of the 1000x680 logical surface.
+- Damage is the union of this and the previous frame's horizontal extent (`damage_x()`), full rows;
+  first frame / scale change / open tray menu = full width.
+
+- The damage narrowing and the opt-in profiler are permanent. Do not add per-frame or per-transition
+  file logging (the old `daemon state` / `daemon key` debug lines were removed for that reason;
+  only the IPC client and `art:` failures still log).
+- **Ghost content (ghost album art after collapsing the player): one draw per presented frame,
+  never a second draw while `frame_pending` is set.** tiny-skia paints over premultiplied pixels,
+  so the rows are zeroed every frame; the rows that get zeroed are the buffers' rows, not the
+  *visible* ones, so a draw made while the compositor still shows the previous frame clears the
+  wrong band. `App::redraw()` therefore only sets `dirty` and calls `pump_frame()`;
+  `frame_ready()` allows the draw only after the last commit's frame callback was delivered
+  (startup, before the first callback, still draws on every request). `pump_frame()` is called
+  from both the frame callback and the buffer `release`: either can be the last event of a frame
+  period, so both must be able to start the next frame. Pumping from `release` alone froze the
+  loop whenever the release arrived before the callback (the callback then found `frame_pending`
+  clear but did not draw), and every morph stalled mid-flight until an unrelated event.
+  The frame callback must be requested **before** `commit()`: a callback requested afterwards is
+  only served by the next commit's presentation, which an idle island never makes. `row_hist`
+  keeps the last 3 frames' row extents (triple buffering), so the clear band still covers the
+  tall buffer the compositor shows while a collapse is being presented.
+- **Every pixel of a buffer that is not freshly drawn must be zero, not just the damaged band.**
+  The shm pool recycles slots, so the bytes past `rows` hold an older frame; damage-driven
+  compositing normally ignores them, but any full surface repaint (cursor, screencopy, another
+  layer) samples the whole buffer and leaves a slice of the old panel on screen. `draw_inner()`
+  fills `canvas[n..]` with zeros after copying the drawn rows.
+- Damage width falls back to the full surface when this frame's band and the previous one do not
+  overlap (`px0 < prev1 && prev0 < px1`). Patching only their union would leave side boxes (timer
+  bubble, agent/tray tooltips) uncleared at the rows where a previous band was narrower.
+
+## Settings (stage 15)
+
+User settings live in `~/.config/island-shell/config.json` (`src/config.rs`). The file is optional:
+missing keys fall back to the defaults (`#[serde(default)]`). `config::get()` returns a copy of the
+global, `config::load()` reloads it, `config::save()` writes it atomically. Nothing polls or writes the
+file per frame: `App::tick()` checks `config::mtime()` once every 2 s for external edits, and the shell
+writes only when the user changes a setting.
+
+The gear button at the dashboard's top right opens `DView::Settings`, a scrolling list built from
+`config::ROWS`. Toggle changes apply immediately through `App::apply_config()`:
+
+- island rotation flags (`Island::set_enabled` for omni/music/timer),
+- 24-hour clock (`timeinfo::set_24h`, every clock reads it on draw),
+- pywal colours (`Theme::set_pywal`; off = the static Tide Island fallback palette, on =
+  `~/.cache/wal/colors.json` when present, still polled by mtime for live wallpaper changes).
+  The fallback panel is near-black `#131417` rather than Tide's `#202125`: this shell paints the
+  panel opaque, so the documented charcoal read lighter than the dark content behind it,
+- lyrics backend start/stop (`start_lyrics` is a no-op while disabled; `sync_lyrics_flag` also
+  requires `islands.lyrics`),
+- tray polling (`TrayCmd::SetActive`) and the bubble model,
+- folder paths are read when the wallpaper / GIF picker next opens.
+
+To add a setting: add a `Row` to `config::ROWS`, add its field to `Config` (with a `Default`), add a
+getter/setter (`toggle_value`/`toggle_set` or `text_get`/`text_set`), and apply the field in
+`App::apply_config()`. If it needs an animation, add a `Tween` to `Island` following the motion
+contract (`retarget`/`step`/`animating`). The list is immediate-mode, so a new row needs no layout code.
+
+The dashboard gear/battery row uses `Now::dash_time()`; the clock island and omni pill use
+`Now::time_string()`, so the 24-hour flag needs no extra redraw plumbing.
+
+## Agent bubble + chat (stage 16)
+
+Source: `agent-integration-plan.md` / `agent-integration-progress.md`. The assistant is the user's
+Python sysadmin agent at `~/Desktop/personal/projects/custom-agent/agent.py`, wrapped by
+`agentd.py` (same directory, documented in `README-agentd.md`).
+
+- `src/agent.rs`: daemon client + `AgentModel`. The daemon is a **detached** Python process
+  (`agent.py --serve`, `setsid -f`), speaking newline JSON over
+  `$XDG_RUNTIME_DIR/island-agent.sock`. It keeps running (and finishes the task) when the chat
+  closes or the island restarts. Worker thread -> calloop channel, like tray/lyrics/mpris.
+- `src/agent_ui.rs`: 32 px bubble on the **right** edge (`island.right + 10`), and the chat window
+  (560 x 430, radius 28). The timer bubble shifts 40 px right when the agent bubble is visible.
+  The bubble is drawn after the island mask/`reset_content_scale()`, never clipped, entrance
+  300 ms OutQuint scale 0.5 -> 1.0 (`Island::agent_appear`).
+- Chat is `St::AgentChat` (`z_rank` 11, default content scale). Motion is the normal island
+  contract: 400 ms OutQuint morph + 0.45 -> 1.0 content cross-fade. Do not invent timings.
+- The chat is drawn in the *animating* rect, so its first frames can be a few pixels tall/wide.
+  Never `clamp(min, max)` with a fixed min against an animated max (the scrollbar thumb did:
+  `.clamp(24.0, view_h)` panicked at `view_h == 0` when reopening a transcript). Guard on the
+  rect being non-empty and clamp the min down: `min.min(max)`.
+  `agent_ui::tests::draws_while_the_island_morphs` covers the whole morph range.
+- Entries: `user`, `agent`, `action`, `output`, `note`, `error`. The transcript has no clipping in
+  the renderer, so only fully visible blocks are drawn (`agent_ui::draw_chat`). Long prose is split
+  into blocks of at most 9 wrapped lines (`blocks_for`) so every block fits the viewport; `action`
+  and `output` rows preserve line breaks and indentation (`code_lines`, not `gfx::wrap`). Scrolling
+  is immediate (`agent_scroll`, quantized to block starts so a tall row is never cut in half);
+  `agent_follow` sticks to the newest block and is cleared when the user scrolls up
+  (wheel / PgUp / PgDn).
+- Input reuses `editor::Editor` with a placeholder (two visible lines). Enter sends, Shift+Enter
+  inserts a newline, Esc closes. The chat is keyboard-exclusive while open.
+- Safety: `agent_auto` is **off** by default; turning it on lets the agent run any command and
+  overwrite files without asking. Approvals (`yes/no/always`) arrive as an in-chat card; `always`
+  enables auto for the session. Approvals do not time out. The daemon sends `status=approval` with
+  the card and `status=running` once it is answered, so the header/ring follow the gate (the card
+  alone used to leave the UI on "Running").
+- Full access (`agent_full_access`, off by default) is a second, stronger switch: the daemon passes
+  `full_access` to `SysadminAgent`, whose `confirm()` returns True without emitting an approval, and
+  `Session::request_approval` answers "yes" directly (a task queued before the toggle flipped must
+  not pop a stale card). The chat header then shows a red `FULL` badge instead of `AUTO`. While
+  full access is on, the agent still refuses catastrophic commands: `agent.py::is_catastrophic_command()`
+  runs before `confirm()`, so it is never bypassed. It refuses `rm -r` of `/`, `/etc`, `/usr`, `/home`,
+  `~`/`$HOME` and the other top-level system dirs, `--no-preserve-root`, `mkfs*`/`wipefs`,
+  `dd of=/dev/sd*`, `shutdown`/`reboot`, `:(){ :|:& };:` and `chmod|chown -R` on those dirs; it also
+  unwraps `sh -c`/`eval` payloads so `bash -c "rm -rf /"` is refused. Extend that list rather than
+  weakening any of it. `agentd.py --selftest` asserts the guard and the snapshot/`set_full_access` wire.
+- Settings: `Show agent bubble` (`agent_enabled`), `Auto-approve actions` (`agent_auto`),
+  `Full access (no approvals)` (`agent_full_access`, applied live through `AgentCmd::SetFullAccess`
+  / `set_full_access` on the wire, read back from the snapshot's `full_access`, so an already
+  running daemon picks it up), `Agent command` (`agent_cmd`, applied live through `AgentCmd::SetCmd`;
+  an already running daemon keeps the socket, the new command is used the next time a daemon is
+  spawned).
+- Model: `agent.py` pins `meta/muse-ember-1.1:free` (override with `ISLAND_AGENT_MODEL`). Do not
+  go back to the `kilo-auto/free` router: it sends most steps to `nvidia/nemotron-3-ultra-550b-a55b`,
+  which needs ~35 s before its first token. Replies are capped at `MAX_COMPLETION_TOKENS` (1024),
+  and a reply with no `content` (reasoning-only, e.g. `nemotron-3.5-lightning`) counts as a bad
+  provider and rotates the proxy instead of re-asking. A slow step is the free tier's queue, not
+  the island: the daemon logs `step N: <model> in <s>s via <proxy>` for every step.
+- IPC: `toggleAgent`, `openAgent`, `closeAgent`, `agentDebug`.
+- The bubble ring shows status: accent idle, teal working (rotating arc), red approval,
+  green done, red error, grey offline. `AgentAnim` (33 ms) redraws only while busy; an idle island
+  still sleeps.

@@ -1,0 +1,2738 @@
+//! Island state machine, animation, rendering.
+//! Stage 1 states: Idle, Omni, OmniCalendar, WorkspaceOsd.
+//!
+//! The motion mirrors the QML reference in `~/.config/quickshell`:
+//! the outline and the content both animate over 400 ms with `OutQuint`, and
+//! content fades/scales between 0.45 and 1.0 about the island center.
+
+use crate::gfx::*;
+use crate::apps::{Launcher, MAX_VISIBLE};
+use crate::dash::{DView, Dash, Flow};
+use crate::cal::CalModel;
+use crate::cal_ui;
+use crate::motion::{in_cubic, out_back_045, out_cubic, out_quad, out_quint, Tween};
+use crate::gif_ui;
+use crate::gifpicker::GifPicker;
+use crate::lyrics::Lyrics;
+use crate::mpris::PlayerState;
+use crate::notif::Notif;
+use crate::timer::{fmt as fmt_clock, TimerModel};
+use crate::tray::TrayModel;
+use crate::tray_ui;
+use crate::ui;
+use crate::theme::Theme;
+use crate::timeinfo::{self, Now};
+use tiny_skia::*;
+
+pub const SURF_W: u32 = 1000;
+pub const SURF_H: u32 = 680;
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum St {
+    Idle,
+    Omni,
+    OmniCalendar,
+    WorkspaceOsd,
+    Notifications,
+    NotificationPill,
+    NotificationExpanded,
+    MusicCompact,
+    MusicExpanded,
+    Lyrics,
+    OmniExpanded,
+    Osd,
+    Power,
+    AppLauncher,
+    Wallpaper,
+    GifPicker,
+    TimerSetup,
+    TimerCompact,
+    TimerExpanded,
+    Dashboard,
+    AgentChat,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum OsdKind {
+    Volume,
+    Brightness,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Sel {
+    Clock,
+    Omni,
+    Music,
+    Lyrics,
+    Timer,
+}
+
+impl St {
+    pub fn name(self) -> &'static str {
+        match self {
+            St::Idle => "idle",
+            St::Omni => "omni",
+            St::OmniCalendar => "omni-calendar",
+            St::WorkspaceOsd => "workspace-osd",
+            St::Notifications => "notifications",
+            St::NotificationPill => "notification-pill",
+            St::NotificationExpanded => "notification-expanded",
+            St::MusicCompact => "music-compact",
+            St::MusicExpanded => "music-expanded",
+            St::Lyrics => "lyrics",
+            St::OmniExpanded => "omni-expanded",
+            St::Osd => "osd",
+            St::Power => "power",
+            St::AppLauncher => "app-launcher",
+            St::Wallpaper => "wallpaper",
+            St::GifPicker => "gif-picker",
+            St::TimerSetup => "timer-setup",
+            St::TimerCompact => "timer-compact",
+            St::TimerExpanded => "timer-expanded",
+            St::Dashboard => "dashboard",
+            St::AgentChat => "agent-chat",
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Act {
+    ToggleCalendar,
+    CalPrev,
+    CalNext,
+    CalToday,
+    NotifPill,
+    Dismiss(u32),
+    ClearAll,
+    MediaToggle,
+    PlayPause,
+    Next,
+    Prev,
+    SeekBar,
+    PowerItem(u8),
+    AppPick(u16),
+    TimerPreset(u8),
+    TimerFocus(u8),
+    TimerSet,
+    TimerStart,
+    TimerClose,
+    TimerExpand,
+    TimerAddMin,
+    TimerPause,
+    TimerCancel,
+    OpenDashboard,
+    DashClose,
+    DashBack,
+    DashSettings,
+    SetToggle(u8),
+    SetText(u8),
+    DashWifi,
+    DashBt,
+    WifiToggle,
+    BtToggle,
+    Slider(u8),
+    WifiRow(u16),
+    WifiDisconnect,
+    WifiForget,
+    WifiConnectBtn,
+    BtRow(u16),
+    BtInfo(u16),
+    BtTrust,
+    BtConnToggle,
+    BtForget,
+    WallCard(i8),
+    WallBack,
+    GifCard(i8),
+    GifSearch,
+    Noop,
+    CalDay(u8),
+    CalJump(u8),
+    CalLeftToggle(u16),
+    CalNoteClose,
+    CalNoteDelete,
+    CalNoteToggle(u8),
+    CalEditor,
+    CalClose,
+    TrayItem(u8),
+    TrayMenuItem(u8),
+    TrayMenuBg,
+    TrayMenuClose,
+    AgentBubble,
+    AgentClose,
+    AgentSend,
+    AgentCancel,
+    AgentApprove,
+    AgentReject,
+    AgentAuto,
+    AgentClear,
+    AgentInput,
+}
+
+#[derive(Clone, Copy, Debug)]
+pub struct Hit {
+    pub x: f32,
+    pub y: f32,
+    pub w: f32,
+    pub h: f32,
+    pub act: Act,
+}
+
+impl Hit {
+    pub fn contains(&self, px: f64, py: f64) -> bool {
+        let (px, py) = (px as f32, py as f32);
+        px >= self.x && px <= self.x + self.w && py >= self.y && py <= self.y + self.h
+    }
+}
+
+pub struct Batt {
+    pub pct: u32,
+    pub charging: bool,
+}
+
+pub struct Ctx<'a> {
+    pub fonts: &'a Fonts,
+    pub theme: &'a Theme,
+    pub cfg: &'a crate::config::Config,
+    pub ws_ids: &'a [i32],
+    pub ws_active: i32,
+    pub ws_name: &'a str,
+    pub now: Now,
+    pub batt: Option<&'a Batt>,
+    pub notifs: &'a [Notif],
+    pub latest: Option<&'a Notif>,
+    pub music: Option<&'a PlayerState>,
+    pub art: Option<&'a Pixmap>,
+    pub pos_s: f64,
+    pub vis_phase: f32,
+    pub osd_kind: OsdKind,
+    pub osd_value: f32,
+    pub muted: bool,
+    pub power_idx: usize,
+    pub power_armed: Option<usize>,
+    pub launcher: &'a Launcher,
+    pub wall: &'a crate::wallpaper::Wallpaper,
+    pub gif: &'a GifPicker,
+    pub timer: &'a TimerModel,
+    pub timer_rem: i64,
+    pub dash: &'a Dash,
+    pub bright: f32,
+    pub vol: f32,
+    pub cal: &'a CalModel,
+    pub lyrics: &'a Lyrics,
+    pub tray: &'a TrayModel,
+    pub tray_hover: Option<usize>,
+    pub agent: &'a crate::agent::AgentModel,
+    pub agent_input: &'a crate::editor::Editor,
+    pub agent_caret: bool,
+    pub hover: Option<Act>,
+}
+
+pub struct Island {
+    pub state: St,
+    pub sel: Sel,
+    pub has_track: bool,
+    pub has_lyrics: bool,
+    pub has_timer: bool,
+    en_omni: bool,
+    en_music: bool,
+    en_timer: bool,
+    w: Tween,
+    h: Tween,
+    r: Tween,
+    /// Seconds since the last state change. Drives the content cross-fade.
+    trans: f32,
+    /// The state that is fading out, and where both sides started.
+    prev_state: St,
+    out_a0: f32,
+    out_s0: f32,
+    in_a0: f32,
+    in_s0: f32,
+    /// Last destination size measured by `targets()`, see `targets_cached()`.
+    target_cache: Option<(f32, f32, f32)>,
+    /// A draw during a morph measured through the cache while the model was still changing (the
+    /// wallpaper categories arrive after the picker opened). The destination must be re-measured
+    /// once the morph settles, otherwise the island keeps the first (often empty) size.
+    remeasure: bool,
+    /// Content fade for changes that keep the island shape (dashboard views).
+    pulse: Tween,
+    /// Animated 0..1 toggle knobs: wifi, bluetooth, trusted device.
+    toggles: [Tween; 3],
+    /// Settings-screen toggle knobs (one per `config::TOGGLES` row).
+    knob_set: [Tween; crate::config::TOGGLES],
+    /// Animated slider levels, so jumps read as movement instead of a flicker.
+    sl_bright: Tween,
+    sl_vol: Tween,
+    osd: Tween,
+    /// 0..1 selection per power item.
+    power: [Tween; 4],
+    notif_scroll_a: Tween,
+    dash_scroll_a: Tween,
+    primed: bool,
+    /// Value-ish tweens jump instead of easing (used when a panel opens:
+    /// a switch should already be where it belongs, not fly into place).
+    snap_micro: bool,
+    cal_year: i32,
+    cal_mon: u32,
+    pub notif_scroll: f32,
+    pub dash_scroll: f32,
+    // calendar cards (QML omni-calendar): island shift, calendar x, note reveal, scrolls
+    cal_off: Tween,
+    cal_x: Tween,
+    note_reveal: Tween,
+    note_mounted: bool,
+    note_open: bool,
+    note_scroll_a: Tween,
+    pub left_scroll: f32,
+    left_scroll_a: Tween,
+    pub left_max: f32,
+    pub left_rect: Option<(f32, f32, f32, f32)>,
+    pub note_view: Option<(f32, f32, f32, f32)>,
+    // lyrics pill: outgoing / incoming line slide (260 ms OutCubic) + fade (220 ms OutCubic)
+    lyr_cur: String,
+    lyr_prev: String,
+    lyr_y: Tween,
+    lyr_a: Tween,
+    // visualizer playing mix (120 ms in / 260 ms out) and transport press feedback (100 ms)
+    vis_mix: Tween,
+    ctl_scale: [Tween; 3],
+    // gif picker: current card hover (1.03) / pressed (0.95) scale + white wash, 200 ms OutQuint
+    gif_scale: Tween,
+    gif_hover: Tween,
+    gif_pressed: bool,
+    // wallpaper picker: same current-card feedback as the gif picker
+    wall_scale: Tween,
+    wall_hover: Tween,
+    wall_pressed: bool,
+    // tray: bubble entrance (300 ms OutQuint), tooltip fade (200 ms), menu fade/settle (180 ms)
+    tray_appear: Vec<(String, Tween)>,
+    tray_tip: Tween,
+    tray_tip_idx: usize,
+    tray_menu_a: Tween,
+    tray_menu_idx: Option<usize>,
+    pub tray_bar: Option<(f32, f32, f32, f32)>,
+    pub tray_bottom: f32,
+    // agent: bubble entrance (300 ms OutQuint), chat transcript scroll, hit rects
+    agent_appear: Tween,
+    pub agent_scroll: f32,
+    pub agent_max_scroll: f32,
+    pub agent_follow: bool,
+    pub agent_bubble: Option<(f32, f32, f32, f32)>,
+    pub timer_bubble: Option<(f32, f32, f32, f32)>,
+    pub agent_input_rect: Option<(f32, f32, f32, f32)>,
+    pub agent_transcript_rect: Option<(f32, f32, f32, f32)>,
+    mask: Mask,
+}
+
+const OMNI_PAD: f32 = 32.0;
+const GAP: f32 = 12.0;
+/// Matches the QML `Behavior` duration for the island rect and its content.
+const MORPH: f32 = 0.4;
+
+/// Content scale when a state is inactive (QML: 0.45, omni-expanded 0.92).
+fn base_scale(st: St) -> f32 {
+    match st {
+        St::OmniExpanded => 0.92,
+        _ => 0.45,
+    }
+}
+
+/// QML stacks the state components in a fixed order; during a cross-fade the
+/// two visible ones keep that order in both directions.
+fn z_rank(st: St) -> u8 {
+    match st {
+        St::Idle => 0,
+        St::Osd => 1,
+        St::Dashboard => 2,
+        St::WorkspaceOsd => 3,
+        St::NotificationPill => 4,
+        St::Notifications | St::NotificationExpanded => 5,
+        St::MusicCompact | St::MusicExpanded => 6,
+        St::Lyrics => 7,
+        St::Omni | St::OmniCalendar => 8,
+        St::OmniExpanded => 9,
+        St::Power
+        | St::AppLauncher
+        | St::Wallpaper
+        | St::GifPicker
+        | St::TimerSetup
+        | St::TimerCompact
+        | St::TimerExpanded => 10,
+        St::AgentChat => 11,
+    }
+}
+
+/// QML uses `transformOrigin: Item.Center`, except omni-expanded which unfolds
+/// from the island's top edge.
+fn content_origin_y(st: St, h: f32) -> f32 {
+    match st {
+        St::OmniExpanded => 0.0,
+        _ => h / 2.0,
+    }
+}
+
+impl Island {
+    pub fn new() -> Self {
+        let n = timeinfo::now();
+        Island {
+            state: St::Idle,
+            sel: Sel::Clock,
+            has_track: false,
+            has_lyrics: false,
+            has_timer: false,
+            en_omni: true,
+            en_music: true,
+            en_timer: true,
+            w: Tween::new(120.0, MORPH, out_quint),
+            h: Tween::new(40.0, MORPH, out_quint),
+            r: Tween::new(20.0, MORPH, out_quint),
+            trans: MORPH,
+            prev_state: St::Idle,
+            out_a0: 0.0,
+            out_s0: 0.45,
+            in_a0: 1.0,
+            in_s0: 1.0,
+            target_cache: None,
+            remeasure: false,
+            pulse: Tween::new(1.0, 0.23, out_cubic),
+            toggles: [Tween::new(0.0, 0.15, out_cubic); 3],
+            knob_set: [Tween::new(0.0, 0.15, out_cubic); crate::config::TOGGLES],
+            sl_bright: Tween::new(0.0, 0.15, out_cubic),
+            sl_vol: Tween::new(0.0, 0.15, out_cubic),
+            osd: Tween::new(0.0, 0.15, out_quad),
+            power: [Tween::new(0.0, 0.2, out_quint); 4],
+            notif_scroll_a: Tween::new(0.0, 0.2, out_quint),
+            dash_scroll_a: Tween::new(0.0, 0.2, out_quint),
+            primed: false,
+            snap_micro: false,
+            cal_year: n.year,
+            cal_mon: n.mon,
+            notif_scroll: 0.0,
+            dash_scroll: 0.0,
+            cal_off: Tween::new(0.0, MORPH, out_quint),
+            cal_x: Tween::new(0.0, MORPH, out_quint),
+            note_reveal: Tween::new(0.0, 0.38, out_back_045),
+            note_mounted: false,
+            note_open: false,
+            note_scroll_a: Tween::new(0.0, 0.2, out_quint),
+            left_scroll: 0.0,
+            left_scroll_a: Tween::new(0.0, 0.2, out_quint),
+            left_max: 0.0,
+            left_rect: None,
+            note_view: None,
+            lyr_cur: String::new(),
+            lyr_prev: String::new(),
+            lyr_y: Tween::new(1.0, 0.26, out_cubic),
+            lyr_a: Tween::new(1.0, 0.22, out_cubic),
+            vis_mix: Tween::new(0.0, 0.26, out_cubic),
+            ctl_scale: [Tween::new(1.0, 0.1, out_cubic); 3],
+            gif_scale: Tween::new(1.0, 0.2, out_quint),
+            gif_hover: Tween::new(0.0, 0.2, out_quint),
+            gif_pressed: false,
+            wall_scale: Tween::new(1.0, 0.2, out_quint),
+            wall_hover: Tween::new(0.0, 0.2, out_quint),
+            wall_pressed: false,
+            tray_appear: Vec::new(),
+            tray_tip: Tween::new(0.0, 0.2, out_quint),
+            tray_tip_idx: 0,
+            tray_menu_a: Tween::new(0.0, 0.18, out_quint),
+            tray_menu_idx: None,
+            agent_appear: Tween::new(0.0, 0.3, out_quint),
+            agent_scroll: 0.0,
+            agent_max_scroll: 0.0,
+            agent_follow: true,
+            agent_bubble: None,
+            timer_bubble: None,
+            agent_input_rect: None,
+            agent_transcript_rect: None,
+            tray_bar: None,
+            tray_bottom: 0.0,
+            mask: Mask::new(SURF_W, SURF_H).expect("mask"),
+        }
+    }
+
+    pub fn resize_mask(&mut self, w: u32, h: u32) {
+        if let Some(m) = Mask::new(w, h) {
+            self.mask = m;
+        }
+    }
+
+    pub fn set_enabled(&mut self, omni: bool, music: bool, timer: bool) {
+        self.en_omni = omni;
+        self.en_music = music;
+        self.en_timer = timer;
+    }
+
+    pub fn resting(&self) -> St {
+        match self.sel {
+            Sel::Clock => St::Idle,
+            Sel::Omni => {
+                if self.en_omni {
+                    St::Omni
+                } else {
+                    St::Idle
+                }
+            }
+            Sel::Music => {
+                if self.has_track && self.en_music {
+                    St::MusicCompact
+                } else {
+                    St::Idle
+                }
+            }
+            Sel::Lyrics => {
+                if self.has_track && self.has_lyrics {
+                    St::Lyrics
+                } else {
+                    St::Idle
+                }
+            }
+            Sel::Timer => {
+                if self.has_timer && self.en_timer {
+                    St::TimerCompact
+                } else {
+                    St::Idle
+                }
+            }
+        }
+    }
+
+    pub fn set_state(&mut self, s: St, now: &Now) {
+        if self.state == s {
+            return;
+        }
+        // The destination size belongs to the old state. `targets_cached()` keeps its measurement
+        // for the whole morph, so without dropping it here the island would keep the old shape
+        // until the content cross-fade ends and only *then* start growing (content animates, the
+        // pill does not).
+        self.invalidate_target();
+        if s == St::OmniCalendar {
+            self.cal_year = now.year;
+            self.cal_mon = now.mon;
+        }
+        if s == St::Notifications {
+            self.notif_scroll = 0.0;
+            self.notif_scroll_a.jump(0.0);
+        }
+        if s == St::Dashboard {
+            self.dash_scroll = 0.0;
+            self.dash_scroll_a.jump(0.0);
+        }
+        if s == St::AgentChat {
+            self.agent_follow = true;
+        }
+        // Hand the currently visible content over to the outgoing side, then
+        // start a fresh 400 ms cross-fade (QML's Behavior restarts from the
+        // value it is currently showing). Reversing mid-flight resumes both
+        // sides from their current opacity/scale instead of popping.
+        let (a_in, s_in) = self.content_anim();
+        let (a_out, s_out) = self.outgoing_anim();
+        let active = self.trans < MORPH && self.prev_state != self.state;
+        let returning = active && s == self.prev_state;
+        self.out_a0 = a_in;
+        self.out_s0 = s_in;
+        if returning {
+            self.in_a0 = a_out;
+            self.in_s0 = s_out;
+        } else {
+            self.in_a0 = 0.0;
+            self.in_s0 = base_scale(s);
+        }
+        self.prev_state = self.state;
+        self.trans = 0.0;
+        self.state = s;
+        // Panels whose controls mirror external state should appear settled.
+        if matches!(s, St::Dashboard | St::Power) {
+            self.snap_micro = true;
+        }
+        self.pulse.jump(1.0);
+    }
+
+    /// Fade content in without changing the island shape (dashboard sub-views).
+    pub fn pulse(&mut self) {
+        self.pulse.restart(0.0, 1.0);
+    }
+
+    /// Reset scrolling without animating (used when the content is replaced).
+    pub fn snap_dash_scroll(&mut self) {
+        self.dash_scroll = 0.0;
+        self.dash_scroll_a.jump(0.0);
+    }
+
+    pub fn cycle(&mut self, dir: i32, now: &Now) {
+        let mut order = vec![Sel::Clock];
+        if self.en_omni {
+            order.push(Sel::Omni);
+        }
+        if self.has_track && self.en_music {
+            order.push(Sel::Music);
+        }
+        if self.has_track && self.has_lyrics {
+            order.push(Sel::Lyrics);
+        }
+        if self.has_timer && self.en_timer {
+            order.push(Sel::Timer);
+        }
+        let n = order.len() as i32;
+        let cur = order.iter().position(|x| *x == self.sel).unwrap_or(0) as i32;
+        self.sel = order[(((cur + dir) % n + n) % n) as usize];
+        let r = self.resting();
+        self.set_state(r, now);
+    }
+
+    pub fn cal_shift(&mut self, delta: i32) {
+        let m = self.cal_mon as i32 + delta;
+        self.cal_year += m.div_euclid(12);
+        self.cal_mon = m.rem_euclid(12) as u32;
+    }
+
+    pub fn cal_today(&mut self, now: &Now) {
+        self.cal_year = now.year;
+        self.cal_mon = now.mon;
+    }
+
+    pub fn animating(&self) -> bool {
+        !(self.w.done()
+            && self.h.done()
+            && self.r.done()
+            && self.trans >= MORPH
+            && self.pulse.done()
+            && self.toggles.iter().all(|s| s.done())
+            && self.knob_set.iter().all(|s| s.done())
+            && self.sl_bright.done()
+            && self.sl_vol.done()
+            && self.osd.done()
+            && self.power.iter().all(|s| s.done())
+            && self.notif_scroll_a.done()
+            && self.dash_scroll_a.done()
+            && self.cal_off.done()
+            && self.cal_x.done()
+            && self.note_reveal.done()
+            && self.note_scroll_a.done()
+            && self.left_scroll_a.done()
+            && self.lyr_y.done()
+            && self.lyr_a.done()
+            && self.vis_mix.done()
+            && self.gif_scale.done()
+            && self.gif_hover.done()
+            && self.wall_scale.done()
+            && self.wall_hover.done()
+            && self.tray_tip.done()
+            && self.tray_menu_a.done()
+            && self.agent_appear.done()
+            && self.tray_appear.iter().all(|(_, t)| t.done())
+            && self.ctl_scale.iter().all(|t| t.done())
+            && !self.remeasure)
+    }
+
+    /// Only the island outline moving. Text may stay pixel-snapped while
+    /// knobs and sliders animate, which keeps glyphs crisp.
+    pub fn morphing(&self) -> bool {
+        !(self.w.done() && self.h.done() && self.r.done())
+    }
+
+    /// Incoming content `(alpha, scale)` for the current cross-fade.
+    fn content_anim(&self) -> (f32, f32) {
+        let e = out_quint((self.trans / MORPH).clamp(0.0, 1.0));
+        (self.in_a0 + (1.0 - self.in_a0) * e, self.in_s0 + (1.0 - self.in_s0) * e)
+    }
+
+    /// Outgoing content `(alpha, scale)` for the current cross-fade.
+    fn outgoing_anim(&self) -> (f32, f32) {
+        let e = out_quint((self.trans / MORPH).clamp(0.0, 1.0));
+        let base = base_scale(self.prev_state);
+        (self.out_a0 * (1.0 - e), self.out_s0 + (base - self.out_s0) * e)
+    }
+
+    // ---------- layout ----------
+
+    fn media_title(cx: &Ctx) -> Option<String> {
+        let m = cx.music?;
+        // track name is capped at 180 px and ellipsized
+        Some(ui::elide_to(cx.fonts, &ui::TRACK_TITLE, &m.title, 180.0))
+    }
+
+    fn omni_parts(cx: &Ctx) -> (String, String, Option<String>, Option<(String, f32)>, f32) {
+        let ws = format!("Workspace {}", cx.ws_name);
+        let clock = format!("{} • {}", cx.now.date_string(), cx.now.time_string());
+        let batt = cx.batt.map(|b| format!("{}%", b.pct));
+        // media group: 28 art + 8 + title + 8 + 27 visualizer
+        let media = Self::media_title(cx).map(|t| {
+            let w = 28.0 + 8.0 + ui::width(cx.fonts, &ui::TRACK_TITLE, &t) + 8.0 + 27.0;
+            (t, w)
+        });
+        // groups are separated by 16 px; 14 px padding on both sides
+        let mut groups = vec![ui::width(cx.fonts, &ui::WORKSPACE, &ws)];
+        if let Some((_, mw)) = &media {
+            groups.push(*mw);
+        }
+        groups.push(ui::width(cx.fonts, &ui::CLOCK, &clock));
+        if let Some(b) = &batt {
+            groups.push(20.0 + 5.0 + ui::width(cx.fonts, &ui::TRACK_TITLE, b));
+        }
+        let content: f32 = groups.iter().sum::<f32>() + 16.0 * (groups.len() as f32 - 1.0);
+        (ws, clock, batt, media, (content + 28.0).max(220.0))
+    }
+
+    fn ws_osd_width(cx: &Ctx) -> f32 {
+        let dots: f32 = cx
+            .ws_ids
+            .iter()
+            .map(|id| if *id == cx.ws_active { 22.0 } else { 8.0 })
+            .sum::<f32>()
+            + 6.0 * (cx.ws_ids.len().saturating_sub(1)) as f32;
+        let label = format!("Workspace {}", cx.ws_name);
+        (dots + 14.0 + ui::width(cx.fonts, &ui::WORKSPACE, &label) + 40.0).max(260.0)
+    }
+
+    fn targets(&self, cx: &Ctx) -> (f32, f32, f32) {
+        match self.state {
+            St::Idle => (140.0, 40.0, 20.0),
+            St::Omni => (Self::omni_parts(cx).4, 40.0, 20.0),
+            // Tide expanded player: 410 x 165, radius 32
+            St::OmniExpanded => (410.0, 165.0, 32.0),
+            St::MusicExpanded => (410.0, 165.0, 32.0),
+            St::Osd => (300.0, 60.0, 30.0),
+            St::Dashboard => (380.0, 336.0, 24.0),
+            St::TimerSetup => (320.0, 254.0, 26.0),
+            St::TimerCompact => (150.0, 40.0, 20.0),
+            St::TimerExpanded => (380.0, 210.0, 28.0),
+            St::Power => (420.0, 140.0, 26.0),
+            St::AppLauncher => {
+                let vis = cx.launcher.results.len().clamp(1, MAX_VISIBLE) as f32;
+                ((40.0 + vis * 110.0 + (vis - 1.0) * 12.0).max(400.0), 220.0, 24.0)
+            }
+            St::Wallpaper => (cx.wall.picker_width(), crate::wallpaper_ui::PICKER_H, 28.0),
+            St::GifPicker => (crate::gifpicker::PICKER_W, crate::gifpicker::PICKER_H, 28.0),
+            St::MusicCompact => {
+                // 14 pad + 28 art + 12 + text (<= 180) + 12 + 20 play + 14 pad
+                let (t, a) = music_strings(cx);
+                let cw = ui::width(cx.fonts, &ui::TRACK_TITLE, &t)
+                    .max(ui::width(cx.fonts, &ui::ARTIST, &a))
+                    .min(180.0);
+                ((100.0 + cw).clamp(220.0, 600.0), 40.0, 20.0)
+            }
+            St::Lyrics => {
+                // 14 pad + 24 art + 16 gap + text + 16 gap + 32 visualizer + 14 pad
+                let tw = ui::width(cx.fonts, &ui::LYRIC, &cx.lyrics.line);
+                ((116.0 + tw + 8.0).clamp(220.0, 1000.0), 40.0, 20.0)
+            }
+            St::OmniCalendar => {
+                let mut w = 24.0 + cal_ui::CAL_W;
+                if cx.cal.has_left {
+                    w += cal_ui::SIDE_STEP;
+                }
+                if self.note_mounted {
+                    w += cal_ui::SIDE_STEP;
+                }
+                (w, 312.0, 24.0)
+            }
+            St::WorkspaceOsd => (Self::ws_osd_width(cx), 50.0, 25.0),
+            St::Notifications => (CENTER_W, center_total(cx).min(650.0).max(120.0), 28.0),
+            St::NotificationPill => (pill_width(cx), 50.0, 38.0),
+            St::NotificationExpanded => (
+                CENTER_W,
+                cx.latest.map(|n| exp_layout(cx, n).h).unwrap_or(50.0),
+                28.0,
+            ),
+            St::AgentChat => (crate::agent_ui::CHAT_W, crate::agent_ui::CHAT_H, 28.0),
+        }
+    }
+
+    /// True when no morph or cross-fade is running: the next frame is a static one.
+    pub fn settled(&self) -> bool {
+        !self.resizing()
+    }
+
+    /// True while a morph or a content cross-fade is still running.
+    fn resizing(&self) -> bool {
+        !(self.w.done() && self.h.done() && self.trans >= MORPH)
+    }
+
+    /// Measure-heavy targets: text widths re-run shaping (and for non-Latin text a HarfBuzz call
+    /// per string) and `targets()` runs on every draw, i.e. ~24 times per 400 ms morph. The size
+    /// can only change while the shape is still moving, so the destination is measured once and
+    /// re-measured on the frame the island settles.
+    /// The model behind the current size changed (a list arrived, a filter narrowed the results).
+    /// Re-measure on the next draw even if the island is still morphing, so the morph retargets
+    /// to the final shape instead of its interim measurement.
+    pub fn invalidate_target(&mut self) {
+        self.target_cache = None;
+        self.remeasure = false;
+    }
+
+    fn targets_cached(&mut self, cx: &Ctx) -> (f32, f32, f32) {        if self.target_cache.is_none() || !self.resizing() {
+            self.target_cache = Some(self.targets(cx));
+            self.remeasure = false;
+        } else {
+            // The model may still be filling in (categories scan, a list arriving) while the
+            // island morphs. Keep the cheap cached measurement for this frame, but stay
+            // animating for one more frame after it settles so the destination is re-measured
+            // instead of being frozen at the size measured before the data arrived.
+            self.remeasure = true;
+        }
+        self.target_cache.unwrap()
+    }
+
+    pub fn retarget(&mut self, cx: &Ctx) {
+        let (w, h, r) = self.targets_cached(cx);
+        self.w.set(w);
+        self.h.set(h);
+        self.r.set(r);
+
+        // agent bubble: fade/grow in when enabled, out when hidden (300 ms OutQuint)
+        self.agent_appear.set(if cx.cfg.agent_enabled { 1.0 } else { 0.0 });
+
+        // Micro-interactions follow the model every frame. Targets are cheap to
+        // set, so there is no bookkeeping at the call sites.
+        let d = cx.dash;
+        self.toggles[0].set(if d.wifi_enabled { 1.0 } else { 0.0 });
+        self.toggles[1].set(if d.bt_powered { 1.0 } else { 0.0 });
+        self.toggles[2].set(if d.bt_selected().map(|x| x.trusted).unwrap_or(false) { 1.0 } else { 0.0 });
+        for (i, s) in self.knob_set.iter_mut().enumerate() {
+            s.set(if crate::config::toggle_value(cx.cfg, i as u8) { 1.0 } else { 0.0 });
+        }
+        if let Some((k, _, _, v)) = d.drag {
+            // Under the finger the value must be exact, not eased.
+            if k == 0 {
+                self.sl_bright.jump(v);
+            } else {
+                self.sl_vol.jump(v);
+            }
+        } else {
+            self.sl_bright.set(cx.bright.max(0.0));
+            self.sl_vol.set(cx.vol);
+        }
+        self.osd.set(cx.osd_value);
+        for (i, s) in self.power.iter_mut().enumerate() {
+            s.set(if self.state == St::Power && cx.power_idx == i { 1.0 } else { 0.0 });
+        }
+
+        if !self.primed || self.snap_micro {
+            self.primed = true;
+            self.snap_micro = false;
+            for s in self
+                .toggles
+                .iter_mut()
+                .chain(self.knob_set.iter_mut())
+                .chain(self.power.iter_mut())
+            {
+                let t = s.to;
+                s.jump(t);
+            }
+            for s in [&mut self.sl_bright, &mut self.sl_vol, &mut self.osd] {
+                let t = s.to;
+                s.jump(t);
+            }
+        }
+
+        // ---- calendar cards ----
+        let in_cal = self.state == St::OmniCalendar;
+        let want_open = in_cal && cx.cal.sel_day.is_some();
+        if want_open != self.note_open {
+            self.note_open = want_open;
+            if want_open {
+                // 380 ms OutBack(0.45) from the calendar edge
+                self.note_mounted = true;
+                self.note_reveal.dur = 0.38;
+                self.note_reveal.ease = out_back_045;
+                self.note_reveal.set(1.0);
+            } else {
+                // 180 ms InCubic
+                self.note_reveal.dur = 0.18;
+                self.note_reveal.ease = in_cubic;
+                self.note_reveal.set(0.0);
+            }
+        }
+        // the calendar card stays on screen center: the island shifts by half a side card
+        let off = if !in_cal {
+            0.0
+        } else if cx.cal.has_left && !self.note_mounted {
+            -(cal_ui::CARD_W / 2.0 + 6.0)
+        } else if !cx.cal.has_left && self.note_mounted {
+            cal_ui::CARD_W / 2.0 + 6.0
+        } else {
+            0.0
+        };
+        self.cal_off.set(off);
+        self.cal_x.set(if cx.cal.has_left { cal_ui::SIDE_STEP } else { 0.0 });
+        self.note_scroll_a.set(cx.cal.editor.scroll);
+        self.left_scroll = self.left_scroll.clamp(0.0, self.left_max);
+        self.left_scroll_a.set(self.left_scroll);
+
+        // ---- lyrics pill: a new line slides in from below while the old one slides up ----
+        let want = if cx.lyrics.has { cx.lyrics.line.as_str() } else { "" };
+        if want != self.lyr_cur {
+            if want.is_empty() {
+                // lyrics went away: instant clear
+                self.lyr_cur.clear();
+                self.lyr_prev.clear();
+                self.lyr_y.jump(1.0);
+                self.lyr_a.jump(1.0);
+            } else {
+                self.lyr_prev = std::mem::replace(&mut self.lyr_cur, want.to_string());
+                self.lyr_y.jump(0.0);
+                self.lyr_y.set(1.0);
+                self.lyr_a.jump(0.0);
+                self.lyr_a.set(1.0);
+            }
+        }
+        let playing = cx.music.map(|m| m.playing).unwrap_or(false);
+        // visualizer: bars wake up in ~120 ms, settle to the paused pattern in ~260 ms
+        let want = if playing { 1.0 } else { 0.0 };
+        if (self.vis_mix.to - want).abs() > 0.5 {
+            self.vis_mix.dur = if playing { 0.12 } else { 0.26 };
+            self.vis_mix.set(want);
+        }
+        self.tray_retarget(cx);
+        // gif picker current card: hover grows to 1.03, press shrinks to 0.95
+        let hov = cx.hover == Some(Act::GifCard(0));
+        self.gif_hover.set(if hov { 1.0 } else { 0.0 });
+        self.gif_scale.set(if self.gif_pressed && hov {
+            0.95
+        } else if hov {
+            1.03
+        } else {
+            1.0
+        });
+        // wallpaper picker current card: identical feedback
+        let whov = cx.hover == Some(Act::WallCard(0));
+        self.wall_hover.set(if whov { 1.0 } else { 0.0 });
+        self.wall_scale.set(if self.wall_pressed && whov {
+            0.95
+        } else if whov {
+            1.03
+        } else {
+            1.0
+        });
+    }
+
+    pub fn set_gif_press(&mut self, pressed: bool) {
+        self.gif_pressed = pressed;
+    }
+
+    pub fn set_wall_press(&mut self, pressed: bool) {
+        self.wall_pressed = pressed;
+    }
+
+    /// Menu (or its fade-out) is on screen: the surface must catch clicks everywhere.
+    pub fn tray_menu_visible(&self) -> bool {
+        self.tray_menu_idx.is_some()
+    }
+
+    fn tray_retarget(&mut self, cx: &Ctx) {
+        // new bubbles fade + grow in
+        self.tray_appear.retain(|(s, _)| cx.tray.items.iter().any(|e| &e.service == s));
+        for e in &cx.tray.items {
+            if !self.tray_appear.iter().any(|(s, _)| *s == e.service) {
+                let mut t = Tween::new(0.0, 0.3, out_quint);
+                t.set(1.0);
+                self.tray_appear.push((e.service.clone(), t));
+            }
+        }
+        match cx.tray_hover {
+            Some(i) => {
+                self.tray_tip_idx = i;
+                self.tray_tip.set(1.0);
+            }
+            None => self.tray_tip.set(0.0),
+        }
+        match cx.tray.menu_for {
+            Some(i) => {
+                self.tray_menu_idx = Some(i);
+                self.tray_menu_a.set(1.0);
+            }
+            None => self.tray_menu_a.set(0.0),
+        }
+        if cx.tray.menu_for.is_none() && self.tray_menu_a.done() {
+            self.tray_menu_idx = None;
+        }
+    }
+
+    /// Transport button press feedback: scale 1.0 -> 0.8 (100 ms) while held, then back.
+    pub fn set_press(&mut self, idx: Option<u8>) {
+        for i in 0..3u8 {
+            self.ctl_scale[i as usize].set(if idx == Some(i) { 0.8 } else { 1.0 });
+        }
+    }
+
+    pub fn cal_ym(&self) -> (i32, u32) {
+        (self.cal_year, self.cal_mon)
+    }
+
+    pub fn set_cal_ym(&mut self, y: i32, m: u32) {
+        self.cal_year = y;
+        self.cal_mon = m;
+    }
+
+    /// Displayed (animated) editor scroll, for mouse hit-testing.
+    pub fn note_scroll_value(&self) -> f32 {
+        self.note_scroll_a.value()
+    }
+
+    pub fn jump_note_scroll(&mut self) {
+        self.note_scroll_a.jump(0.0);
+    }
+
+    pub fn snap_note_scroll(&mut self) {
+        self.note_scroll_a.jump(0.0);
+        self.left_scroll = 0.0;
+        self.left_scroll_a.jump(0.0);
+    }
+
+    pub fn step(&mut self, dt: f32) {
+        self.trans = (self.trans + dt).min(MORPH);
+        self.w.step(dt);
+        self.h.step(dt);
+        self.r.step(dt);
+        self.pulse.step(dt);
+        for s in self
+            .toggles
+            .iter_mut()
+            .chain(self.knob_set.iter_mut())
+            .chain(self.power.iter_mut())
+        {
+            s.step(dt);
+        }
+        self.sl_bright.step(dt);
+        self.sl_vol.step(dt);
+        self.osd.step(dt);
+        self.notif_scroll_a.step(dt);
+        self.dash_scroll_a.step(dt);
+        self.cal_off.step(dt);
+        self.cal_x.step(dt);
+        self.note_reveal.step(dt);
+        self.note_scroll_a.step(dt);
+        self.left_scroll_a.step(dt);
+        self.lyr_y.step(dt);
+        self.lyr_a.step(dt);
+        self.vis_mix.step(dt);
+        self.gif_scale.step(dt);
+        self.gif_hover.step(dt);
+        self.wall_scale.step(dt);
+        self.wall_hover.step(dt);
+        self.tray_tip.step(dt);
+        self.tray_menu_a.step(dt);
+        self.agent_appear.step(dt);
+        for (_, t) in self.tray_appear.iter_mut() {
+            t.step(dt);
+        }
+        for t in self.ctl_scale.iter_mut() {
+            t.step(dt);
+        }
+        // QML unmounts the note card ~190 ms after the close animation
+        if !self.note_open && self.note_reveal.done() {
+            self.note_mounted = false;
+        }
+    }
+
+    /// Current island rect in surface coordinates.
+    pub fn rect(&self) -> (f32, f32, f32, f32) {
+        let w = self.w.value();
+        let off = self.cal_off.value();
+        // whole-pixel edges (no blurry border) once the animation settles
+        if self.morphing() || !self.cal_off.done() {
+            ((SURF_W as f32 - w) / 2.0 + off, 0.0, w, self.h.value())
+        } else {
+            let (w, h) = (w.round(), self.h.value().round());
+            (((SURF_W as f32 - w) / 2.0 + off).round(), 0.0, w, h)
+        }
+    }
+
+    // ---------- render ----------
+
+    pub fn render(&mut self, pm: &mut Pixmap, cx: &Ctx) -> Vec<Hit> {
+        let (ax, ay, aw, ah) = self.rect();
+        // QML content is `anchors.fill: parent`: it is laid out in the
+        // *animating* island and scales about that island's center.
+        let (x, y, w, h) = (ax, ay, aw, ah);
+        let r = self.r.value();
+        let th = cx.theme;
+
+        // QML: the island is transparent in calendar mode (the cards draw their own surfaces)
+        if self.state != St::OmniCalendar {
+            fill_rrect(pm, ax, ay, aw, ah, r, rgba(th.c[0], 1.0));
+            stroke_rrect(pm, ax + 0.5, ay + 0.5, aw - 1.0, ah - 1.0, r, 1.0, rgba([255, 255, 255], 0.08));
+        }
+
+        let out_first = z_rank(self.prev_state) < z_rank(self.state);
+        let mut hits = self.draw_content_pair(pm, cx, x, y, w, h, out_first);
+
+        // clip everything to the island shape
+        self.mask.clear();
+        if let Some(p) = rrect_path(ax, ay, aw, ah, r) {
+            self.mask.fill_path(&p, FillRule::Winding, true, tf());
+        }
+        pm.apply_mask(&self.mask);
+
+        // agent bubble: right edge of the island, outside the clip (never scaled)
+        self.agent_bubble = None;
+        self.timer_bubble = None;
+        let appear = self.agent_appear.value();
+        if appear > 0.002 {
+            let (bx, by) = (ax + aw + crate::agent_ui::BUBBLE_GAP, ay + ah / 2.0 - 16.0);
+            crate::agent_ui::draw_bubble(pm, cx, bx, by, appear, &mut hits);
+            self.agent_bubble = Some((bx, by, 32.0, 32.0));
+        }
+
+        // timer bubble: floats at the island's right edge, outside the clip. When the agent
+        // bubble is visible the timer shifts 40 px further right so they never overlap.
+        if cx.timer.has_session()
+            && !matches!(self.state, St::TimerSetup | St::TimerCompact | St::TimerExpanded)
+        {
+            let shift = if self.agent_bubble.is_some() { 40.0 } else { 0.0 };
+            let (bx, by) = (ax + aw + 10.0 + shift, ay + ah / 2.0 - 16.0);
+            draw_timer_bubble(pm, cx, bx, by);
+            self.timer_bubble = Some((bx, by, 32.0, 32.0));
+            hits.push(Hit { x: bx, y: by, w: 32.0, h: 32.0, act: Act::TimerExpand });
+        }
+
+        // system tray: bubbles pinned to the island's left edge (follows the animating island)
+        self.tray_bar = None;
+        self.tray_bottom = 0.0;
+        if !cx.tray.items.is_empty() {
+            let appear: Vec<f32> = cx
+                .tray
+                .items
+                .iter()
+                .map(|e| {
+                    self.tray_appear
+                        .iter()
+                        .find(|(s, _)| *s == e.service)
+                        .map(|(_, t)| t.value())
+                        .unwrap_or(1.0)
+                })
+                .collect();
+            let p = tray_ui::TrayParams {
+                right: ax - 10.0,
+                cy: ay + ah / 2.0,
+                appear: &appear,
+                tip_a: self.tray_tip.value(),
+                tip_idx: self.tray_tip_idx,
+                menu_a: self.tray_menu_a.value(),
+                menu_idx: self.tray_menu_idx,
+            };
+            let out = tray_ui::draw(pm, cx, &p, &mut hits);
+            self.tray_bar = out.bar;
+            self.tray_bottom = out.bottom;
+        }
+        if self.tray_menu_idx.is_some() {
+            // click anywhere else closes the menu
+            hits.push(Hit { x: 0.0, y: 0.0, w: SURF_W as f32, h: SURF_H as f32, act: Act::TrayMenuClose });
+        }
+        hits
+    }
+
+    fn draw_content_pair(&mut self, pm: &mut Pixmap, cx: &Ctx, x: f32, y: f32, w: f32, h: f32, out_first: bool) -> Vec<Hit> {
+        let mut hits = Vec::new();
+        if out_first {
+            self.draw_outgoing(pm, cx, x, y, w, h);
+            self.draw_incoming(pm, cx, x, y, w, h, &mut hits);
+        } else {
+            self.draw_incoming(pm, cx, x, y, w, h, &mut hits);
+            self.draw_outgoing(pm, cx, x, y, w, h);
+        }
+        hits
+    }
+
+    /// The state that is leaving: same 400 ms OutQuint fade, shrinking back
+    /// toward its inactive scale while the incoming content grows out of it.
+    fn draw_outgoing(&mut self, pm: &mut Pixmap, cx: &Ctx, x: f32, y: f32, w: f32, h: f32) {
+        if self.trans >= MORPH || self.prev_state == self.state {
+            return;
+        }
+        let (a_out, s_out) = self.outgoing_anim();
+        if a_out <= 0.002 {
+            return;
+        }
+        let oy = content_origin_y(self.prev_state, h);
+        set_content_scale(s_out, x + w / 2.0, oy);
+        let mut discard = Vec::new();
+        let cur = self.state;
+        self.state = self.prev_state;
+        self.draw_state(pm, cx, x, y, w, h, a_out, &mut discard);
+        self.state = cur;
+        reset_content_scale();
+    }
+
+    fn draw_incoming(&mut self, pm: &mut Pixmap, cx: &Ctx, x: f32, y: f32, w: f32, h: f32, hits: &mut Vec<Hit>) {
+        let (a_in, s_in) = self.content_anim();
+        let oy = content_origin_y(self.state, h);
+        set_content_scale(s_in, x + w / 2.0, oy);
+        self.draw_state(pm, cx, x, y, w, h, a_in, hits);
+        reset_content_scale();
+    }
+
+    fn draw_state(&mut self, pm: &mut Pixmap, cx: &Ctx, x: f32, y: f32, w: f32, h: f32, a: f32, hits: &mut Vec<Hit>) {
+        match self.state {
+            St::Idle => {
+                let t = cx.now.time_string();
+                ui::centered(pm, cx.fonts, &ui::CLOCK, x + w / 2.0, y + h / 2.0, cx.theme.c[15], a, &t);
+                hits.push(Hit { x, y, w, h, act: Act::OpenDashboard });
+            }
+            St::Omni => {
+                self.draw_omni(pm, cx, x, y, w, a, hits);
+                hits.push(Hit { x, y, w, h, act: Act::OpenDashboard });
+            }
+            St::WorkspaceOsd => self.draw_ws_osd(pm, cx, x, y, w, h, a),
+            St::OmniCalendar => {
+                let p = cal_ui::CalParams {
+                    ix: x,
+                    iy: y,
+                    iw: w,
+                    ih: h,
+                    a,
+                    year: self.cal_year,
+                    mon: self.cal_mon,
+                    cal_x: self.cal_x.value(),
+                    reveal: self.note_reveal.value(),
+                    note_mounted: self.note_mounted,
+                    note_scroll: self.note_scroll_a.value(),
+                    left_scroll: self.left_scroll_a.value(),
+                };
+                let out = cal_ui::draw(pm, cx, &p, hits);
+                self.left_max = out.left_max;
+                self.left_rect = out.left_rect;
+                self.note_view = out.note_view;
+            }
+            St::NotificationPill => self.draw_pill(pm, cx, x, y, w, a, hits),
+            St::NotificationExpanded => self.draw_expanded(pm, cx, x, y, a, hits),
+            St::OmniExpanded | St::MusicExpanded => self.draw_player(pm, cx, x, y, w, a, hits),
+            St::Osd => self.draw_osd(pm, cx, x, y, w, a),
+            St::Dashboard => self.draw_dashboard(pm, cx, x, y, w, a, hits),
+            St::TimerSetup => self.draw_timer_setup(pm, cx, x, y, w, a, hits),
+            St::TimerCompact => self.draw_timer_compact(pm, cx, x, y, w, a, hits),
+            St::TimerExpanded => self.draw_timer_expanded(pm, cx, x, y, w, a, hits),
+            St::Power => self.draw_power(pm, cx, x, y, w, a, hits),
+            St::AppLauncher => self.draw_launcher(pm, cx, x, y, w, a, hits),
+            St::Wallpaper => crate::wallpaper_ui::draw(
+                pm,
+                cx,
+                x,
+                y,
+                w,
+                h,
+                a,
+                self.wall_scale.value(),
+                self.wall_hover.value(),
+                hits,
+            ),
+            St::GifPicker => gif_ui::draw(pm, cx, x, y, w, h, a, self.gif_scale.value(), self.gif_hover.value(), hits),
+            St::MusicCompact => self.draw_music_compact(pm, cx, x, y, w, a, hits),
+            St::Lyrics => self.draw_lyrics(pm, cx, x, y, w, a, hits),
+            St::Notifications => self.draw_center(pm, cx, x, y, h, a, hits),
+            St::AgentChat => {
+                let p = crate::agent_ui::ChatParams {
+                    scroll: self.agent_scroll,
+                    follow: self.agent_follow,
+                    caret: cx.agent_caret,
+                    input: cx.agent_input,
+                };
+                let out = crate::agent_ui::draw_chat(pm, cx, x, y, w, h, a, &p, hits);
+                self.agent_max_scroll = out.max_scroll;
+                self.agent_scroll = out.pos;
+                self.agent_input_rect = Some(out.input_rect);
+                self.agent_transcript_rect = Some(out.transcript_rect);
+            }
+        }
+    }
+
+    fn bold(pm: &mut Pixmap, cx: &Ctx, px: f32, x: f32, cy: f32, col: [u8; 3], a: f32, s: &str) -> f32 {
+        let w = draw_text(pm, &cx.fonts.bold, px, x, cy, col, a, s);
+        if cx.fonts.fake_bold {
+            draw_text(pm, &cx.fonts.bold, px, x + 0.4, cy, col, a, s);
+        }
+        w
+    }
+
+    fn draw_omni(&self, pm: &mut Pixmap, cx: &Ctx, ix: f32, iy: f32, iw: f32, a: f32, hits: &mut Vec<Hit>) {
+        let th = cx.theme;
+        let (ws, clock, batt, media, _total) = Self::omni_parts(cx);
+        let cy = iy + 20.0;
+        // measured content row (groups 16 px apart), centered in the pill
+        let mut g = vec![ui::width(cx.fonts, &ui::WORKSPACE, &ws)];
+        if let Some((_, mw)) = &media {
+            g.push(*mw);
+        }
+        g.push(ui::width(cx.fonts, &ui::CLOCK, &clock));
+        if let Some(b) = &batt {
+            g.push(20.0 + 5.0 + ui::width(cx.fonts, &ui::TRACK_TITLE, b));
+        }
+        let content = g.iter().sum::<f32>() + 16.0 * (g.len() as f32 - 1.0);
+        let mut x = ix + (iw - content) / 2.0;
+
+        x += ui::draw(pm, cx.fonts, &ui::WORKSPACE, x, cy, th.c[15], a, &ws);
+        x += 16.0;
+
+        if let (Some((title, mw)), Some(_)) = (media, cx.music) {
+            draw_art(pm, cx.art, x, cy - 14.0, 28.0, 7.0, a, th.c[8]);
+            let tw = ui::draw(pm, cx.fonts, &ui::TRACK_TITLE, x + 28.0 + 8.0, cy, th.c[15], a, &title);
+            let vx = x + 28.0 + 8.0 + tw + 8.0 + 13.5;
+            draw_visualizer(pm, vx, cy, cx.vis_phase, self.vis_mix.value(), true, a, th.c[5], th.c[8]);
+            hits.push(Hit { x: x - 6.0, y: iy, w: mw + 12.0, h: 40.0, act: Act::MediaToggle });
+            x += mw + 16.0;
+        }
+
+        let cw = ui::draw(pm, cx.fonts, &ui::CLOCK, x, cy, th.c[15], a, &clock);
+        hits.push(Hit { x: x - 6.0, y: iy, w: cw + 12.0, h: 40.0, act: Act::ToggleCalendar });
+        x += cw;
+
+        if let (Some(b), Some(txt)) = (cx.batt, batt) {
+            x += 16.0;
+            let low = b.pct <= 20 && !b.charging;
+            let col = if low { th.c[1] } else { th.c[15] };
+            draw_battery(pm, x, cy, b.pct, b.charging, col, a);
+            x += 20.0 + 5.0;
+            ui::draw(pm, cx.fonts, &ui::TRACK_TITLE, x, cy, col, a, &txt);
+        }
+    }
+
+    fn draw_lyrics(&self, pm: &mut Pixmap, cx: &Ctx, ix: f32, iy: f32, iw: f32, a: f32, hits: &mut Vec<Hit>) {
+        let Some(_) = cx.music else { return };
+        let th = cx.theme;
+        let cy = iy + 20.0;
+        draw_art(pm, cx.art, ix + 14.0, cy - 12.0, 24.0, 7.0, a, th.c[8]);
+        // paused: the bars settle to the balanced pattern (same as the omni strip), never hidden
+        draw_visualizer(pm, ix + iw - 14.0 - 16.0, cy, cx.vis_phase, self.vis_mix.value(), true, a, th.c[5], th.c[8]);
+        // text stack between the art and the visualizer (22 px band, 22 px slide)
+        let sx = ix + 14.0 + 24.0 + 16.0;
+        let sw = iw - (14.0 + 24.0 + 16.0) - (16.0 + 32.0 + 14.0);
+        // ellipsize only against the *final* width (the pill is still growing while a new line
+        // slides in) and allow 6 px into the 16 px gap before the visualizer
+        let final_sw = self.w.to - (14.0 + 24.0 + 16.0) - (16.0 + 32.0 + 14.0);
+        let limit = sw.max(final_sw).max(10.0) + 6.0;
+        let (ly, la) = (self.lyr_y.value(), self.lyr_a.value());
+        let mut line_at = |s: &str, y: f32, al: f32| {
+            if s.is_empty() || al <= 0.01 {
+                return;
+            }
+            let t = ui::elide_to(cx.fonts, &ui::LYRIC, s, limit);
+            let tw = ui::width(cx.fonts, &ui::LYRIC, &t);
+            ui::draw(pm, cx.fonts, &ui::LYRIC, sx + (sw - tw) / 2.0, y, th.c[15], a * al, &t);
+        };
+        line_at(&self.lyr_prev, cy - 22.0 * ly, 1.0 - la);
+        line_at(&self.lyr_cur, cy + 22.0 * (1.0 - ly), la);
+        hits.push(Hit { x: ix, y: iy, w: iw, h: 40.0, act: Act::MediaToggle });
+    }
+
+    fn draw_music_compact(&self, pm: &mut Pixmap, cx: &Ctx, ix: f32, iy: f32, iw: f32, a: f32, hits: &mut Vec<Hit>) {
+        let Some(m) = cx.music else { return };
+        let th = cx.theme;
+        let cy = iy + 20.0;
+        draw_art(pm, cx.art, ix + 14.0, cy - 14.0, 28.0, 7.0, a, th.c[8]);
+        let (title, artist) = music_strings(cx);
+        let tx = ix + 14.0 + 28.0 + 12.0;
+        let tw = (iw - 100.0).min(180.0).max(20.0);
+        let t = ui::elide_to(cx.fonts, &ui::TRACK_TITLE, &title, tw);
+        let ar = ui::elide_to(cx.fonts, &ui::ARTIST, &artist, tw);
+        // title + artist are one two-line group (4 px apart), centered as a unit
+        ui::draw(pm, cx.fonts, &ui::TRACK_TITLE, tx, cy - 9.0, th.c[15], a, &t);
+        ui::draw(pm, cx.fonts, &ui::ARTIST, tx, cy + 10.0, th.c[8], a, &ar);
+        let bx = ix + iw - 14.0 - 10.0;
+        icon(pm, if m.playing { Icon::Pause } else { Icon::Play }, bx, cy, 20.0, rgba(th.c[15], a));
+        hits.push(Hit { x: bx - 16.0, y: cy - 16.0, w: 32.0, h: 32.0, act: Act::PlayPause });
+        hits.push(Hit { x: ix, y: iy, w: iw, h: 40.0, act: Act::MediaToggle });
+    }
+
+    fn draw_player(&self, pm: &mut Pixmap, cx: &Ctx, ix: f32, iy: f32, iw: f32, a: f32, hits: &mut Vec<Hit>) {
+        let Some(m) = cx.music else { return };
+        let th = cx.theme;
+        let x0 = ix + 20.0;
+        let w = iw - 40.0;
+        let top = iy + 20.0;
+
+        // header: 60x60 artwork (radius 10), 16 px gap, title/artist group, 32x22 visualizer
+        draw_art(pm, cx.art, x0, top, 60.0, 10.0, a, th.c[8]);
+        let (title, artist) = music_strings(cx);
+        let tx = x0 + 60.0 + 16.0;
+        let tw = (w - 60.0 - 16.0 - 32.0 - 16.0).max(20.0);
+        let t = ui::elide_to(cx.fonts, &ui::TRACK_TITLE, &title, tw);
+        let ar = ui::elide_to(cx.fonts, &ui::ARTIST, &artist, tw);
+        // two-line group (19 + 4 + 17) centered in the 60 px header as one unit
+        ui::draw(pm, cx.fonts, &ui::TRACK_TITLE, tx, top + 19.5, th.c[15], a, &t);
+        ui::draw(pm, cx.fonts, &ui::ARTIST, tx, top + 41.5, th.c[8], a, &ar);
+        draw_visualizer(pm, x0 + w - 16.0, top + 30.0, cx.vis_phase, self.vis_mix.value(), false, a, th.c[5], th.c[8]);
+
+        // progress row (16 px): 12 px labels, 6 px track, 12 px insets
+        let py = top + 60.0 + 6.5 + 8.0;
+        let len_s = (m.length_us.max(0) as f64) / 1e6;
+        let pos_s = cx.pos_s.clamp(0.0, if len_s > 0.0 { len_s } else { cx.pos_s.max(0.0) });
+        let (ts, te) = (fmt_time(pos_s), fmt_time(len_s));
+        let tsw = ui::width(cx.fonts, &ui::TIMELINE, &ts);
+        let tew = ui::width(cx.fonts, &ui::TIMELINE, &te);
+        ui::draw(pm, cx.fonts, &ui::TIMELINE, x0, py, th.c[8], a, &ts);
+        ui::draw(pm, cx.fonts, &ui::TIMELINE, x0 + w - tew, py, th.c[8], a, &te);
+        let bx = x0 + tsw + 12.0;
+        let bw = (w - tsw - tew - 24.0).max(10.0);
+        fill_rrect(pm, bx, py - 3.0, bw, 6.0, 3.0, rgba(th.c[8], 0.2 * a));
+        let frac = if len_s > 0.0 { (pos_s / len_s).clamp(0.0, 1.0) as f32 } else { 0.0 };
+        fill_rrect(pm, bx, py - 3.0, (bw * frac).max(if frac > 0.0 { 6.0 } else { 0.0 }), 6.0, 3.0, rgba(th.c[4], a));
+        if m.can_seek && len_s > 0.0 {
+            hits.push(Hit { x: bx, y: py - 12.0, w: bw, h: 24.0, act: Act::SeekBar });
+        }
+
+        // transport row (36 px): 28 px boxes, 50 px apart, press feedback scale 0.8
+        let cy = top + 60.0 + 6.5 + 16.0 + 6.5 + 18.0;
+        let mx = ix + iw / 2.0;
+        let step = 28.0 + 50.0;
+        let dim = |ok: bool| if ok { a } else { a * 0.3 };
+        let col = |ok: bool| rgba(th.c[15], dim(ok));
+        let kinds = [
+            (Ctl::Prev, mx - step, m.can_prev, Act::Prev, 0usize),
+            (if m.playing { Ctl::Pause } else { Ctl::Play }, mx, m.can_control, Act::PlayPause, 1usize),
+            (Ctl::Next, mx + step, m.can_next, Act::Next, 2usize),
+        ];
+        for (kind, x, ok, act, i) in kinds {
+            ctl_icon(pm, kind, x, cy, self.ctl_scale[i].value(), col(ok));
+            if ok {
+                // hit target is larger than the 28 px visual box
+                hits.push(Hit { x: x - 22.0, y: cy - 20.0, w: 44.0, h: 40.0, act });
+            }
+        }
+        hits.push(Hit { x: ix, y: iy, w: iw, h: 165.0, act: Act::MediaToggle });
+    }
+
+    fn draw_ws_osd(&self, pm: &mut Pixmap, cx: &Ctx, ix: f32, iy: f32, iw: f32, ih: f32, a: f32) {
+        let th = cx.theme;
+        let label = format!("Workspace {}", cx.ws_name);
+        let dots: f32 = cx
+            .ws_ids
+            .iter()
+            .map(|id| if *id == cx.ws_active { 22.0 } else { 8.0 })
+            .sum::<f32>()
+            + 6.0 * (cx.ws_ids.len().saturating_sub(1)) as f32;
+        let lw = ui::width(cx.fonts, &ui::WORKSPACE, &label);
+        let total = dots + 14.0 + lw;
+        let mut x = ix + (iw - total) / 2.0;
+        let cy = iy + ih / 2.0;
+        for id in cx.ws_ids {
+            let active = *id == cx.ws_active;
+            let dw = if active { 22.0 } else { 8.0 };
+            let col = if active { th.c[15] } else { th.c[8] };
+            fill_rrect(pm, x, cy - 4.0, dw, 8.0, 4.0, rgba(col, a));
+            x += dw + 6.0;
+        }
+        x += 14.0 - 6.0;
+        ui::draw(pm, cx.fonts, &ui::WORKSPACE, x, cy, th.c[15], a, &label);
+    }
+
+
+    fn draw_pill(&self, pm: &mut Pixmap, cx: &Ctx, ix: f32, iy: f32, iw: f32, a: f32, hits: &mut Vec<Hit>) {
+        let Some(n) = cx.latest else { return };
+        let th = cx.theme;
+        let row_w = pill_width(cx) - 36.0;
+        let left = ix + (iw - row_w) / 2.0;
+        let cy = iy + 25.0;
+        fill_circle(pm, left + 15.0, cy, 15.0, rgba(th.c[4], 0.18 * a));
+        bell(pm, left + 15.0, cy - 1.0, 1.0, rgba(th.c[4], a));
+        let tx = left + 42.0;
+        let tw = row_w - 42.0;
+        let app = if n.app.is_empty() { "Notification" } else { n.app.as_str() };
+        let app = elide(&cx.fonts.bold, 11.0, app, tw);
+        let prim = elide(&cx.fonts.bold, 14.0, primary_text(n), tw);
+        Self::bold(pm, cx, 11.0, tx, cy - 9.0, th.c[8], a, &app);
+        Self::bold(pm, cx, 14.0, tx, cy + 8.0, th.c[15], a, &prim);
+        hits.push(Hit { x: ix, y: iy, w: iw, h: 50.0, act: Act::NotifPill });
+    }
+
+    fn draw_expanded(&self, pm: &mut Pixmap, cx: &Ctx, ix: f32, iy: f32, a: f32, hits: &mut Vec<Hit>) {
+        let Some(n) = cx.latest else { return };
+        let th = cx.theme;
+        let lay = exp_layout(cx, n);
+        let x0 = ix + 22.0;
+        let inner_w = CENTER_W - 44.0;
+        let cy = iy + 22.0 + 15.0;
+        fill_circle(pm, x0 + 15.0, cy, 15.0, rgba(th.c[4], 0.18 * a));
+        bell(pm, x0 + 15.0, cy - 1.0, 1.0, rgba(th.c[4], a));
+        let app = if n.app.is_empty() { "Notification" } else { n.app.as_str() };
+        let app = elide(&cx.fonts.bold, 12.0, app, inner_w - 80.0);
+        Self::bold(pm, cx, 12.0, x0 + 40.0, cy, th.c[8], a, &app);
+        // close button
+        let bx = x0 + inner_w - 13.0;
+        draw_x(pm, bx, cy, 4.0, rgba(th.c[8], a));
+        hits.push(Hit { x: bx - 15.0, y: cy - 15.0, w: 30.0, h: 30.0, act: Act::Dismiss(n.id) });
+
+        let mut y = iy + 22.0 + 30.0 + 10.0 + 10.0;
+        for l in &lay.title {
+            Self::bold(pm, cx, 16.0, x0, y, th.c[15], a, l);
+            y += 20.0;
+        }
+        if !lay.body.is_empty() {
+            y += 10.0 - 4.0;
+            for l in &lay.body {
+                draw_text(pm, &cx.fonts.regular, 13.0, x0, y, th.c[15], a * 0.78, l);
+                y += 17.0;
+            }
+        }
+        hits.push(Hit { x: ix, y: iy, w: CENTER_W, h: lay.h, act: Act::NotifPill });
+    }
+
+    fn draw_center(&mut self, pm: &mut Pixmap, cx: &Ctx, ix: f32, iy: f32, ih: f32, a: f32, hits: &mut Vec<Hit>) {
+        let th = cx.theme;
+        let n = cx.notifs.len();
+        let list_top = iy + HEADER_H;
+        let view_h = (ih - HEADER_H - 16.0).max(0.0);
+        let content_h = list_height(cx);
+        let max_scroll = (content_h - view_h).max(0.0);
+        self.notif_scroll = self.notif_scroll.clamp(0.0, max_scroll);
+        self.notif_scroll_a.set(self.notif_scroll);
+        let scroll = self.notif_scroll_a.value().clamp(0.0, max_scroll);
+
+        if n == 0 {
+            let mx = ix + CENTER_W / 2.0;
+            let my = iy + HEADER_H + (ih - HEADER_H) / 2.0;
+            bell(pm, mx, my - 30.0, 3.0, rgba(th.c[8], 0.7 * a));
+            text_centered(pm, &cx.fonts.bold, 16.0, mx, my + 18.0, th.c[15], a, "No notifications");
+            text_centered(pm, &cx.fonts.regular, 12.0, mx, my + 40.0, th.c[8], a, "You're all caught up!");
+        } else {
+            let card_x = ix + 16.0;
+            let card_w = CENTER_W - 32.0;
+            let mut y = list_top - scroll;
+            // newest first would differ from original (oldest first); keep original order
+            for note in cx.notifs {
+                let ch = card_height(cx, note);
+                if y + ch > iy && y < iy + ih {
+                    draw_card(pm, cx, note, card_x, y, card_w, a);
+                    if y > iy + HEADER_H - 20.0 {
+                        let bx = card_x + card_w - 14.0 - 13.0;
+                        let by = y + 14.0 + 16.0;
+                        hits.push(Hit { x: bx - 13.0, y: by - 13.0, w: 26.0, h: 26.0, act: Act::Dismiss(note.id) });
+                    }
+                }
+                y += ch + 10.0;
+            }
+        }
+
+        // header drawn last so scrolled cards slide under it
+        // cover for scrolled cards: must fade with the content (alpha `a`), else it stays opaque
+        // over the incoming state and pops off when the outgoing content ends
+        fill_rect(pm, ix, iy, CENTER_W, HEADER_H, rgba(th.c[0], a));
+        let title = if n > 0 { format!("Notifications ({n})") } else { "Notifications".to_string() };
+        Self::bold(pm, cx, 18.0, ix + 16.0, iy + 16.0 + 12.0, th.c[15], a, &title);
+        if n > 0 {
+            let lbl = "Clear All";
+            let lw = text_width(&cx.fonts.regular, 12.0, lbl);
+            let lx = ix + CENTER_W - 16.0 - lw;
+            draw_text(pm, &cx.fonts.regular, 12.0, lx, iy + 16.0 + 12.0, th.c[15], a, lbl);
+            hits.push(Hit { x: lx - 8.0, y: iy + 10.0, w: lw + 16.0, h: 36.0, act: Act::ClearAll });
+        }
+        fill_rect(pm, ix + 16.0, iy + 16.0 + 24.0 + 14.0, CENTER_W - 32.0, 1.0, rgba([255, 255, 255], 0.12 * a));
+    }
+
+
+    fn draw_osd(&self, pm: &mut Pixmap, cx: &Ctx, ix: f32, iy: f32, iw: f32, a: f32) {
+        let th = cx.theme;
+        let v = self.osd.value().clamp(0.0, 1.0);
+        let cy = iy + 30.0;
+        let x = ix + 16.0;
+        match cx.osd_kind {
+            OsdKind::Volume => draw_speaker(pm, x + 10.0, cy, v, cx.muted, rgba(th.c[15], a)),
+            OsdKind::Brightness => draw_sun(pm, x + 10.0, cy, v, rgba(th.c[15], a)),
+        }
+        let txt = format!("{}%", (v * 100.0).round() as i32);
+        let tw = ui::width(cx.fonts, &ui::OSD_VALUE, "100%");
+        let bx = x + 20.0 + 16.0;
+        let bw = (ix + iw - 16.0 - tw - 16.0 - bx).max(10.0);
+        fill_rrect(pm, bx, cy - 4.0, bw, 8.0, 4.0, rgba(th.c[8], a));
+        if v > 0.0 {
+            fill_rrect(pm, bx, cy - 4.0, (bw * v).max(8.0), 8.0, 4.0, rgba(th.c[15], a));
+        }
+        let vw = ui::width(cx.fonts, &ui::OSD_VALUE, &txt);
+        ui::draw(pm, cx.fonts, &ui::OSD_VALUE, ix + iw - 16.0 - vw, cy, th.c[15], a, &txt);
+    }
+
+    fn draw_power(&self, pm: &mut Pixmap, cx: &Ctx, ix: f32, iy: f32, iw: f32, a: f32, hits: &mut Vec<Hit>) {
+        let th = cx.theme;
+        text_centered(pm, &cx.fonts.bold, 14.0, ix + iw / 2.0, iy + 23.0, th.c[15], a, "Power");
+        let labels = ["Lock", "Sleep", "Restart", "Shut Down"];
+        let danger = [false, false, true, true];
+        let cy = iy + 84.0;
+        for i in 0..4usize {
+            let x = ix + iw / 2.0 + (i as f32 - 1.5) * 88.0;
+            let p = self.power[i].value().clamp(0.0, 1.0);
+            let armed = cx.power_armed == Some(i);
+            let scale = 0.8 + 0.35 * p;
+            let al = a * (0.6 + 0.4 * p);
+            let r = 26.0 * scale;
+            let fill = if armed { rgba(th.c[1], 0.22 * al) } else { rgba([255, 255, 255], 0.05 * al) };
+            fill_circle(pm, x, cy, r, fill);
+            if p > 0.002 {
+                let bc = if armed { rgba(th.c[1], al) } else { rgba([255, 255, 255], 0.1 * p * a) };
+                stroke_rrect(pm, x - r + 1.0, cy - r + 1.0, 2.0 * r - 2.0, 2.0 * r - 2.0, r - 1.0, 2.0, bc);
+            }
+            power_icon(pm, i, x, cy, scale, rgba(th.c[15], al), rgba(th.c[0], al));
+            let (lbl, col) = if armed {
+                ("Confirm?", th.c[1])
+            } else {
+                (labels[i], mix_rgb(th.c[8], th.c[15], p))
+            };
+            text_centered(pm, &cx.fonts.regular, 12.0, x, cy + r + 12.0, col, al, lbl);
+            let _ = danger[i];
+            hits.push(Hit { x: x - 30.0, y: cy - 30.0, w: 60.0, h: 60.0, act: Act::PowerItem(i as u8) });
+        }
+    }
+
+    fn draw_launcher(&self, pm: &mut Pixmap, cx: &Ctx, ix: f32, iy: f32, iw: f32, a: f32, hits: &mut Vec<Hit>) {
+        let th = cx.theme;
+        let l = cx.launcher;
+        // search pill
+        let sx = ix + (iw - 360.0) / 2.0;
+        let sy = iy + 20.0;
+        let cy = sy + 20.0;
+        fill_rrect(pm, sx, sy, 360.0, 40.0, 20.0, rgba([255, 255, 255], 0.08 * a));
+        stroke_rrect(pm, sx + 0.5, sy + 0.5, 359.0, 39.0, 20.0, 1.0, rgba([255, 255, 255], 0.04 * a));
+        stroke_rrect(pm, sx + 16.0, cy - 6.0, 10.0, 10.0, 5.0, 1.5, rgba(th.c[8], a));
+        line(pm, sx + 25.0, cy + 3.0, sx + 29.0, cy + 7.0, 1.5, rgba(th.c[8], a));
+        let tx = sx + 16.0 + 14.0 + 10.0;
+        let max_w = 360.0 - 16.0 - 14.0 - 10.0 - 16.0;
+        if l.query.is_empty() {
+            draw_text(pm, &cx.fonts.regular, 14.0, tx, cy, th.c[8], a, "Search apps...");
+            line(pm, tx - 1.0, cy - 8.0, tx - 1.0, cy + 8.0, 1.2, rgba(th.c[15], a * 0.8));
+        } else {
+            // keep the tail visible when the query is longer than the field
+            let mut shown: String = l.query.clone();
+            while text_width(&cx.fonts.regular, 14.0, &shown) > max_w && !shown.is_empty() {
+                shown.remove(0);
+            }
+            let w = draw_text(pm, &cx.fonts.regular, 14.0, tx, cy, th.c[15], a, &shown);
+            line(pm, tx + w + 1.0, cy - 8.0, tx + w + 1.0, cy + 8.0, 1.2, rgba(th.c[15], a * 0.8));
+        }
+
+        // carousel
+        let n = l.results.len();
+        let top = iy + 84.0;
+        if n == 0 {
+            let msg = if l.query.is_empty() { "Type to search • Ctrl+F stars an app" } else { "No apps found" };
+            text_centered(pm, &cx.fonts.regular, 13.0, ix + iw / 2.0, top + 40.0, th.c[8], a, msg);
+            return;
+        }
+        let vis = n.min(MAX_VISIBLE);
+        let first = l.first_visible();
+        let row_w = vis as f32 * 110.0 + (vis as f32 - 1.0) * 12.0;
+        let start_x = if l.query.trim().is_empty() { ix + 20.0 } else { ix + (iw - row_w) / 2.0 };
+        for k in 0..vis {
+            let idx = first + k;
+            let app = &l.results[idx];
+            let x = start_x + k as f32 * 122.0;
+            let cur = idx == l.cur;
+            let tile_x = x + 23.0;
+            let tile_y = top + 8.0;
+            fill_rrect(pm, tile_x, tile_y, 64.0, 64.0, 16.0, rgba([255, 255, 255], 0.05 * a));
+            match l.icon_for(&app.icon) {
+                Some(ic) => draw_art(pm, Some(ic), tile_x + 8.0, tile_y + 8.0, 48.0, 10.0, a, th.c[8]),
+                None => {
+                    let letter: String = app.name.chars().next().map(|c| c.to_uppercase().to_string()).unwrap_or_default();
+                    text_centered(pm, &cx.fonts.bold, 26.0, tile_x + 32.0, tile_y + 32.0, th.c[8], a, &letter);
+                }
+            }
+            if cur {
+                stroke_rrect(pm, tile_x + 1.0, tile_y + 1.0, 62.0, 62.0, 15.0, 2.0, rgba(th.c[4], a));
+            }
+            if l.is_fav(&app.name) {
+                star(pm, tile_x + 54.0, tile_y + 10.0, 5.0, rgba(th.c[3], a));
+            }
+            let name = elide(&cx.fonts.regular, 12.0, &app.name, 104.0);
+            text_centered(pm, &cx.fonts.regular, 12.0, x + 55.0, tile_y + 64.0 + 16.0, if cur { th.c[15] } else { th.c[8] }, a, &name);
+            hits.push(Hit { x, y: top, w: 110.0, h: 116.0, act: Act::AppPick(idx as u16) });
+        }
+    }
+
+
+    fn draw_timer_compact(&self, pm: &mut Pixmap, cx: &Ctx, ix: f32, iy: f32, iw: f32, a: f32, hits: &mut Vec<Hit>) {
+        let th = cx.theme;
+        let t = cx.timer;
+        let txt = if t.finished { "Time's up".to_string() } else { fmt_clock(cx.timer_rem) };
+        let tw = ui::width(cx.fonts, &ui::CLOCK, &txt);
+        let total = 14.0 + 8.0 + tw;
+        let x0 = ix + (iw - total) / 2.0;
+        let cy = iy + 20.0;
+        let col = if t.finished { th.c[1] } else { th.c[4] };
+        clock_icon(pm, x0 + 7.0, cy, 6.0, rgba(col, a));
+        ui::draw(pm, cx.fonts, &ui::CLOCK, x0 + 22.0, cy, th.c[15], a, &txt);
+        hits.push(Hit { x: ix, y: iy, w: iw, h: 40.0, act: Act::TimerExpand });
+    }
+
+    fn draw_timer_expanded(&self, pm: &mut Pixmap, cx: &Ctx, ix: f32, iy: f32, iw: f32, a: f32, hits: &mut Vec<Hit>) {
+        let th = cx.theme;
+        let t = cx.timer;
+        let x0 = ix + 18.0;
+        let w = iw - 36.0;
+        let red = th.c[1];
+        // header
+        let hy = iy + 26.0;
+        let (title, tcol) = if t.finished { ("Time's up", red) } else { ("Timer", th.c[8]) };
+        draw_text(pm, &cx.fonts.regular, 13.0, x0, hy, tcol, a, title);
+        draw_x(pm, x0 + w - 7.0, hy, 4.5, rgba(th.c[8], a));
+        hits.push(Hit { x: x0 + w - 22.0, y: hy - 15.0, w: 30.0, h: 30.0, act: Act::TimerClose });
+        // big time
+        let big = fmt_clock(cx.timer_rem);
+        text_centered(pm, &cx.fonts.bold, 40.0, ix + iw / 2.0, iy + 78.0, th.c[15], a, &big);
+        text_centered(pm, &cx.fonts.bold, 40.0, ix + iw / 2.0 + 0.4, iy + 78.0, th.c[15], if cx.fonts.fake_bold { a } else { 0.0 }, &big);
+        // progress
+        let by = iy + 118.0;
+        fill_rrect(pm, x0, by, w, 4.0, 2.0, rgba([255, 255, 255], 0.05 * a));
+        if t.total > 0 {
+            let f = (cx.timer_rem as f32 / t.total as f32).clamp(0.0, 1.0);
+            if f > 0.0 {
+                fill_rrect(pm, x0, by, (w * f).max(4.0), 4.0, 2.0, rgba(th.c[4], a));
+            }
+        }
+        // buttons
+        let bw = (w - 16.0) / 3.0;
+        let y = iy + 156.0;
+        fill_rrect(pm, x0, y, bw, 36.0, 10.0, rgba([255, 255, 255], 0.05 * a));
+        text_centered(pm, &cx.fonts.regular, 12.0, x0 + bw / 2.0, y + 18.0, th.c[15], a, "+1m");
+        hits.push(Hit { x: x0, y, w: bw, h: 36.0, act: Act::TimerAddMin });
+        let x1 = x0 + bw + 8.0;
+        fill_rrect(pm, x1, y, bw, 36.0, 10.0, rgba(th.c[4], a));
+        let lbl = if t.running { "Pause" } else { "Resume" };
+        Self::bold(pm, cx, 12.0, x1 + bw / 2.0 - text_width(&cx.fonts.bold, 12.0, lbl) / 2.0, y + 18.0, [0, 0, 0], a, lbl);
+        hits.push(Hit { x: x1, y, w: bw, h: 36.0, act: Act::TimerPause });
+        let x2 = x1 + bw + 8.0;
+        fill_rrect(pm, x2, y, bw, 36.0, 10.0, rgba(red, 0.15 * a));
+        text_centered(pm, &cx.fonts.regular, 12.0, x2 + bw / 2.0, y + 18.0, red, a, "Cancel");
+        hits.push(Hit { x: x2, y, w: bw, h: 36.0, act: Act::TimerCancel });
+    }
+
+    fn draw_timer_setup(&self, pm: &mut Pixmap, cx: &Ctx, ix: f32, iy: f32, iw: f32, a: f32, hits: &mut Vec<Hit>) {
+        let th = cx.theme;
+        let t = cx.timer;
+        let x0 = ix + 16.0;
+        let w = iw - 32.0;
+        // title + close
+        let ty = iy + 16.0 + 10.0;
+        Self::bold(pm, cx, 16.0, x0, ty, th.c[15], a, "Set Timer");
+        draw_x(pm, x0 + w - 7.0, ty, 4.5, rgba(th.c[8], a));
+        hits.push(Hit { x: x0 + w - 22.0, y: ty - 15.0, w: 30.0, h: 30.0, act: Act::TimerClose });
+        // presets
+        let presets = [1, 5, 10, 15, 20, 30];
+        let pw = (w - 8.0 * 5.0) / 6.0;
+        let py = iy + 50.0;
+        for (i, m) in presets.iter().enumerate() {
+            let x = x0 + i as f32 * (pw + 8.0);
+            let sel = t.total == *m as i64 * 60;
+            fill_rrect(pm, x, py, pw, 34.0, 10.0, if sel { rgba(th.c[4], a) } else { rgba([255, 255, 255], 0.05 * a) });
+            let lbl = format!("{m}m");
+            let col = if sel { [0, 0, 0] } else { th.c[15] };
+            text_centered(pm, &cx.fonts.regular, 12.0, x + pw / 2.0, py + 17.0, col, a, &lbl);
+            hits.push(Hit { x, y: py, w: pw, h: 34.0, act: Act::TimerPreset(i as u8) });
+        }
+        // custom row
+        let ry = iy + 98.0;
+        draw_text(pm, &cx.fonts.regular, 12.0, x0, ry + 17.0, th.c[8], a, "Custom");
+        let set_x = x0 + w - 46.0;
+        let min_x = set_x - 8.0 - 54.0;
+        let hr_x = min_x - 8.0 - 54.0;
+        for (bx, field, unit, which) in [(hr_x, &t.h, "h", 1u8), (min_x, &t.m, "m", 2u8)] {
+            fill_rrect(pm, bx, ry, 54.0, 34.0, 10.0, rgba([255, 255, 255], 0.05 * a));
+            let focused = t.focus == which;
+            if focused {
+                stroke_rrect(pm, bx + 0.5, ry + 0.5, 53.0, 33.0, 10.0, 1.0, rgba(th.c[4], a));
+            }
+            let uw = text_width(&cx.fonts.regular, 11.0, unit);
+            let content = 16.0 + 3.0 + uw;
+            let sx = bx + (54.0 - content) / 2.0;
+            let dw = text_width(&cx.fonts.regular, 13.0, field);
+            draw_text(pm, &cx.fonts.regular, 13.0, sx + 16.0 - dw, ry + 17.0, th.c[15], a, field);
+            if focused {
+                line(pm, sx + 17.0, ry + 9.0, sx + 17.0, ry + 25.0, 1.2, rgba(th.c[15], a * 0.8));
+            }
+            draw_text(pm, &cx.fonts.regular, 11.0, sx + 19.0, ry + 17.0, th.c[8], a, unit);
+            hits.push(Hit { x: bx, y: ry, w: 54.0, h: 34.0, act: Act::TimerFocus(which) });
+        }
+        fill_rrect(pm, set_x, ry, 46.0, 34.0, 10.0, rgba(th.c[4], a));
+        let sw = text_width(&cx.fonts.bold, 12.0, "Set");
+        Self::bold(pm, cx, 12.0, set_x + 23.0 - sw / 2.0, ry + 17.0, [0, 0, 0], a, "Set");
+        hits.push(Hit { x: set_x, y: ry, w: 46.0, h: 34.0, act: Act::TimerSet });
+        // start
+        let sy = iy + 254.0 - 16.0 - 40.0;
+        fill_rrect(pm, x0, sy, w, 40.0, 12.0, rgba(th.c[4], a));
+        let lbl = format!("Start {}", fmt_clock(t.total));
+        let lw = text_width(&cx.fonts.bold, 14.0, &lbl);
+        Self::bold(pm, cx, 14.0, ix + iw / 2.0 - lw / 2.0, sy + 20.0, [0, 0, 0], a, &lbl);
+        hits.push(Hit { x: x0, y: sy, w, h: 40.0, act: Act::TimerStart });
+    }
+
+
+    // ======================= DASHBOARD =======================
+
+    fn draw_dashboard(&mut self, pm: &mut Pixmap, cx: &Ctx, ix: f32, iy: f32, iw: f32, a: f32, hits: &mut Vec<Hit>) {
+        let a = a * self.pulse.value();
+        match cx.dash.view {
+            DView::Main => self.dash_main(pm, cx, ix, iy, iw, a, hits),
+            DView::Wifi => self.dash_wifi(pm, cx, ix, iy, iw, a, hits),
+            DView::WifiDetail => self.dash_wifi_detail(pm, cx, ix, iy, iw, a, hits),
+            DView::WifiPassword => self.dash_wifi_password(pm, cx, ix, iy, iw, a, hits),
+            DView::Bt => self.dash_bt(pm, cx, ix, iy, iw, a, hits),
+            DView::BtDetail => self.dash_bt_detail(pm, cx, ix, iy, iw, a, hits),
+            DView::Settings => self.dash_settings(pm, cx, ix, iy, iw, a, hits),
+        }
+    }
+
+    fn dash_header(pm: &mut Pixmap, cx: &Ctx, ix: f32, iy: f32, title: &str, a: f32, hits: &mut Vec<Hit>) {
+        let th = cx.theme;
+        fill_circle(pm, ix + 32.0, iy + 32.0, 16.0, rgba([255, 255, 255], 0.1 * a));
+        chevron(pm, ix + 32.0, iy + 32.0, 5.0, true, rgba(th.c[15], a));
+        Self::bold(pm, cx, 16.0, ix + 16.0 + 32.0 + 8.0, iy + 32.0, th.c[15], a, title);
+        hits.push(Hit { x: ix + 12.0, y: iy + 12.0, w: 40.0, h: 40.0, act: Act::DashBack });
+    }
+
+    fn dash_main(&self, pm: &mut Pixmap, cx: &Ctx, ix: f32, iy: f32, iw: f32, a: f32, hits: &mut Vec<Hit>) {
+        let th = cx.theme;
+        let d = cx.dash;
+        let blue = th.c[4];
+        let green = th.c[2];
+
+        // time + date + battery + gear
+        let tcy = iy + 16.0 + 13.0;
+        let time = cx.now.dash_time();
+        let tw = Self::bold(pm, cx, 22.0, ix + 16.0, tcy, th.c[15], a, &time);
+        let date = format!(
+            "{}, {} {}",
+            crate::timeinfo::WEEKDAYS_SHORT[(cx.now.wday % 7) as usize],
+            crate::timeinfo::MONTHS_SHORT[cx.now.mon as usize],
+            cx.now.mday
+        );
+        draw_text(pm, &cx.fonts.regular, 13.0, ix + 16.0 + tw + 8.0, tcy + 3.0, th.c[8], a, &date);
+        let gear_left = ix + iw - 16.0 - 28.0;
+        if let Some(b) = cx.batt {
+            let txt = format!("{}%", b.pct);
+            let w2 = text_width(&cx.fonts.bold, 12.0, &txt);
+            let rx = gear_left - 10.0;
+            let col = if b.pct <= 20 && !b.charging { th.c[1] } else { th.c[15] };
+            Self::bold(pm, cx, 12.0, rx - w2, tcy, col, a, &txt);
+            draw_battery(pm, rx - w2 - 6.0 - 20.0, tcy, b.pct, b.charging, col, a);
+        }
+        // settings gear (28 px button)
+        let (gcx, gcy) = (ix + iw - 16.0 - 14.0, tcy);
+        fill_circle(pm, gcx, gcy, 14.0, rgba([255, 255, 255], 0.08 * a));
+        let ic = rgba(th.c[15], a);
+        for i in 0..8 {
+            let (sn, cs) = (i as f32 * 45.0_f32).to_radians().sin_cos();
+            line(pm, gcx + 6.0 * cs, gcy + 6.0 * sn, gcx + 8.6 * cs, gcy + 8.6 * sn, 2.4, ic);
+        }
+        fill_circle(pm, gcx, gcy, 6.2, ic);
+        fill_circle(pm, gcx, gcy, 2.4, rgba(th.c[0], a));
+        hits.push(Hit { x: gcx - 16.0, y: gcy - 16.0, w: 32.0, h: 32.0, act: Act::DashSettings });
+
+        // cards
+        let cy0 = iy + 54.0;
+        let cw = (iw - 32.0 - 16.0) / 2.0;
+        for (i, (title, on, sub)) in [
+            ("Wi-Fi", d.wifi_enabled, if d.wifi_enabled { d.wifi_ssid.clone() } else { "Off".to_string() }),
+            ("Bluetooth", d.bt_powered, if d.bt_powered { d.bt_summary() } else { "Off".to_string() }),
+        ]
+        .iter()
+        .enumerate()
+        {
+            let x = ix + 16.0 + i as f32 * (cw + 16.0);
+            fill_rrect(pm, x, cy0, cw, 92.0, 18.0, rgba([255, 255, 255], 0.08 * a));
+            let ic = if *on { rgba(blue, a) } else { rgba([255, 255, 255], 0.2 * a) };
+            fill_circle(pm, x + 14.0 + 14.0, cy0 + 14.0 + 14.0, 14.0, ic);
+            let white = rgba([255, 255, 255], a);
+            if i == 0 {
+                wifi_icon(pm, x + 28.0, cy0 + 28.0, 13.0, white);
+            } else {
+                bt_icon(pm, x + 28.0, cy0 + 28.0, 14.0, white);
+            }
+            // toggle
+            let tx = x + cw - 14.0 - 38.0;
+            draw_toggle(pm, tx, cy0 + 17.0, self.toggles[i].value(), green, a);
+            hits.push(Hit { x: tx - 6.0, y: cy0 + 11.0, w: 50.0, h: 34.0, act: if i == 0 { Act::WifiToggle } else { Act::BtToggle } });
+            // labels
+            Self::bold(pm, cx, 13.0, x + 14.0, cy0 + 56.0, th.c[15], a, title);
+            let sub = elide(&cx.fonts.regular, 11.0, sub, cw - 14.0 - 14.0 - 14.0);
+            draw_text(pm, &cx.fonts.regular, 11.0, x + 14.0, cy0 + 72.0, th.c[8], a, &sub);
+            chevron(pm, x + cw - 18.0, cy0 + 66.0, 4.0, false, rgba(th.c[8], a));
+            hits.push(Hit { x, y: cy0, w: cw, h: 92.0, act: if i == 0 { Act::DashWifi } else { Act::DashBt } });
+        }
+
+        // handle
+        fill_rrect(pm, ix + iw / 2.0 - 16.0, iy + 158.0, 32.0, 4.0, 2.0, rgba([255, 255, 255], 0.2 * a));
+
+        // sliders
+        let sy1 = iy + 174.0;
+        let sy2 = iy + 252.0;
+        slider(pm, cx, ix + 16.0, sy1, iw - 32.0, self.sl_bright.value(), 0, a, hits);
+        slider(pm, cx, ix + 16.0, sy2, iw - 32.0, self.sl_vol.value(), 1, a, hits);
+        // background click closes
+        hits.push(Hit { x: ix, y: iy, w: iw, h: 336.0, act: Act::DashClose });
+    }
+
+    fn dash_wifi(&mut self, pm: &mut Pixmap, cx: &Ctx, ix: f32, iy: f32, iw: f32, a: f32, hits: &mut Vec<Hit>) {
+        let th = cx.theme;
+        let d = cx.dash;
+        let blue = th.c[4];
+        let top = iy + 64.0;
+        let view_h = 336.0 - 64.0 - 16.0;
+        let n = d.wifi_list.len();
+
+        if !d.wifi_enabled || n == 0 {
+            let mx = ix + iw / 2.0;
+            let my = iy + 64.0 + view_h / 2.0;
+            wifi_icon(pm, mx, my - 18.0, 30.0, rgba(th.c[8], a * if d.wifi_enabled { 0.35 } else { 1.0 }));
+            let msg = if !d.wifi_enabled { "Wi-Fi is Off" } else { "No Networks Found" };
+            text_centered(pm, &cx.fonts.regular, 13.0, mx, my + 22.0, th.c[8], a, msg);
+        } else {
+            let content = n as f32 * 44.0 + (n as f32 - 1.0) * 8.0;
+            let max_scroll = (content - view_h).max(0.0);
+            self.dash_scroll = self.dash_scroll.clamp(0.0, max_scroll);
+            self.dash_scroll_a.set(self.dash_scroll);
+            let mut y = top - self.dash_scroll_a.value().clamp(0.0, max_scroll);
+            for (i, net) in d.wifi_list.iter().enumerate() {
+                if y + 44.0 > top - 4.0 && y < top + view_h {
+                    let bg = if net.inuse { rgba(th.c[4], 0.2 * a) } else { rgba([255, 255, 255], 0.05 * a) };
+                    fill_rrect(pm, ix + 16.0, y, iw - 32.0, 44.0, 12.0, bg);
+                    let col = if net.inuse { blue } else { th.c[15] };
+                    let sig_a = if net.signal >= 80 { 1.0 } else if net.signal >= 55 { 0.75 } else if net.signal >= 30 { 0.5 } else { 0.3 };
+                    wifi_icon(pm, ix + 16.0 + 12.0 + 8.0, y + 22.0, 15.0, rgba(col, a * sig_a));
+                    let name = elide(&cx.fonts.bold, 13.0, &net.ssid, iw - 32.0 - 12.0 - 26.0 - 10.0 - 50.0);
+                    Self::bold(pm, cx, 13.0, ix + 16.0 + 12.0 + 26.0 + 4.0, y + 22.0, col, a, &name);
+                    let rx = ix + iw - 16.0 - 12.0;
+                    if net.inuse {
+                        line(pm, rx - 12.0, y + 22.0, rx - 8.0, y + 26.0, 2.0, rgba(blue, a));
+                        line(pm, rx - 8.0, y + 26.0, rx, y + 17.0, 2.0, rgba(blue, a));
+                    } else {
+                        chevron(pm, rx - 4.0, y + 22.0, 4.0, false, rgba(th.c[8], a));
+                        if net.secured {
+                            lock_icon(pm, rx - 22.0, y + 22.0, rgba(th.c[8], a));
+                        }
+                    }
+                    if y > top - 20.0 {
+                        hits.push(Hit { x: ix + 16.0, y, w: iw - 32.0, h: 44.0, act: Act::WifiRow(i as u16) });
+                    }
+                }
+                y += 52.0;
+            }
+        }
+        // header covers scrolled rows
+        fill_rect(pm, ix, iy, iw, 64.0, rgba(th.c[0], a));
+        Self::dash_header(pm, cx, ix, iy, "Wi-Fi Networks", a, hits);
+        if d.wifi_scanning {
+            arc_stroke(pm, ix + iw - 16.0 - 7.0, iy + 32.0, 6.0, cx.vis_phase * 160.0, cx.vis_phase * 160.0 + 270.0, 2.0, rgba(th.c[8], a));
+        }
+    }
+
+    fn dash_wifi_detail(&self, pm: &mut Pixmap, cx: &Ctx, ix: f32, iy: f32, iw: f32, a: f32, hits: &mut Vec<Hit>) {
+        let th = cx.theme;
+        let d = cx.dash;
+        Self::dash_header(pm, cx, ix, iy, "Network Info", a, hits);
+        let mx = ix + iw / 2.0;
+        wifi_icon(pm, mx, iy + 110.0, 34.0, rgba(th.c[4], a));
+        text_centered(pm, &cx.fonts.bold, 16.0, mx, iy + 148.0, th.c[15], a, &elide(&cx.fonts.bold, 16.0, &d.target_ssid, iw - 48.0));
+        text_centered(pm, &cx.fonts.regular, 12.0, mx, iy + 170.0, th.c[8], a, "Connected");
+        let bw = iw - 32.0;
+        let y1 = iy + 336.0 - 16.0 - 44.0 - 16.0 - 44.0;
+        fill_rrect(pm, ix + 16.0, y1, bw, 44.0, 12.0, rgba([255, 255, 255], 0.08 * a));
+        text_centered(pm, &cx.fonts.regular, 14.0, mx, y1 + 22.0, th.c[15], a, "Disconnect");
+        hits.push(Hit { x: ix + 16.0, y: y1, w: bw, h: 44.0, act: Act::WifiDisconnect });
+        let y2 = iy + 336.0 - 16.0 - 44.0;
+        fill_rrect(pm, ix + 16.0, y2, bw, 44.0, 12.0, rgba(th.c[1], 0.15 * a));
+        text_centered(pm, &cx.fonts.regular, 14.0, mx, y2 + 22.0, th.c[1], a, "Forget This Network");
+        hits.push(Hit { x: ix + 16.0, y: y2, w: bw, h: 44.0, act: Act::WifiForget });
+    }
+
+    fn dash_wifi_password(&self, pm: &mut Pixmap, cx: &Ctx, ix: f32, iy: f32, iw: f32, a: f32, hits: &mut Vec<Hit>) {
+        let th = cx.theme;
+        let d = cx.dash;
+        let mx = ix + iw / 2.0;
+        match d.flow {
+            Flow::Password => {
+                Self::dash_header(pm, cx, ix, iy, "Enter Password", a, hits);
+                let net = format!("Network: {}", d.target_ssid);
+                draw_text(pm, &cx.fonts.regular, 13.0, ix + 20.0, iy + 78.0, th.c[8], a, &elide(&cx.fonts.regular, 13.0, &net, iw - 40.0));
+                let fy = iy + 96.0;
+                fill_rrect(pm, ix + 20.0, fy, iw - 40.0, 44.0, 12.0, rgba([255, 255, 255], 0.08 * a));
+                stroke_rrect(pm, ix + 20.5, fy + 0.5, iw - 41.0, 43.0, 12.0, 1.0, rgba([255, 255, 255], 0.2 * a));
+                let dots: String = "•".repeat(d.password.chars().count());
+                if d.password.is_empty() {
+                    draw_text(pm, &cx.fonts.regular, 14.0, ix + 32.0, fy + 22.0, th.c[8], a, "Enter network password...");
+                    line(pm, ix + 32.0, fy + 13.0, ix + 32.0, fy + 31.0, 1.2, rgba(th.c[15], a * 0.8));
+                } else {
+                    let mut shown = dots;
+                    while text_width(&cx.fonts.regular, 14.0, &shown) > iw - 40.0 - 24.0 && !shown.is_empty() {
+                        shown.remove(0);
+                    }
+                    let w = draw_text(pm, &cx.fonts.regular, 14.0, ix + 32.0, fy + 22.0, th.c[15], a, &shown);
+                    line(pm, ix + 33.0 + w, fy + 13.0, ix + 33.0 + w, fy + 31.0, 1.2, rgba(th.c[15], a * 0.8));
+                }
+                let by = iy + 336.0 - 20.0 - 44.0;
+                fill_rrect(pm, ix + 20.0, by, iw - 40.0, 44.0, 12.0, rgba(th.c[4], a));
+                let lw = text_width(&cx.fonts.bold, 14.0, "Connect");
+                Self::bold(pm, cx, 14.0, mx - lw / 2.0, by + 22.0, [255, 255, 255], a, "Connect");
+                hits.push(Hit { x: ix + 20.0, y: by, w: iw - 40.0, h: 44.0, act: Act::WifiConnectBtn });
+            }
+            _ => {
+                let cy = iy + 336.0 / 2.0 - 12.0;
+                match d.flow {
+                    Flow::Connecting => {
+                        arc_stroke(pm, mx, cy, 13.0, cx.vis_phase * 200.0, cx.vis_phase * 200.0 + 270.0, 3.0, rgba(th.c[4], a));
+                    }
+                    Flow::Success => {
+                        line(pm, mx - 9.0, cy, mx - 3.0, cy + 7.0, 3.0, rgba(th.c[2], a));
+                        line(pm, mx - 3.0, cy + 7.0, mx + 10.0, cy - 8.0, 3.0, rgba(th.c[2], a));
+                    }
+                    _ => {
+                        line(pm, mx, cy - 10.0, mx, cy + 2.0, 3.0, rgba(th.c[1], a));
+                        fill_circle(pm, mx, cy + 9.0, 2.0, rgba(th.c[1], a));
+                    }
+                }
+                let msg = match d.flow {
+                    Flow::Connecting => "Connecting...",
+                    Flow::Success => "Connected",
+                    _ => "Connection Failed",
+                };
+                text_centered(pm, &cx.fonts.bold, 14.0, mx, cy + 36.0, th.c[15], a, msg);
+                if d.flow == Flow::Error {
+                    text_centered(pm, &cx.fonts.regular, 12.0, mx, cy + 58.0, th.c[8], a, "Tap back to try again");
+                    fill_circle(pm, ix + 32.0, iy + 32.0, 16.0, rgba([255, 255, 255], 0.1 * a));
+                    chevron(pm, ix + 32.0, iy + 32.0, 5.0, true, rgba(th.c[15], a));
+                    hits.push(Hit { x: ix + 12.0, y: iy + 12.0, w: 40.0, h: 40.0, act: Act::DashBack });
+                }
+            }
+        }
+    }
+
+    fn dash_bt(&mut self, pm: &mut Pixmap, cx: &Ctx, ix: f32, iy: f32, iw: f32, a: f32, hits: &mut Vec<Hit>) {
+        let th = cx.theme;
+        let d = cx.dash;
+        let top = iy + 64.0;
+        let view_h = 336.0 - 64.0 - 16.0;
+
+        if !d.bt_available || !d.bt_powered || d.bt_devices.is_empty() {
+            let mx = ix + iw / 2.0;
+            let my = iy + 64.0 + view_h / 2.0;
+            bt_icon(pm, mx, my - 18.0, 30.0, rgba(th.c[8], a * if d.bt_available && d.bt_powered { 0.35 } else { 1.0 }));
+            let msg = if !d.bt_available {
+                "Bluetooth Unavailable"
+            } else if !d.bt_powered {
+                "Bluetooth is Off"
+            } else if d.bt_scanning {
+                "Searching..."
+            } else {
+                "No Devices Found"
+            };
+            text_centered(pm, &cx.fonts.regular, 13.0, mx, my + 22.0, th.c[8], a, msg);
+        } else {
+            // layout: section labels + 48px rows
+            let mut items: Vec<(Option<usize>, &str)> = Vec::new();
+            let mut last_rank = 9;
+            for (i, dev) in d.bt_devices.iter().enumerate() {
+                let rank = if dev.connected { 0 } else if dev.paired { 1 } else { 2 };
+                if rank != last_rank {
+                    last_rank = rank;
+                    items.push((None, ["CONNECTED", "MY DEVICES", "OTHER DEVICES"][rank]));
+                }
+                items.push((Some(i), ""));
+            }
+            let content: f32 = items.iter().map(|(i, _)| if i.is_some() { 48.0 } else { 14.0 }).sum::<f32>()
+                + 8.0 * (items.len() as f32 - 1.0);
+            self.dash_scroll = self.dash_scroll.clamp(0.0, (content - view_h).max(0.0));
+            self.dash_scroll_a.set(self.dash_scroll);
+            let mut y = top - self.dash_scroll_a.value().clamp(0.0, (content - view_h).max(0.0));
+            for (idx, label) in &items {
+                match idx {
+                    None => {
+                        if y + 14.0 > top - 4.0 && y < top + view_h {
+                            Self::bold(pm, cx, 10.0, ix + 20.0, y + 7.0, th.c[8], a, label);
+                        }
+                        y += 14.0 + 8.0;
+                    }
+                    Some(i) => {
+                        if y + 48.0 > top - 4.0 && y < top + view_h {
+                            let dev = &d.bt_devices[*i];
+                            let bg = if dev.connected { rgba(th.c[4], 0.2 * a) } else { rgba([255, 255, 255], 0.05 * a) };
+                            fill_rrect(pm, ix + 16.0, y, iw - 32.0, 48.0, 12.0, bg);
+                            let col = if dev.connected { th.c[4] } else { th.c[15] };
+                            bt_icon(pm, ix + 16.0 + 20.0, y + 24.0, 15.0, rgba(col, a));
+                            let nm = elide(&cx.fonts.bold, 13.0, &dev.name, iw - 32.0 - 36.0 - 12.0 - 40.0);
+                            Self::bold(pm, cx, 13.0, ix + 16.0 + 36.0, y + 17.0, col, a, &nm);
+                            let status = if dev.connected { "Connected" } else if dev.paired { "Paired" } else { "Not Paired" };
+                            draw_text(pm, &cx.fonts.regular, 11.0, ix + 16.0 + 36.0, y + 33.0, th.c[8], a, status);
+                            let bx = ix + iw - 16.0 - 12.0 - 14.0;
+                            fill_circle(pm, bx, y + 24.0, 14.0, rgba([255, 255, 255], 0.08 * a));
+                            chevron(pm, bx + 1.0, y + 24.0, 4.0, false, rgba(th.c[15], a));
+                            if y > top - 24.0 {
+                                hits.push(Hit { x: bx - 14.0, y: y + 10.0, w: 28.0, h: 28.0, act: Act::BtInfo(*i as u16) });
+                                hits.push(Hit { x: ix + 16.0, y, w: iw - 32.0, h: 48.0, act: Act::BtRow(*i as u16) });
+                            }
+                        }
+                        y += 48.0 + 8.0;
+                    }
+                }
+            }
+        }
+        fill_rect(pm, ix, iy, iw, 64.0, rgba(th.c[0], a));
+        Self::dash_header(pm, cx, ix, iy, "Bluetooth", a, hits);
+        if d.bt_scanning {
+            arc_stroke(pm, ix + iw - 16.0 - 7.0, iy + 32.0, 6.0, cx.vis_phase * 160.0, cx.vis_phase * 160.0 + 270.0, 2.0, rgba(th.c[8], a));
+        }
+    }
+
+    fn dash_bt_detail(&self, pm: &mut Pixmap, cx: &Ctx, ix: f32, iy: f32, iw: f32, a: f32, hits: &mut Vec<Hit>) {
+        let th = cx.theme;
+        Self::dash_header(pm, cx, ix, iy, "Device Info", a, hits);
+        let Some(dev) = cx.dash.bt_selected() else { return };
+        let mx = ix + iw / 2.0;
+        bt_icon(pm, mx - 0.0, iy + 78.0, 20.0, rgba(th.c[4], a));
+        text_centered(pm, &cx.fonts.bold, 15.0, mx, iy + 104.0, th.c[15], a, &elide(&cx.fonts.bold, 15.0, &dev.name, iw - 48.0));
+        let status = if dev.connected { "Connected" } else if dev.paired { "Paired" } else { "Not Paired" };
+        text_centered(pm, &cx.fonts.regular, 12.0, mx, iy + 124.0, th.c[8], a, status);
+
+        let mut y = iy + 142.0;
+        if let Some(b) = dev.battery {
+            fill_rrect(pm, ix + 16.0, y, iw - 32.0, 44.0, 14.0, rgba([255, 255, 255], 0.06 * a));
+            Self::bold(pm, cx, 13.0, ix + 32.0, y + 22.0, th.c[15], a, "Battery");
+            let t = format!("{b}%");
+            let tw = text_width(&cx.fonts.bold, 13.0, &t);
+            Self::bold(pm, cx, 13.0, ix + iw - 32.0 - tw, y + 22.0, th.c[4], a, &t);
+            y += 50.0;
+        }
+        if dev.paired {
+            fill_rrect(pm, ix + 16.0, y, iw - 32.0, 44.0, 14.0, rgba([255, 255, 255], 0.06 * a));
+            Self::bold(pm, cx, 13.0, ix + 32.0, y + 22.0, th.c[15], a, "Trusted");
+            let tx = ix + iw - 32.0 - 38.0;
+            draw_toggle(pm, tx, y + 11.0, self.toggles[2].value(), th.c[2], a);
+            hits.push(Hit { x: tx - 6.0, y: y + 2.0, w: 50.0, h: 40.0, act: Act::BtTrust });
+        }
+        let bw = iw - 32.0;
+        let yb = iy + 336.0 - 16.0 - 44.0;
+        let (conn_y, forget) = if dev.paired { (yb - 8.0 - 44.0, true) } else { (yb, false) };
+        fill_rrect(pm, ix + 16.0, conn_y, bw, 44.0, 12.0, rgba([255, 255, 255], 0.08 * a));
+        let lbl = if dev.connected { "Disconnect" } else if dev.paired { "Connect" } else { "Pair" };
+        text_centered(pm, &cx.fonts.regular, 14.0, mx, conn_y + 22.0, th.c[15], a, lbl);
+        hits.push(Hit { x: ix + 16.0, y: conn_y, w: bw, h: 44.0, act: Act::BtConnToggle });
+        if forget {
+            fill_rrect(pm, ix + 16.0, yb, bw, 44.0, 12.0, rgba(th.c[1], 0.15 * a));
+            text_centered(pm, &cx.fonts.regular, 14.0, mx, yb + 22.0, th.c[1], a, "Forget This Device");
+            hits.push(Hit { x: ix + 16.0, y: yb, w: bw, h: 44.0, act: Act::BtForget });
+        }
+    }
+
+    fn dash_settings(&mut self, pm: &mut Pixmap, cx: &Ctx, ix: f32, iy: f32, iw: f32, a: f32, hits: &mut Vec<Hit>) {
+        let th = cx.theme;
+        let green = th.c[2];
+        let top = iy + 64.0;
+        let view_h = 336.0 - 64.0 - 16.0;
+
+        let rows = &crate::config::ROWS;
+        let content: f32 = rows.iter().map(|r| crate::config::row_height(r.kind)).sum::<f32>()
+            + 8.0 * (rows.len().saturating_sub(1)) as f32;
+        let max_scroll = (content - view_h).max(0.0);
+        self.dash_scroll = self.dash_scroll.clamp(0.0, max_scroll);
+        self.dash_scroll_a.set(self.dash_scroll);
+        let mut y = top - self.dash_scroll_a.value().clamp(0.0, max_scroll);
+
+        for row in rows {
+            let h = crate::config::row_height(row.kind);
+            let visible = y + h > top - 4.0 && y < top + view_h;
+            if visible {
+                match row.kind {
+                    crate::config::RowKind::Section => {
+                        Self::bold(pm, cx, 10.0, ix + 20.0, y + 7.0, th.c[8], a, row.label);
+                    }
+                    crate::config::RowKind::Toggle => {
+                        let x = ix + 16.0;
+                        let w = iw - 32.0;
+                        fill_rrect(pm, x, y, w, 44.0, 12.0, rgba([255, 255, 255], 0.05 * a));
+                        draw_text(pm, &cx.fonts.regular, 13.0, x + 14.0, y + 22.0, th.c[15], a, row.label);
+                        let knob = self
+                            .knob_set
+                            .get(row.id as usize)
+                            .map(|t| t.value())
+                            .unwrap_or(0.0);
+                        draw_toggle(pm, x + w - 14.0 - 38.0, y + 11.0, knob, green, a);
+                        // clamp to the list viewport so scrolled rows never cover the header
+                        let hy = y.max(top);
+                        let hb = (y + 44.0).min(top + view_h);
+                        if hb > hy {
+                            hits.push(Hit { x, y: hy, w, h: hb - hy, act: Act::SetToggle(row.id) });
+                        }
+                    }
+                    crate::config::RowKind::Text => {
+                        let x = ix + 16.0;
+                        let w = iw - 32.0;
+                        draw_text(pm, &cx.fonts.regular, 11.0, x + 14.0, y + 10.0, th.c[8], a, row.label);
+                        let bx = x + 14.0;
+                        let bw = w - 28.0;
+                        let by = y + 20.0;
+                        fill_rrect(pm, bx, by, bw, 28.0, 8.0, rgba([255, 255, 255], 0.08 * a));
+                        let editing = cx.dash.set_edit == Some(row.id);
+                        let border = if editing { th.c[4] } else { [255, 255, 255] };
+                        let ba = if editing { a } else { 0.12 * a };
+                        stroke_rrect(pm, bx + 0.5, by + 0.5, bw - 1.0, 27.0, 8.0, 1.0, rgba(border, ba));
+                        let tx = bx + 10.0;
+                        let max_w = bw - 20.0;
+                        if editing {
+                            let mut shown = cx.dash.set_buf.clone();
+                            while !shown.is_empty() && text_width(&cx.fonts.regular, 12.0, &shown) > max_w - 2.0 {
+                                shown.remove(0);
+                            }
+                            let tw = draw_text(pm, &cx.fonts.regular, 12.0, tx, by + 14.0, th.c[15], a, &shown);
+                            line(pm, tx + tw + 1.0, by + 7.0, tx + tw + 1.0, by + 21.0, 1.2, rgba(th.c[15], a * 0.8));
+                        } else {
+                            let val = crate::config::text_get(cx.cfg, row.id);
+                            let shown = elide_start(&cx.fonts.regular, 12.0, &val, max_w);
+                            draw_text(pm, &cx.fonts.regular, 12.0, tx, by + 14.0, th.c[15], a, &shown);
+                        }
+                        let hy = y.max(top);
+                        let hb = (y + 58.0).min(top + view_h);
+                        if hb > hy {
+                            hits.push(Hit { x, y: hy, w, h: hb - hy, act: Act::SetText(row.id) });
+                        }
+                    }
+                }
+            }
+            y += h + 8.0;
+        }
+
+        // header drawn last so scrolled rows slide under it
+        fill_rect(pm, ix, iy, iw, 64.0, rgba(th.c[0], a));
+        Self::dash_header(pm, cx, ix, iy, "Settings", a, hits);
+    }
+
+}
+
+fn draw_battery(pm: &mut Pixmap, x: f32, cy: f32, pct: u32, charging: bool, col: [u8; 3], a: f32) {
+    let (w, h) = (17.0, 9.0);
+    let top = cy - h / 2.0;
+    stroke_rrect(pm, x + 0.5, top + 0.5, w - 1.0, h - 1.0, 2.0, 1.0, rgba(col, a));
+    fill_rrect(pm, x + w + 0.5, cy - 2.0, 2.0, 4.0, 1.0, rgba(col, a));
+    let fw = ((w - 4.0) * (pct.min(100) as f32 / 100.0)).max(1.0);
+    fill_rrect(pm, x + 2.0, top + 2.0, fw, h - 4.0, 1.0, rgba(col, a));
+    if charging {
+        line(pm, x + 9.0, top + 1.0, x + 6.0, cy + 0.5, 1.5, rgba([0, 0, 0], a));
+        line(pm, x + 6.0, cy + 0.5, x + 11.0, cy - 0.5, 1.5, rgba([0, 0, 0], a));
+        line(pm, x + 11.0, cy - 0.5, x + 8.0, top + h - 1.0, 1.5, rgba([0, 0, 0], a));
+    }
+}
+
+
+// ---------- notification layout helpers ----------
+
+const CENTER_W: f32 = 430.0;
+/// 16 top margin + 24 title row + 14 gap + 1 divider + 14 gap
+const HEADER_H: f32 = 69.0;
+
+fn primary_text(n: &Notif) -> &str {
+    if !n.summary.is_empty() {
+        &n.summary
+    } else if !n.body.is_empty() {
+        &n.body
+    } else {
+        "New notification"
+    }
+}
+
+fn pill_width(cx: &Ctx) -> f32 {
+    let Some(n) = cx.latest else { return 180.0 };
+    let app = if n.app.is_empty() { "Notification" } else { n.app.as_str() };
+    let cw = text_width(&cx.fonts.bold, 11.0, app).max(text_width(&cx.fonts.bold, 14.0, primary_text(n)));
+    (36.0 + 30.0 + 12.0 + cw).clamp(180.0, 400.0)
+}
+
+struct ExpLayout {
+    title: Vec<String>,
+    body: Vec<String>,
+    h: f32,
+}
+
+fn exp_layout(cx: &Ctx, n: &Notif) -> ExpLayout {
+    let w = CENTER_W - 44.0;
+    let prim = primary_text(n);
+    let title = wrap(&cx.fonts.bold, 16.0, prim, w, 2);
+    let body = if !n.body.is_empty() && n.body != prim {
+        wrap(&cx.fonts.regular, 13.0, &n.body, w, 4)
+    } else {
+        vec![]
+    };
+    let mut h = 22.0 + 30.0 + 10.0 + title.len() as f32 * 20.0 + 22.0 + 10.0;
+    if !body.is_empty() {
+        h += 6.0 + body.len() as f32 * 17.0;
+    }
+    ExpLayout { title, body, h }
+}
+
+fn card_lines(cx: &Ctx, n: &Notif) -> (Vec<String>, Vec<String>) {
+    let w = CENTER_W - 32.0 - 28.0;
+    let title = wrap(&cx.fonts.bold, 14.0, primary_text(n), w, 2);
+    let body = if !n.body.is_empty() && n.body != primary_text(n) {
+        wrap(&cx.fonts.regular, 12.0, &n.body, w, 3)
+    } else {
+        vec![]
+    };
+    (title, body)
+}
+
+fn card_height(cx: &Ctx, n: &Notif) -> f32 {
+    let (t, b) = card_lines(cx, n);
+    let mut h = 14.0 + 32.0 + 8.0 + t.len() as f32 * 19.0 + 14.0;
+    if !b.is_empty() {
+        h += 4.0 + b.len() as f32 * 16.0;
+    }
+    h
+}
+
+fn list_height(cx: &Ctx) -> f32 {
+    if cx.notifs.is_empty() {
+        return 0.0;
+    }
+    cx.notifs.iter().map(|n| card_height(cx, n)).sum::<f32>() + 10.0 * (cx.notifs.len() - 1) as f32
+}
+
+fn center_total(cx: &Ctx) -> f32 {
+    if cx.notifs.is_empty() {
+        180.0
+    } else {
+        HEADER_H + list_height(cx) + 16.0
+    }
+}
+
+fn draw_x(pm: &mut Pixmap, cx: f32, cy: f32, r: f32, color: Color) {
+    line(pm, cx - r, cy - r, cx + r, cy + r, 1.6, color);
+    line(pm, cx - r, cy + r, cx + r, cy - r, 1.6, color);
+}
+
+fn draw_card(pm: &mut Pixmap, cx: &Ctx, n: &Notif, x: f32, y: f32, w: f32, a: f32) {
+    let th = cx.theme;
+    let h = card_height(cx, n);
+    let card = mix_rgb(th.c[0], [255, 255, 255], 0.04);
+    let tile = mix_rgb(th.c[0], [255, 255, 255], 0.08);
+    fill_rrect(pm, x, y, w, h, 16.0, rgba(card, a));
+    stroke_rrect(pm, x + 0.5, y + 0.5, w - 1.0, h - 1.0, 16.0, 1.0, rgba([255, 255, 255], 0.12 * a));
+    // icon tile
+    fill_rrect(pm, x + 14.0, y + 14.0, 32.0, 32.0, 8.0, rgba(tile, a));
+    bell(pm, x + 30.0, y + 29.0, 1.0, rgba(th.c[15], a));
+    let app = if n.app.is_empty() { "Application" } else { n.app.as_str() };
+    let app = elide(&cx.fonts.bold, 13.0, app, w - 14.0 - 32.0 - 10.0 - 26.0 - 14.0 - 10.0);
+    draw_text(pm, &cx.fonts.bold, 13.0, x + 14.0 + 32.0 + 10.0, y + 30.0, th.c[15], a, &app);
+    if cx.fonts.fake_bold {
+        draw_text(pm, &cx.fonts.bold, 13.0, x + 14.0 + 32.0 + 10.4, y + 30.0, th.c[15], a, &app);
+    }
+    draw_x(pm, x + w - 14.0 - 13.0, y + 30.0, 3.5, rgba(th.c[8], a));
+
+    let (t, b) = card_lines(cx, n);
+    let mut ly = y + 14.0 + 32.0 + 8.0 + 9.5;
+    for l in &t {
+        draw_text(pm, &cx.fonts.bold, 14.0, x + 14.0, ly, th.c[15], a, l);
+        ly += 19.0;
+    }
+    if !b.is_empty() {
+        ly += 4.0 - 1.5;
+        for l in &b {
+            draw_text(pm, &cx.fonts.regular, 12.0, x + 14.0, ly, th.c[8], a, l);
+            ly += 16.0;
+        }
+    }
+}
+
+
+// ---------- media helpers ----------
+
+fn music_strings(cx: &Ctx) -> (String, String) {
+    match cx.music {
+        Some(m) => (
+            m.title.clone(),
+            if m.artist.trim().is_empty() { "Unknown Artist".to_string() } else { m.artist.clone() },
+        ),
+        None => ("Unknown Track".into(), "Unknown Artist".into()),
+    }
+}
+
+fn fmt_time(secs: f64) -> String {
+    let t = secs.max(0.0) as u64;
+    format!("{}:{:02}", t / 60, t % 60)
+}
+
+#[derive(Clone, Copy)]
+enum Icon {
+    Play,
+    Pause,
+    Next,
+    Prev,
+}
+
+fn poly(pm: &mut Pixmap, pts: &[(f32, f32)], color: Color) {
+    let mut pb = PathBuilder::new();
+    for (i, (x, y)) in pts.iter().enumerate() {
+        if i == 0 {
+            pb.move_to(*x, *y);
+        } else {
+            pb.line_to(*x, *y);
+        }
+    }
+    pb.close();
+    if let Some(p) = pb.finish() {
+        let mut paint = Paint::default();
+        paint.set_color(color);
+        paint.anti_alias = true;
+        pm.fill_path(&p, &paint, FillRule::Winding, tf(), None);
+    }
+}
+
+fn icon(pm: &mut Pixmap, kind: Icon, cx: f32, cy: f32, s: f32, c: Color) {
+    let h = s * 0.5;
+    match kind {
+        Icon::Play => poly(pm, &[(cx - h * 0.55 + 1.0, cy - h * 0.8), (cx - h * 0.55 + 1.0, cy + h * 0.8), (cx + h * 0.75 + 1.0, cy)], c),
+        Icon::Pause => {
+            fill_rrect(pm, cx - h * 0.6, cy - h * 0.7, h * 0.4, h * 1.4, h * 0.1, c);
+            fill_rrect(pm, cx + h * 0.2, cy - h * 0.7, h * 0.4, h * 1.4, h * 0.1, c);
+        }
+        Icon::Next => {
+            poly(pm, &[(cx - h * 0.6, cy - h * 0.6), (cx - h * 0.6, cy + h * 0.6), (cx + h * 0.35, cy)], c);
+            fill_rrect(pm, cx + h * 0.45, cy - h * 0.6, h * 0.2, h * 1.2, h * 0.05, c);
+        }
+        Icon::Prev => {
+            poly(pm, &[(cx + h * 0.6, cy - h * 0.6), (cx + h * 0.6, cy + h * 0.6), (cx - h * 0.35, cy)], c);
+            fill_rrect(pm, cx - h * 0.65, cy - h * 0.6, h * 0.2, h * 1.2, h * 0.05, c);
+        }
+    }
+}
+
+/// Tide visualizer: 5 bars, 3 px wide with 3 px gaps. Expanded 6..22 px, compact 5..16 px.
+/// While playing the bars follow staggered phase offsets (deterministic, no randomness);
+/// `mix` (0 paused .. 1 playing, animated by the island) blends to the balanced paused pattern.
+#[allow(clippy::too_many_arguments)]
+fn draw_visualizer(
+    pm: &mut Pixmap,
+    cx: f32,
+    cy: f32,
+    phase: f32,
+    mix: f32,
+    compact: bool,
+    a: f32,
+    active: [u8; 3],
+    idle: [u8; 3],
+) {
+    const OMEGA: [f32; 5] = [9.0, 11.5, 8.0, 12.5, 10.0];
+    const PHASE: [f32; 5] = [0.0, 1.3, 2.6, 0.7, 1.9];
+    const PAUSED: [f32; 5] = [0.35, 0.65, 1.0, 0.65, 0.35];
+    let (min, max) = if compact { (5.0, 16.0) } else { (6.0, 22.0) };
+    let t = phase / 4.0; // seconds
+    let mix = mix.clamp(0.0, 1.0);
+    let x0 = cx - 13.5;
+    for i in 0..5 {
+        let w = 0.7 * (OMEGA[i] * t + PHASE[i]).sin() + 0.3 * (OMEGA[i] * 1.7 * t + PHASE[i] * 2.0).sin();
+        let wave = (0.5 + 0.5 * w).clamp(0.0, 1.0);
+        let f = PAUSED[i] + (wave - PAUSED[i]) * mix;
+        let h = min + (max - min) * f;
+        let col = [
+            (idle[0] as f32 + (active[0] as f32 - idle[0] as f32) * mix) as u8,
+            (idle[1] as f32 + (active[1] as f32 - idle[1] as f32) * mix) as u8,
+            (idle[2] as f32 + (active[2] as f32 - idle[2] as f32) * mix) as u8,
+        ];
+        fill_rrect(pm, x0 + i as f32 * 6.0, cy - h / 2.0, 3.0, h, 1.5, rgba(col, a));
+    }
+}
+
+#[derive(Clone, Copy)]
+enum Ctl {
+    Prev,
+    Play,
+    Pause,
+    Next,
+}
+
+fn poly_round(pm: &mut Pixmap, pts: &[(f32, f32)], c: Color) {
+    poly(pm, pts, c);
+    let mut pb = PathBuilder::new();
+    for (i, (x, y)) in pts.iter().enumerate() {
+        if i == 0 {
+            pb.move_to(*x, *y);
+        } else {
+            pb.line_to(*x, *y);
+        }
+    }
+    pb.close();
+    if let Some(p) = pb.finish() {
+        let mut paint = Paint::default();
+        paint.set_color(c);
+        paint.anti_alias = true;
+        let stroke = Stroke { width: 2.0, line_join: LineJoin::Round, ..Stroke::default() };
+        pm.stroke_path(&p, &paint, &stroke, tf(), None);
+    }
+}
+
+/// Tide transport icons (filled, rounded): double-triangle rewind / forward, play, pause.
+/// `sc` is the press-feedback scale about the icon center.
+fn ctl_icon(pm: &mut Pixmap, kind: Ctl, cx: f32, cy: f32, sc: f32, c: Color) {
+    let p = |dx: f32, dy: f32| (cx + dx * sc, cy + dy * sc);
+    match kind {
+        Ctl::Play => poly_round(pm, &[p(-6.5, -9.0), p(-6.5, 9.0), p(8.0, 0.0)], c),
+        Ctl::Pause => {
+            let (bw, bh) = (5.0 * sc, 18.0 * sc);
+            fill_rrect(pm, cx - 3.0 * sc - bw, cy - bh / 2.0, bw, bh, 2.0 * sc, c);
+            fill_rrect(pm, cx + 3.0 * sc, cy - bh / 2.0, bw, bh, 2.0 * sc, c);
+        }
+        Ctl::Prev => {
+            poly_round(pm, &[p(-12.0, 0.0), p(-1.0, -8.0), p(-1.0, 8.0)], c);
+            poly_round(pm, &[p(-1.0, 0.0), p(10.0, -8.0), p(10.0, 8.0)], c);
+        }
+        Ctl::Next => {
+            poly_round(pm, &[p(12.0, 0.0), p(1.0, -8.0), p(1.0, 8.0)], c);
+            poly_round(pm, &[p(1.0, 0.0), p(-10.0, -8.0), p(-10.0, 8.0)], c);
+        }
+    }
+}
+
+fn draw_art(pm: &mut Pixmap, art: Option<&Pixmap>, x: f32, y: f32, size: f32, radius: f32, a: f32, subtle: [u8; 3]) {
+    if let (Some(art), Some(path)) = (art, rrect_path(x, y, size, size, radius)) {
+        let s = size / art.width() as f32;
+        let mut paint = Paint::default();
+        paint.shader = Pattern::new(
+            art.as_ref(),
+            SpreadMode::Pad,
+            FilterQuality::Bilinear,
+            a,
+            Transform::from_translate(x, y).pre_scale(s, s),
+        );
+        paint.anti_alias = true;
+        pm.fill_path(&path, &paint, FillRule::Winding, tf(), None);
+        return;
+    }
+    fill_rrect(pm, x, y, size, size, radius.max(size * 0.2), rgba([255, 255, 255], 0.06 * a));
+    // music note
+    let (cx, cy) = (x + size / 2.0, y + size / 2.0);
+    let u = size / 26.0;
+    let col = rgba(subtle, a);
+    fill_circle(pm, cx - 2.0 * u, cy + 4.0 * u, 2.6 * u, col);
+    line(pm, cx + 0.2 * u, cy + 3.5 * u, cx + 0.2 * u, cy - 6.0 * u, 1.4 * u, col);
+    line(pm, cx + 0.2 * u, cy - 6.0 * u, cx + 4.0 * u, cy - 3.5 * u, 1.4 * u, col);
+}
+
+
+// ---------- OSD / power / launcher icon helpers ----------
+
+fn arc_stroke(pm: &mut Pixmap, cx: f32, cy: f32, r: f32, a0: f32, a1: f32, w: f32, color: Color) {
+    let steps = (((a1 - a0).abs() / 8.0).ceil() as i32).max(2);
+    let mut pb = PathBuilder::new();
+    for i in 0..=steps {
+        let t = a0 + (a1 - a0) * i as f32 / steps as f32;
+        let (sn, cs) = t.to_radians().sin_cos();
+        let (x, y) = (cx + r * cs, cy + r * sn);
+        if i == 0 {
+            pb.move_to(x, y);
+        } else {
+            pb.line_to(x, y);
+        }
+    }
+    if let Some(p) = pb.finish() {
+        let mut paint = Paint::default();
+        paint.set_color(color);
+        paint.anti_alias = true;
+        let stroke = Stroke { width: w, line_cap: LineCap::Round, line_join: LineJoin::Round, ..Stroke::default() };
+        pm.stroke_path(&p, &paint, &stroke, tf(), None);
+    }
+}
+
+fn draw_speaker(pm: &mut Pixmap, cx: f32, cy: f32, level: f32, muted: bool, c: Color) {
+    fill_rrect(pm, cx - 9.0, cy - 3.0, 5.0, 6.0, 1.0, c);
+    poly(pm, &[(cx - 4.5, cy - 3.0), (cx + 1.0, cy - 8.0), (cx + 1.0, cy + 8.0), (cx - 4.5, cy + 3.0)], c);
+    if muted || level <= 0.0 {
+        line(pm, cx + 4.0, cy - 4.0, cx + 10.0, cy + 4.0, 1.8, c);
+        line(pm, cx + 4.0, cy + 4.0, cx + 10.0, cy - 4.0, 1.8, c);
+    } else {
+        arc_stroke(pm, cx + 1.0, cy, 5.0, -50.0, 50.0, 1.8, c);
+        if level >= 0.5 {
+            arc_stroke(pm, cx + 1.0, cy, 9.0, -50.0, 50.0, 1.8, c);
+        }
+    }
+}
+
+fn draw_sun(pm: &mut Pixmap, cx: f32, cy: f32, level: f32, c: Color) {
+    fill_circle(pm, cx, cy, 3.8, c);
+    let (r0, r1) = if level < 0.5 { (6.0, 8.0) } else { (6.0, 9.5) };
+    for i in 0..8 {
+        let (sn, cs) = (i as f32 * 45.0_f32).to_radians().sin_cos();
+        line(pm, cx + r0 * cs, cy + r0 * sn, cx + r1 * cs, cy + r1 * sn, 1.6, c);
+    }
+}
+
+fn star(pm: &mut Pixmap, cx: f32, cy: f32, r: f32, c: Color) {
+    let mut pts = Vec::with_capacity(10);
+    for i in 0..10 {
+        let rad = if i % 2 == 0 { r } else { r * 0.45 };
+        let (sn, cs) = (-90.0_f32 + 36.0 * i as f32).to_radians().sin_cos();
+        pts.push((cx + rad * cs, cy + rad * sn));
+    }
+    poly(pm, &pts, c);
+}
+
+fn power_icon(pm: &mut Pixmap, which: usize, x: f32, cy: f32, s: f32, c: Color, cut: Color) {
+    match which {
+        0 => {
+            fill_rrect(pm, x - 6.0 * s, cy - 1.0 * s, 12.0 * s, 9.0 * s, 2.0 * s, c);
+            arc_stroke(pm, x, cy - 3.5 * s, 3.5 * s, 180.0, 360.0, 1.8 * s, c);
+            line(pm, x - 3.5 * s, cy - 3.5 * s, x - 3.5 * s, cy - 0.5 * s, 1.8 * s, c);
+            line(pm, x + 3.5 * s, cy - 3.5 * s, x + 3.5 * s, cy - 0.5 * s, 1.8 * s, c);
+        }
+        1 => {
+            fill_circle(pm, x, cy, 7.5 * s, c);
+            fill_circle(pm, x + 4.0 * s, cy - 3.0 * s, 6.5 * s, cut);
+        }
+        2 => {
+            arc_stroke(pm, x, cy, 7.0 * s, -50.0, 230.0, 2.0 * s, c);
+            // arrow head at the start of the arc (top right)
+            let (sn, cs) = (-50.0_f32).to_radians().sin_cos();
+            let (ax, ay) = (x + 7.0 * s * cs, cy + 7.0 * s * sn);
+            poly(pm, &[(ax - 1.0 * s, ay - 5.0 * s), (ax + 5.0 * s, ay - 1.5 * s), (ax - 2.0 * s, ay + 2.0 * s)], c);
+        }
+        _ => {
+            arc_stroke(pm, x, cy + 1.0 * s, 7.0 * s, -60.0, 240.0, 2.0 * s, c);
+            line(pm, x, cy - 8.5 * s, x, cy - 1.0 * s, 2.0 * s, c);
+        }
+    }
+}
+
+
+// ---------- timer helpers ----------
+
+fn clock_icon(pm: &mut Pixmap, cx: f32, cy: f32, r: f32, c: Color) {
+    stroke_rrect(pm, cx - r, cy - r, r * 2.0, r * 2.0, r, 1.4, c);
+    line(pm, cx, cy, cx, cy - r * 0.6, 1.4, c);
+    line(pm, cx, cy, cx + r * 0.45, cy, 1.4, c);
+}
+
+fn draw_timer_bubble(pm: &mut Pixmap, cx: &Ctx, x: f32, y: f32) {
+    let th = cx.theme;
+    let t = cx.timer;
+    let (mx, my) = (x + 16.0, y + 16.0);
+    fill_circle(pm, mx, my, 16.0, rgba(th.c[0], 1.0));
+    stroke_rrect(pm, x + 0.5, y + 0.5, 31.0, 31.0, 15.5, 1.0, rgba([255, 255, 255], 0.08));
+    let r = 13.0 - 1.25;
+    arc_stroke(pm, mx, my, r, 0.0, 360.0, 2.5, rgba([255, 255, 255], 0.12));
+    let prog = if t.total > 0 { (cx.timer_rem as f32 / t.total as f32).clamp(0.0, 1.0) } else { 0.0 };
+    if prog > 0.0 {
+        let col = if t.running { th.c[3] } else { th.c[8] };
+        arc_stroke(pm, mx, my, r, -90.0, -90.0 + 360.0 * prog, 2.5, rgba(col, 1.0));
+    }
+    let fr = r * 0.42;
+    clock_icon(pm, mx, my, fr, rgba(th.c[15], 1.0));
+}
+
+
+// ---------- dashboard helpers ----------
+
+fn chevron(pm: &mut Pixmap, cx: f32, cy: f32, r: f32, left: bool, c: Color) {
+    if left {
+        line(pm, cx + r * 0.5, cy - r, cx - r * 0.5, cy, 1.8, c);
+        line(pm, cx - r * 0.5, cy, cx + r * 0.5, cy + r, 1.8, c);
+    } else {
+        line(pm, cx - r * 0.5, cy - r, cx + r * 0.5, cy, 1.8, c);
+        line(pm, cx + r * 0.5, cy, cx - r * 0.5, cy + r, 1.8, c);
+    }
+}
+
+fn wifi_icon(pm: &mut Pixmap, cx: f32, cy: f32, s: f32, c: Color) {
+    let oy = cy + s * 0.32;
+    fill_circle(pm, cx, oy, (s * 0.07).max(1.2), c);
+    for k in 1..=3 {
+        arc_stroke(pm, cx, oy, s * 0.22 * k as f32, -135.0, -45.0, (s * 0.1).max(1.4), c);
+    }
+}
+
+fn bt_icon(pm: &mut Pixmap, cx: f32, cy: f32, h: f32, c: Color) {
+    let (w, hh) = (h * 0.3, h * 0.5);
+    let pts = [
+        (cx - w, cy - hh * 0.5),
+        (cx + w, cy + hh * 0.5),
+        (cx, cy + hh),
+        (cx, cy - hh),
+        (cx + w, cy - hh * 0.5),
+        (cx - w, cy + hh * 0.5),
+    ];
+    for i in 0..pts.len() - 1 {
+        line(pm, pts[i].0, pts[i].1, pts[i + 1].0, pts[i + 1].1, (h * 0.1).max(1.4), c);
+    }
+}
+
+fn lock_icon(pm: &mut Pixmap, cx: f32, cy: f32, c: Color) {
+    fill_rrect(pm, cx - 4.0, cy - 1.0, 8.0, 6.0, 1.5, c);
+    arc_stroke(pm, cx, cy - 1.5, 2.6, 180.0, 360.0, 1.4, c);
+}
+
+fn draw_toggle(pm: &mut Pixmap, x: f32, y: f32, t: f32, green: [u8; 3], a: f32) {
+    let t = t.clamp(0.0, 1.0);
+    fill_rrect(pm, x, y, 38.0, 22.0, 11.0, rgba([255, 255, 255], 0.2 * a));
+    if t > 0.0 {
+        fill_rrect(pm, x, y, 38.0, 22.0, 11.0, rgba(green, t * a));
+    }
+    let kx = x + 2.0 + 16.0 * t;
+    fill_circle(pm, kx + 9.0, y + 11.0, 9.0, rgba([255, 255, 255], a));
+}
+
+fn mix_rgb(a: [u8; 3], b: [u8; 3], t: f32) -> [u8; 3] {
+    let t = t.clamp(0.0, 1.0);
+    let f = |x: u8, y: u8| (x as f32 + (y as f32 - x as f32) * t) as u8;
+    [f(a[0], b[0]), f(a[1], b[1]), f(a[2], b[2])]
+}
+
+fn slider(pm: &mut Pixmap, cx: &Ctx, x: f32, y: f32, w: f32, value: f32, kind: u8, a: f32, hits: &mut Vec<Hit>) {
+    let th = cx.theme;
+    fill_rrect(pm, x, y, w, 68.0, 18.0, rgba([255, 255, 255], 0.08 * a));
+    let (tx, ty, tw, tH) = (x + 4.0, y + 4.0, w - 8.0, 60.0);
+    let fw = (tw * value.clamp(0.0, 1.0)).max(tH);
+    fill_rrect(pm, tx, ty, fw, tH, 14.0, rgba(th.c[2], a));
+    let ic = rgba(th.c[0], a);
+    if kind == 0 {
+        draw_sun(pm, tx + 30.0, ty + 30.0, value, ic);
+    } else {
+        draw_speaker(pm, tx + 30.0, ty + 30.0, value, cx.muted, ic);
+    }
+    hits.push(Hit { x, y, w, h: 68.0, act: Act::Slider(kind) });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn state_change_invalidates_the_cached_destination() {
+        // Regression: the size cache is kept for the whole morph, so a state change has to drop
+        // it. Otherwise the island keeps the previous state's rect until the cross-fade ends and
+        // the content visibly resizes inside a stale pill.
+        let mut isl = Island::new();
+        isl.target_cache = Some((140.0, 40.0, 20.0));
+        let n = timeinfo::now();
+        isl.set_state(St::Dashboard, &n);
+        assert!(isl.target_cache.is_none(), "a new state must re-measure its destination");
+    }
+
+    #[test]
+    fn a_stale_destination_keeps_the_loop_alive_until_it_is_re_measured() {
+        // A model that fills in while the island morphs (wallpaper categories arriving during the
+        // opening animation) gets its size cached mid-morph. The next frame after the tween ends
+        // must still be drawn so `targets_cached()` can re-measure instead of freezing the pill.
+        let mut isl = Island::new();
+        assert!(!isl.animating());
+        isl.remeasure = true;
+        assert!(isl.animating(), "the settle frame must re-measure the destination");
+        // a model change mid-morph drops the cached destination and re-measures immediately
+        isl.target_cache = Some((420.0, 280.0, 28.0));
+        isl.invalidate_target();
+        assert!(isl.target_cache.is_none());
+    }
+
+    #[test]
+    fn cycle_skips_disabled_islands() {
+        let n = timeinfo::now();
+        let mut isl = Island::new();
+        isl.has_track = true;
+        isl.has_timer = true;
+        isl.set_enabled(false, true, false);
+        isl.sel = Sel::Clock;
+        let mut seen = Vec::new();
+        for _ in 0..8 {
+            isl.cycle(1, &n);
+            seen.push(isl.sel);
+        }
+        assert!(!seen.contains(&Sel::Omni));
+        assert!(!seen.contains(&Sel::Timer));
+        assert!(seen.contains(&Sel::Music));
+
+        // a disabled selected island is skipped, not stuck
+        isl.sel = Sel::Omni;
+        isl.cycle(1, &n);
+        assert_eq!(isl.sel, Sel::Music);
+        assert_eq!(isl.resting(), St::MusicCompact);
+    }
+}

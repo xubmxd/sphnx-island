@@ -1,0 +1,3643 @@
+mod apps;
+mod agent;
+mod agent_ui;
+mod cal;
+mod cal_ui;
+mod config;
+mod dash;
+mod editor;
+mod gfx;
+mod gif_ui;
+mod gifpicker;
+mod hypr;
+mod icons;
+mod lyrics;
+mod island;
+mod motion;
+mod mpris;
+mod net;
+mod notes;
+mod notif;
+mod theme;
+mod sys;
+mod timeinfo;
+mod thumb;
+mod timer;
+mod tray;
+mod tray_ui;
+mod ui;
+mod wallpaper;
+mod wallpaper_ui;
+
+use island::*;
+use agent::{AgentCmd, AgentEvent, AgentModel, AgentMsg, Decision};
+use apps::Launcher;
+use gifpicker::{GifMsg, GifPicker};
+use lyrics::Lyrics;
+use tray::{TrayCmd, TrayModel, TrayMsg};
+use cal::CalModel;
+use dash::{DView, Dash, Flow};
+use net::NetMsg;
+use timer::TimerModel;
+use wallpaper::{KeyRes, WallMsg, Wallpaper};
+use mpris::{Cmd, MprisMsg, PlayerState};
+use notif::{Msg, Store};
+use std::io::{Read, Write};
+use std::os::unix::net::{UnixListener, UnixStream};
+use std::time::{Duration, Instant};
+
+use smithay_client_toolkit::{
+    compositor::{CompositorHandler, CompositorState, Region},
+    delegate_compositor, delegate_keyboard, delegate_layer, delegate_output, delegate_pointer,
+    delegate_registry, delegate_seat, delegate_shm,
+    output::{OutputHandler, OutputState},
+    reexports::calloop::{
+        channel::{channel, Event as ChanEvent, Sender},
+        generic::Generic,
+        timer::{TimeoutAction, Timer},
+        EventLoop, Interest, LoopHandle, Mode, PostAction,
+    },
+    reexports::calloop_wayland_source::WaylandSource,
+    registry::{ProvidesRegistryState, RegistryState},
+    registry_handlers,
+    seat::{
+        keyboard::{KeyEvent, KeyboardHandler, Keysym, Modifiers},
+        pointer::{CursorIcon, PointerEvent, PointerEventKind, PointerHandler, ThemeSpec, ThemedPointer},
+        Capability, SeatHandler, SeatState,
+    },
+    shell::{
+        wlr_layer::{
+            Anchor, KeyboardInteractivity, Layer, LayerShell, LayerShellHandler, LayerSurface,
+            LayerSurfaceConfigure,
+        },
+        WaylandSurface,
+    },
+    shm::{slot::SlotPool, Shm, ShmHandler},
+};
+use smithay_client_toolkit::reexports::client::{
+    globals::registry_queue_init, Dispatch, Proxy,
+    protocol::{
+        wl_buffer::{self, WlBuffer},
+        wl_keyboard, wl_output, wl_pointer, wl_seat, wl_shm, wl_surface,
+    },
+    Connection, QueueHandle,
+};
+use smithay_client_toolkit::reexports::protocols::wp::fractional_scale::v1::client::{
+    wp_fractional_scale_manager_v1::WpFractionalScaleManagerV1,
+    wp_fractional_scale_v1::{self, WpFractionalScaleV1},
+};
+use smithay_client_toolkit::reexports::protocols::wp::viewporter::client::{
+    wp_viewport::WpViewport, wp_viewporter::WpViewporter,
+};
+
+const BTN_LEFT: u32 = 0x110;
+const BTN_RIGHT: u32 = 0x111;
+const BTN_MIDDLE: u32 = 0x112;
+
+fn runtime_dir() -> String {
+    // keybind-launched processes may lack XDG_RUNTIME_DIR: fall back to /run/user/<uid>
+    match std::env::var("XDG_RUNTIME_DIR") {
+        Ok(v) if !v.is_empty() => v,
+        _ => format!("/run/user/{}", unsafe { libc::getuid() }),
+    }
+}
+
+fn ipc_path() -> String {
+    format!("{}/island-shell.sock", runtime_dir())
+}
+
+/// Tiny diagnostic log for the IPC client (keybind launches have no visible stdout/stderr).
+fn ipc_log(line: &str) {
+    let p = "/tmp/island-ipc.log";
+    if std::fs::metadata(p).map(|m| m.len() > 65536).unwrap_or(false) {
+        let _ = std::fs::remove_file(p);
+    }
+    if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(p) {
+        let t = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_secs())
+            .unwrap_or(0);
+        let _ = writeln!(f, "[{t}] {line}");
+    }
+}
+
+fn read_battery() -> Option<Batt> {
+    let rd = std::fs::read_dir("/sys/class/power_supply").ok()?;
+    for e in rd.flatten() {
+        let name = e.file_name();
+        if !name.to_string_lossy().starts_with("BAT") {
+            continue;
+        }
+        let p = e.path();
+        let cap = std::fs::read_to_string(p.join("capacity")).ok()?;
+        let pct: u32 = cap.trim().parse().ok()?;
+        let status = std::fs::read_to_string(p.join("status")).unwrap_or_default();
+        let s = status.trim();
+        return Some(Batt { pct, charging: s == "Charging" || s == "Full" });
+    }
+    None
+}
+
+/// Frame profiler (ISLAND_PROF=1): tells CPU-bound drawing from compositor/GPU-bound pacing.
+struct Prof {
+    on: bool,
+    win: Instant,
+    n: u32,
+    sum: f64,
+    max: f64,
+    last_end: Option<Instant>,
+    gap_sum: f64,
+    gap_n: u32,
+    gap_max: f64,
+    late: u32,
+}
+
+impl Prof {
+    fn new() -> Self {
+        Prof {
+            on: std::env::var("ISLAND_PROF").is_ok(),
+            win: Instant::now(),
+            n: 0,
+            sum: 0.0,
+            max: 0.0,
+            last_end: None,
+            gap_sum: 0.0,
+            gap_n: 0,
+            gap_max: 0.0,
+            late: 0,
+        }
+    }
+
+    fn record(&mut self, start: Instant, draw_ms: f64) {
+        self.n += 1;
+        self.sum += draw_ms;
+        self.max = self.max.max(draw_ms);
+        // gap between the end of one draw and the start of the next, only inside an animation
+        if let Some(e) = self.last_end {
+            let gap = start.duration_since(e).as_secs_f64() * 1000.0;
+            if gap < 100.0 {
+                self.gap_sum += gap + draw_ms;
+                self.gap_n += 1;
+                self.gap_max = self.gap_max.max(gap + draw_ms);
+                if gap + draw_ms > 20.0 {
+                    self.late += 1;
+                }
+            }
+        }
+        self.last_end = Some(Instant::now());
+        if self.win.elapsed() >= Duration::from_secs(2) {
+            let period = if self.gap_n > 0 { self.gap_sum / self.gap_n as f64 } else { 0.0 };
+            ipc_log(&format!(
+                "prof: frames={} draw avg={:.2}ms max={:.2}ms | frame period avg={:.1}ms max={:.1}ms late(>20ms)={}",
+                self.n,
+                self.sum / self.n.max(1) as f64,
+                self.max,
+                period,
+                self.gap_max,
+                self.late
+            ));
+            *self = Prof { on: true, ..Prof::new() };
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+enum TimerEv {
+    Deadline(u64),
+    HoverExpand(u64),
+    HoverCollapse(u64),
+    Vis,
+    VolPoll(u64),
+    TimerTick(u64),
+    DashPoll(u64),
+    DashAnim,
+    SliderFlush,
+    FlowDone(u64),
+    KeyRepeat(u64),
+    NotesSave(u64),
+    LyricsEvict(u64),
+    LyricsRestart,
+    CaretBlink(u64),
+    CalUnload(u64),
+    AgentAnim,
+    AgentCaret(u64),
+}
+
+fn build_pixmap(data: &[u8]) -> Option<tiny_skia::Pixmap> {
+    let n = mpris::ART_PX;
+    if data.len() != (n * n * 4) as usize {
+        return None;
+    }
+    let mut pm = tiny_skia::Pixmap::new(n, n)?;
+    for (d, s) in pm.data_mut().chunks_exact_mut(4).zip(data.chunks_exact(4)) {
+        let a = s[3] as u32;
+        d[0] = ((s[0] as u32 * a + 127) / 255) as u8;
+        d[1] = ((s[1] as u32 * a + 127) / 255) as u8;
+        d[2] = ((s[2] as u32 * a + 127) / 255) as u8;
+        d[3] = s[3];
+    }
+    Some(pm)
+}
+
+struct App {
+    prof: Prof,
+    prev_dmg: Option<(f32, f32)>,
+    gif: GifPicker,
+    gif_tx: smithay_client_toolkit::reexports::calloop::channel::Sender<GifMsg>,
+    tray: TrayModel,
+    tray_tx: std::sync::mpsc::Sender<TrayCmd>,
+    tray_hover: Option<usize>,
+    agent: AgentModel,
+    agent_tx: std::sync::mpsc::Sender<AgentCmd>,
+    agent_input: editor::Editor,
+    agent_caret_on: bool,
+    agent_blink_gen: u64,
+    agent_drag: bool,
+    agent_anim_scheduled: bool,
+    agent_cmd_sent: String,
+    lyrics: Lyrics,
+    lyrics_child: Option<std::process::Child>,
+    lyr_gen: u64,
+    restore_lyrics: bool,
+    cal: CalModel,
+    ptr: (f64, f64),
+    hover_act: Option<Act>,
+    edit_drag: bool,
+    click_n: u8,
+    click_t: Instant,
+    click_pos: (f64, f64),
+    held_key: Option<KeyEvent>,
+    rep_gen: u64,
+    dash: Dash,
+    cfg: config::Config,
+    cfg_mtime: Option<std::time::SystemTime>,
+    net_tx: smithay_client_toolkit::reexports::calloop::channel::Sender<NetMsg>,
+    dpgen: u64,
+    flow_gen: u64,
+    slider_pending: Option<(u8, f32)>,
+    slider_last: Instant,
+    slider_sched: bool,
+    timer: TimerModel,
+    tgen: u64,
+    viewport: Option<WpViewport>,
+    _frac: Option<WpFractionalScaleV1>,
+    keyboard: Option<wl_keyboard::WlKeyboard>,
+    mods: Modifiers,
+    kb_exclusive: bool,
+    launcher: Launcher,
+    wall: Wallpaper,
+    wall_tx: Sender<WallMsg>,
+    power_idx: usize,
+    power_armed: Option<usize>,
+    vol: f32,
+    muted: bool,
+    bright: f32,
+    osd_kind: OsdKind,
+    osd_value: f32,
+    vgen: u64,
+    pactl: Option<std::process::Child>,
+    lh: LoopHandle<'static, App>,
+    music: Option<PlayerState>,
+    music_stamp: Instant,
+    art: Option<tiny_skia::Pixmap>,
+    art_url: String,
+    cmd_tx: std::sync::mpsc::Sender<Cmd>,
+    art_tx: smithay_client_toolkit::reexports::calloop::channel::Sender<MprisMsg>,
+    start: Instant,
+    restore_music: bool,
+    hover: bool,
+    hover_expanded: bool,
+    hgen: u64,
+    dgen: u64,
+    vis_scheduled: bool,
+    registry_state: RegistryState,
+    seat_state: SeatState,
+    output_state: OutputState,
+    shm: Shm,
+    compositor: CompositorState,
+    pool: SlotPool,
+    layer: LayerSurface,
+    qh: QueueHandle<App>,
+    conn: Connection,
+    pointer: Option<ThemedPointer>,
+    cursor_icon: CursorIcon,
+
+    configured: bool,
+    frame_pending: bool,
+    /// A frame callback has been serviced at least once (see `frame_ready`).
+    got_callback: bool,
+    dirty: bool,
+    exit: bool,
+    last_frame: Option<Instant>,
+
+    pixmap: tiny_skia::Pixmap,
+    fonts: gfx::Fonts,
+    theme: theme::Theme,
+    hypr: hypr::Hypr,
+    island: Island,
+    now: timeinfo::Now,
+    batt: Option<Batt>,
+    hits: Vec<Hit>,
+
+    press: Option<(f64, f64)>,
+    deadline: Option<(u64, St)>,
+    ticks: u64,
+    store: Store,
+    nret: St,
+    row_hist: [u32; 3],
+    _dbus: Option<zbus::blocking::Connection>,
+}
+
+/// One draw per compositor frame. Before the first callback is serviced (startup) requests draw
+/// immediately, because no frame is being presented yet; afterwards a pending callback means the
+/// previous commit has not been shown yet, so the frame waits for it.
+fn frame_ready(got_callback: bool, frame_pending: bool, dirty: bool, busy: bool) -> bool {
+    !(got_callback && frame_pending) && (dirty || busy)
+}
+
+impl App {
+    /// Something is animating: the next frame must be drawn even without an input event.
+    fn busy(&self) -> bool {
+        self.island.animating()
+            || (self.island.state == St::Wallpaper && self.wall.animating())
+            || (self.island.state == St::GifPicker && self.gif.animating())
+    }
+
+    fn redraw(&mut self) {
+        // A request in the middle of a frame period only marks the frame dirty; the draw happens
+        // from `pump_frame`, once the compositor is ready for it.
+        self.dirty = true;
+        self.pump_frame();
+    }
+
+    /// Draw one frame if the compositor is ready for it. Called from input/bus paths (via
+    /// `redraw`) and again when the compositor reports the previous frame was presented
+    /// (`frame`) or a buffer came back (`release`): either event can be the last one of a frame
+    /// period, so both must be able to start the next frame. Gating on `frame_pending` keeps one
+    /// draw per frame period (a bus event used to paint a second, redundant frame inside the
+    /// same period, which is what made the pacing jitter). Startup draws directly: the first
+    /// callback has not been serviced yet, so there is no frame to wait for.
+    fn pump_frame(&mut self) {
+        if !frame_ready(self.got_callback, self.frame_pending, self.dirty, self.busy()) {
+            return;
+        }
+        self.draw();
+    }
+
+    fn request_frame(&mut self) {
+        let surf = self.layer.wl_surface().clone();
+        surf.frame(&self.qh, surf.clone());
+        self.frame_pending = true;
+    }
+
+    fn go(&mut self, s: St) {
+        let prev = self.island.state;
+        if prev != s {
+            if s == St::AppLauncher {
+                self.launcher.open();
+            }
+            if prev == St::AppLauncher {
+                self.launcher.close();
+            }
+            if s == St::Wallpaper {
+                let tx = self.wall_tx.clone();
+                self.wall.open(&tx);
+            }
+            if prev == St::Wallpaper {
+                self.wall.close();
+            }
+            if s == St::GifPicker {
+                let tx = self.gif_tx.clone();
+                self.gif.open(&tx);
+            }
+            if prev == St::GifPicker {
+                self.gif.close();
+            }
+            if s == St::OmniCalendar {
+                let n = self.now;
+                self.cal.open_calendar(&n);
+                self.island.snap_note_scroll();
+            }
+            if prev == St::OmniCalendar {
+                // flush right away, free the notes after the fade-out finishes
+                self.cal_flush();
+                self.cal.leave_calendar();
+                self.cal.unload_gen += 1;
+                self.hover_act = None;
+                self.schedule(700, TimerEv::CalUnload(self.cal.unload_gen));
+            }
+            if s == St::Power {
+                self.power_idx = 0;
+                self.power_armed = None;
+            }
+            if s == St::Dashboard {
+                self.dash.view = DView::Main;
+                self.island.dash_scroll = 0.0;
+                net::wifi_status(self.net_tx.clone());
+                net::bt_poll(self.net_tx.clone());
+                self.dpgen += 1;
+                self.schedule(2000, TimerEv::DashPoll(self.dpgen));
+            }
+            if prev == St::Dashboard {
+                self.dash.close();
+                self.dpgen += 1;
+            }
+            if s == St::TimerSetup {
+                self.timer.sync_fields();
+                self.timer.focus = 0;
+            }
+            if s == St::AgentChat {
+                self.agent.visible_on_open();
+                self.island.agent_follow = true;
+                self.agent_start_blink();
+            }
+            if prev == St::AgentChat {
+                self.agent_blink_gen += 1;
+                self.agent_drag = false;
+            }
+        }
+        let now = self.now;
+        self.island.set_state(s, &now);
+        if let Some((_, st)) = self.deadline {
+            if st != s {
+                self.deadline = None;
+            }
+        }
+        if s != St::MusicExpanded {
+            self.hover_expanded = false;
+        }
+        self.apply_kb_focus();
+        self.redraw();
+    }
+
+    fn set_scale(&mut self, s: f32) {
+        let s = s.clamp(1.0, 4.0);
+        if (s - gfx::gscale()).abs() < 1e-3 {
+            return;
+        }
+        gfx::set_gscale(s);
+        let pw = (SURF_W as f32 * s).ceil() as u32;
+        let ph = (SURF_H as f32 * s).ceil() as u32;
+        if let Some(pm) = tiny_skia::Pixmap::new(pw, ph) {
+            self.pixmap = pm;
+        }
+        self.island.resize_mask(pw, ph);
+        self.row_hist = [0; 3];
+        self.prev_dmg = None;
+        self.dirty = true;
+        if self.configured {
+            self.redraw();
+        }
+    }
+
+    /// Keys that may auto-repeat: arrows, Backspace/Delete and text. Never Enter/Esc/Tab.
+    fn repeatable(ev: &KeyEvent) -> bool {
+        if matches!(
+            ev.keysym,
+            Keysym::Left | Keysym::Right | Keysym::Up | Keysym::Down | Keysym::BackSpace | Keysym::Delete
+        ) {
+            return true;
+        }
+        match &ev.utf8 {
+            Some(t) => !t.is_empty() && t.chars().all(|c| !c.is_control()),
+            None => false,
+        }
+    }
+
+    fn start_repeat(&mut self, ev: KeyEvent) {
+        self.rep_gen += 1;
+        let editing_note = self.island.state == St::OmniCalendar && self.cal.sel_day.is_some();
+        let enter_tab = editing_note && matches!(ev.keysym, Keysym::Return | Keysym::KP_Enter | Keysym::Tab);
+        if self.kb_exclusive && (Self::repeatable(&ev) || enter_tab) {
+            self.held_key = Some(ev);
+            self.schedule(450, TimerEv::KeyRepeat(self.rep_gen));
+        } else {
+            self.held_key = None;
+        }
+    }
+
+    fn stop_repeat(&mut self) {
+        self.held_key = None;
+        self.rep_gen += 1;
+    }
+
+    fn apply_kb_focus(&mut self) {
+        let want = matches!(
+            self.island.state,
+            St::Power | St::AppLauncher | St::Wallpaper | St::GifPicker | St::TimerSetup | St::AgentChat
+        )
+            || (self.island.state == St::OmniCalendar && self.cal.sel_day.is_some())
+            || (self.island.state == St::Dashboard
+                && self.dash.view == DView::WifiPassword
+                && self.dash.flow == Flow::Password)
+            || (self.island.state == St::Dashboard
+                && self.dash.view == DView::Settings
+                && self.dash.set_edit.is_some());
+        if want != self.kb_exclusive {
+            if !want {
+                self.stop_repeat();
+            }
+            self.kb_exclusive = want;
+            self.layer.set_keyboard_interactivity(if want {
+                KeyboardInteractivity::Exclusive
+            } else {
+                KeyboardInteractivity::None
+            });
+            self.layer.commit();
+        }
+    }
+
+    fn apply_config(&mut self) {
+        let c = config::get();
+        self.cfg = c.clone();
+        timeinfo::set_24h(c.clock_24h);
+        self.theme.set_pywal(c.pywal);
+        self.island.set_enabled(c.islands.omni, c.islands.music, c.islands.timer);
+        // a now-disabled selected island falls back to the clock
+        let still_ok = match self.island.sel {
+            Sel::Omni => c.islands.omni,
+            Sel::Music => c.islands.music,
+            Sel::Timer => c.islands.timer,
+            Sel::Lyrics => c.islands.lyrics,
+            Sel::Clock => true,
+        };
+        if !still_ok {
+            let was = self.island.sel;
+            self.island.sel = Sel::Clock;
+            let active = match was {
+                Sel::Omni => matches!(self.island.state, St::Omni | St::OmniExpanded),
+                Sel::Music => matches!(self.island.state, St::MusicCompact | St::MusicExpanded),
+                Sel::Timer => matches!(self.island.state, St::TimerCompact | St::TimerExpanded),
+                Sel::Lyrics => self.island.state == St::Lyrics,
+                Sel::Clock => false,
+            };
+            if active {
+                self.go_resting();
+            }
+        }
+        // lyrics: start/stop the external backend
+        if c.islands.lyrics {
+            self.start_lyrics();
+        } else {
+            if let Some(mut ch) = self.lyrics_child.take() {
+                let _ = ch.kill();
+                let _ = ch.wait();
+            }
+            let ch = self.lyrics.reset();
+            self.lyrics_changed(ch);
+        }
+        self.sync_lyrics_flag();
+        // tray
+        let _ = self.tray_tx.send(TrayCmd::SetActive(c.tray_enabled));
+        if !c.tray_enabled {
+            self.tray.close_menu();
+            self.tray.items.clear();
+        }
+        // agent daemon client (detached Python process; the bubble hides when disabled)
+        let _ = self.agent_tx.send(AgentCmd::SetEnabled(c.agent_enabled));
+        let _ = self.agent_tx.send(AgentCmd::SetAuto(c.agent_auto));
+        let _ = self.agent_tx.send(AgentCmd::SetFullAccess(c.agent_full_access));
+        if c.agent_cmd != self.agent_cmd_sent {
+            self.agent_cmd_sent = c.agent_cmd.clone();
+            let _ = self.agent_tx.send(AgentCmd::SetCmd(c.agent_cmd.clone()));
+        }
+        if !c.agent_enabled && self.island.state == St::AgentChat {
+            self.go_resting();
+        }
+        self.redraw();
+    }
+
+    fn show_osd(&mut self, kind: OsdKind, value: f32) {
+        if self.start.elapsed() < Duration::from_millis(1000) || self.hover {
+            return;
+        }
+        if !matches!(
+            self.island.state,
+            St::Idle | St::Omni | St::MusicCompact | St::Osd | St::WorkspaceOsd
+        ) {
+            return;
+        }
+        self.osd_kind = kind;
+        self.osd_value = value;
+        let now = self.now;
+        self.island.set_state(St::Osd, &now);
+        self.set_deadline(2000, St::Osd);
+        self.apply_kb_focus();
+        self.redraw();
+    }
+
+    fn poll_volume(&mut self) {
+        if self.dash.drag.is_some() {
+            return;
+        }
+        if let Some((v, m)) = sys::read_volume() {
+            let changed = (v - self.vol).abs() > 0.004 || m != self.muted;
+            self.vol = v;
+            self.muted = m;
+            if changed {
+                self.show_osd(OsdKind::Volume, v);
+            }
+        }
+    }
+
+    fn dash_set_view(&mut self, v: DView) {
+        self.dash.view = v;
+        self.island.snap_dash_scroll();
+        self.island.pulse();
+        match v {
+            DView::Wifi => {
+                self.dash.wifi_scanning = true;
+                net::wifi_status(self.net_tx.clone());
+                net::wifi_list(self.net_tx.clone(), true);
+            }
+            DView::Bt => {
+                net::bt_poll(self.net_tx.clone());
+                if self.dash.bt_powered {
+                    self.dash.bt_scanning = true;
+                    net::bt_scan(self.net_tx.clone());
+                }
+            }
+            _ => {}
+        }
+        self.apply_kb_focus();
+        self.redraw();
+    }
+
+    fn ensure_dash_anim(&mut self) {
+        if self.island.state == St::Dashboard && self.dash.needs_anim() && !self.dash.anim_scheduled {
+            self.dash.anim_scheduled = true;
+            self.schedule(16, TimerEv::DashAnim);
+        }
+    }
+
+    fn set_slider(&mut self, k: u8, v: f32) {
+        if let Some(d) = self.dash.drag.as_mut() {
+            d.3 = v;
+        }
+        if k == 0 {
+            self.bright = v;
+        } else {
+            self.vol = v;
+            self.muted = false;
+        }
+        self.slider_pending = Some((k, v));
+        let el = self.slider_last.elapsed();
+        if el >= Duration::from_millis(70) {
+            self.flush_slider();
+        } else if !self.slider_sched {
+            self.slider_sched = true;
+            let ms = (70 - el.as_millis() as u64).max(5);
+            self.schedule(ms, TimerEv::SliderFlush);
+        }
+        self.redraw();
+    }
+
+    fn flush_slider(&mut self) {
+        if let Some((k, v)) = self.slider_pending.take() {
+            self.slider_last = Instant::now();
+            if k == 0 {
+                sys::run_detached(&format!("brightnessctl set {}%", ((v * 100.0).round() as i32).max(1)));
+            } else {
+                sys::run_detached(&format!("wpctl set-volume -l 1.0 @DEFAULT_AUDIO_SINK@ {:.2}", v));
+            }
+        }
+    }
+
+    fn slider_frac(&self, k: u8, x: f64) -> f32 {
+        let Some((_, x0, w, _)) = self.dash.drag else { return 0.0 };
+        let f = ((x as f32 - x0) / w).clamp(0.0, 1.0);
+        if k == 0 { f.max(0.01) } else { f }
+    }
+
+    fn bt_toggle_device(&mut self, mac: String, connected: bool, paired: bool) {
+        let tx = self.net_tx.clone();
+        if connected {
+            net::bt_cmd(tx, vec!["disconnect".into(), mac]);
+        } else if paired {
+            net::bt_cmd(tx, vec!["connect".into(), mac]);
+        } else {
+            net::bt_pair(tx, mac);
+        }
+    }
+
+    fn on_net(&mut self, m: NetMsg) {
+        let open = self.island.state == St::Dashboard;
+        match m {
+            NetMsg::WifiStatus { enabled, ssid } => {
+                self.dash.wifi_enabled = enabled;
+                self.dash.wifi_ssid = if enabled && !ssid.is_empty() { ssid } else { "Disconnected".into() };
+            }
+            NetMsg::WifiList(list) => {
+                if !open {
+                    return;
+                }
+                self.dash.wifi_list = list;
+                self.dash.wifi_scanning = false;
+            }
+            NetMsg::WifiConnect { ssid, ok, quick } => {
+                if !open || self.dash.view != DView::WifiPassword || self.dash.target_ssid != ssid {
+                    return;
+                }
+                if ok {
+                    self.dash.flow = Flow::Success;
+                    net::wifi_status(self.net_tx.clone());
+                    self.flow_gen += 1;
+                    self.schedule(1500, TimerEv::FlowDone(self.flow_gen));
+                } else if quick && self.dash.target_secured {
+                    self.dash.flow = Flow::Password;
+                } else {
+                    self.dash.flow = Flow::Error;
+                }
+                self.apply_kb_focus();
+            }
+            NetMsg::WifiCmdDone => {
+                net::wifi_status(self.net_tx.clone());
+                if open {
+                    match self.dash.view {
+                        DView::WifiDetail => self.dash_set_view(DView::Wifi),
+                        DView::Wifi => net::wifi_list(self.net_tx.clone(), false),
+                        _ => {}
+                    }
+                }
+            }
+            NetMsg::Bt { available, powered, devices } => {
+                if !open {
+                    return;
+                }
+                self.dash.set_bt(available, powered, devices);
+            }
+            NetMsg::BtScanDone => {
+                self.dash.bt_scanning = false;
+                if open {
+                    net::bt_poll(self.net_tx.clone());
+                }
+            }
+            NetMsg::BtCmdDone => {
+                if open {
+                    net::bt_poll(self.net_tx.clone());
+                }
+            }
+        }
+        if open {
+            self.redraw();
+        }
+    }
+
+    fn wifi_connect_with_password(&mut self) {
+        if self.dash.flow != Flow::Password {
+            return;
+        }
+        let pw = std::mem::take(&mut self.dash.password);
+        self.dash.flow = Flow::Connecting;
+        net::wifi_connect(self.net_tx.clone(), self.dash.target_ssid.clone(), Some(pw), false);
+        self.apply_kb_focus();
+        self.redraw();
+    }
+
+    // ---------------- calendar notes ----------------
+
+    fn cal_key_str(&self) -> Option<String> {
+        let d = self.cal.sel_day?;
+        let (y, m) = self.island.cal_ym();
+        Some(notes::date_key(y, m, d))
+    }
+
+    fn cal_view_h(&self) -> f32 {
+        cal_ui::editor_h(notes::parse_todos(&self.cal.editor.text()).len())
+    }
+
+    fn cal_schedule_save(&mut self) {
+        self.cal.save_gen += 1;
+        self.schedule(400, TimerEv::NotesSave(self.cal.save_gen));
+    }
+
+    /// Write the open note into the store and the file (no-op when nothing is open).
+    fn cal_flush(&mut self) {
+        if let Some(key) = self.cal_key_str() {
+            let n = self.now;
+            self.cal.commit(&key, &n);
+        }
+        self.cal.notes.flush();
+    }
+
+    fn cal_start_blink(&mut self) {
+        self.cal.blink_gen += 1;
+        self.cal.caret_on = true;
+        self.schedule(530, TimerEv::CaretBlink(self.cal.blink_gen));
+    }
+
+    fn cal_close_note(&mut self) {
+        self.cal_flush();
+        self.cal.sel_day = None;
+        self.cal.blink_gen += 1;
+        self.edit_drag = false;
+        self.apply_kb_focus();
+        self.redraw();
+    }
+
+    fn cal_open_date(&mut self, y: i32, m0: u32, d: u32) {
+        self.cal_flush();
+        self.island.set_cal_ym(y, m0);
+        let key = notes::date_key(y, m0, d);
+        self.cal.open_note(&key, d);
+        let vh = self.cal_view_h();
+        self.cal.editor.ensure_visible(&self.fonts.regular, cal_ui::EDITOR_W, vh);
+        self.island.jump_note_scroll();
+        self.apply_kb_focus();
+        self.cal_start_blink();
+        self.redraw();
+    }
+
+    fn cal_select_day(&mut self, d: u32) {
+        if self.cal.sel_day == Some(d) {
+            return self.cal_close_note();
+        }
+        let (y, m) = self.island.cal_ym();
+        self.cal_open_date(y, m, d);
+    }
+
+    fn cal_shift_month(&mut self, delta: i32) {
+        self.cal_close_note();
+        self.island.cal_shift(delta);
+        self.redraw();
+    }
+
+    /// After a text change: store, autosave, keep the caret in view.
+    fn cal_commit(&mut self) {
+        if let Some(key) = self.cal_key_str() {
+            let n = self.now;
+            self.cal.commit(&key, &n);
+            self.cal_schedule_save();
+        }
+        self.cal_caret_moved();
+    }
+
+    fn cal_caret_moved(&mut self) {
+        self.cal.caret_on = true;
+        let vh = self.cal_view_h();
+        self.cal.editor.ensure_visible(&self.fonts.regular, cal_ui::EDITOR_W, vh);
+        self.redraw();
+    }
+
+    fn cal_key(&mut self, ev: KeyEvent) {
+        let (ctrl, shift) = (self.mods.ctrl, self.mods.shift);
+        let w = cal_ui::EDITOR_W;
+        let vh = self.cal_view_h();
+        let font = &self.fonts.regular;
+        let mut changed = false;
+        match ev.keysym {
+            Keysym::Escape => return self.cal_close_note(),
+            Keysym::Left => self.cal.editor.left(ctrl, shift),
+            Keysym::Right => self.cal.editor.right(ctrl, shift),
+            Keysym::Up => self.cal.editor.vertical(font, w, -1, shift),
+            Keysym::Down => self.cal.editor.vertical(font, w, 1, shift),
+            Keysym::Page_Up => {
+                let n = ((vh / editor::LINE_H) as i32 - 1).max(1);
+                self.cal.editor.vertical(font, w, -n, shift)
+            }
+            Keysym::Page_Down => {
+                let n = ((vh / editor::LINE_H) as i32 - 1).max(1);
+                self.cal.editor.vertical(font, w, n, shift)
+            }
+            Keysym::Home => self.cal.editor.home(font, w, ctrl, shift),
+            Keysym::End => self.cal.editor.end(font, w, ctrl, shift),
+            Keysym::BackSpace => changed = self.cal.editor.backspace(ctrl),
+            Keysym::Delete => changed = self.cal.editor.delete_fwd(ctrl),
+            Keysym::Return | Keysym::KP_Enter => changed = self.cal.editor.insert("\n"),
+            Keysym::Tab => changed = self.cal.editor.insert("    "),
+            Keysym::a | Keysym::A if ctrl => self.cal.editor.select_all(),
+            Keysym::c | Keysym::C if ctrl => {
+                let t = self.cal.editor.selected_text();
+                if !t.is_empty() {
+                    sys::clipboard_set(&t);
+                    self.cal.editor.clip = t;
+                }
+            }
+            Keysym::x | Keysym::X if ctrl => {
+                if let Some(t) = self.cal.editor.cut() {
+                    sys::clipboard_set(&t);
+                    self.cal.editor.clip = t;
+                    changed = true;
+                }
+            }
+            Keysym::v | Keysym::V if ctrl => {
+                let t = sys::clipboard_get().filter(|t| !t.is_empty()).unwrap_or_else(|| self.cal.editor.clip.clone());
+                changed = self.cal.editor.paste(&t);
+            }
+            Keysym::z | Keysym::Z if ctrl => {
+                changed = if shift { self.cal.editor.do_redo() } else { self.cal.editor.do_undo() };
+            }
+            Keysym::y | Keysym::Y if ctrl => changed = self.cal.editor.do_redo(),
+            _ => {
+                if ctrl {
+                    return;
+                }
+                let Some(t) = &ev.utf8 else { return };
+                let t: String = t.chars().filter(|c| !c.is_control()).collect();
+                if t.is_empty() {
+                    return;
+                }
+                changed = self.cal.editor.insert(&t);
+            }
+        }
+        if changed {
+            self.cal_commit();
+        } else {
+            self.cal_caret_moved();
+        }
+    }
+
+    fn editor_index(&self, pos: (f64, f64)) -> Option<usize> {
+        let (ex, ey, ew, _) = self.island.note_view?;
+        let font = &self.fonts.regular;
+        let lines = self.cal.editor.layout(font, ew);
+        let x = pos.0 as f32 - ex;
+        let y = pos.1 as f32 - ey + self.island.note_scroll_value();
+        Some(self.cal.editor.index_at(font, &lines, x, y))
+    }
+
+    fn editor_press(&mut self, pos: (f64, f64)) {
+        let Some(idx) = self.editor_index(pos) else { return };
+        let near = (pos.0 - self.click_pos.0).abs() < 5.0 && (pos.1 - self.click_pos.1).abs() < 5.0;
+        if near && self.click_t.elapsed() < Duration::from_millis(400) {
+            self.click_n = (self.click_n + 1).min(3);
+        } else {
+            self.click_n = 1;
+        }
+        self.click_t = Instant::now();
+        self.click_pos = pos;
+        match self.click_n {
+            1 => {
+                self.cal.editor.move_to(idx, false);
+                self.edit_drag = true;
+            }
+            2 => self.cal.editor.select_word_at(idx),
+            _ => self.cal.editor.select_paragraph_at(idx),
+        }
+        self.cal_caret_moved();
+    }
+
+    fn editor_drag(&mut self, pos: (f64, f64)) {
+        if let Some(idx) = self.editor_index(pos) {
+            self.cal.editor.move_to(idx, true);
+            self.cal_caret_moved();
+        }
+    }
+
+    // ---------------- agent chat ----------------
+
+    fn agent_start_blink(&mut self) {
+        self.agent_blink_gen += 1;
+        self.agent_caret_on = true;
+        let g = self.agent_blink_gen;
+        self.schedule(530, TimerEv::AgentCaret(g));
+    }
+
+    fn agent_editor_width(&self) -> f32 {
+        match self.island.agent_input_rect {
+            Some((_, _, w, _)) => (w - 20.0).max(40.0),
+            None => (agent_ui::CHAT_W - 2.0 * 16.0 - 64.0).max(40.0),
+        }
+    }
+
+    fn agent_editor_index(&self, pos: (f64, f64)) -> Option<usize> {
+        let (ex, ey, _, _) = self.island.agent_input_rect?;
+        let w = self.agent_editor_width();
+        let font = &self.fonts.regular;
+        let lines = self.agent_input.layout(font, w);
+        let x = pos.0 as f32 - (ex + 12.0);
+        let y = pos.1 as f32 - (ey + 8.0) + self.agent_input.scroll;
+        Some(self.agent_input.index_at(font, &lines, x, y))
+    }
+
+    fn agent_editor_press(&mut self, pos: (f64, f64)) {
+        let Some(idx) = self.agent_editor_index(pos) else { return };
+        let near = (pos.0 - self.click_pos.0).abs() < 5.0 && (pos.1 - self.click_pos.1).abs() < 5.0;
+        if near && self.click_t.elapsed() < Duration::from_millis(400) {
+            self.click_n = (self.click_n + 1).min(3);
+        } else {
+            self.click_n = 1;
+        }
+        self.click_t = Instant::now();
+        self.click_pos = pos;
+        match self.click_n {
+            1 => {
+                self.agent_input.move_to(idx, false);
+                self.agent_drag = true;
+            }
+            2 => self.agent_input.select_word_at(idx),
+            _ => self.agent_input.select_paragraph_at(idx),
+        }
+        self.agent_start_blink();
+        self.redraw();
+    }
+
+    fn agent_editor_drag(&mut self, pos: (f64, f64)) {
+        if let Some(idx) = self.agent_editor_index(pos) {
+            self.agent_input.move_to(idx, true);
+            self.redraw();
+        }
+    }
+
+    fn agent_caret_moved(&mut self) {
+        let w = self.agent_editor_width();
+        let vh = agent_ui::INPUT_TEXT_H;
+        self.agent_input.ensure_visible(&self.fonts.regular, w, vh);
+        self.agent_start_blink();
+        self.redraw();
+    }
+
+    fn agent_send(&mut self) {
+        let text = self.agent_input.text();
+        if text.trim().is_empty() {
+            return;
+        }
+        self.agent_input.clear_all();
+        let _ = self.agent_tx.send(AgentCmd::Send(text));
+        self.island.agent_follow = true;
+        self.agent_caret_moved();
+    }
+
+    fn agent_scroll_by(&mut self, d: f32) {
+        let max = self.island.agent_max_scroll;
+        let s = (self.island.agent_scroll + d).clamp(0.0, max);
+        self.island.agent_scroll = s;
+        self.island.agent_follow = max > 0.0 && s >= max - 0.5;
+        self.redraw();
+    }
+
+    fn agent_key(&mut self, ev: KeyEvent) {
+        let (ctrl, shift) = (self.mods.ctrl, self.mods.shift);
+        let w = self.agent_editor_width();
+        let font = &self.fonts.regular;
+        let mut changed = false;
+        match ev.keysym {
+            Keysym::Escape => return self.go_resting(),
+            Keysym::Return | Keysym::KP_Enter => {
+                if shift {
+                    changed = self.agent_input.insert("\n");
+                } else {
+                    return self.agent_send();
+                }
+            }
+            Keysym::Page_Up => {
+                let page = self.island.agent_transcript_rect.map(|(_, _, _, h)| h).unwrap_or(80.0);
+                self.agent_scroll_by(-page.max(40.0));
+                return;
+            }
+            Keysym::Page_Down => {
+                let page = self.island.agent_transcript_rect.map(|(_, _, _, h)| h).unwrap_or(80.0);
+                self.agent_scroll_by(page.max(40.0));
+                return;
+            }
+            Keysym::Left => self.agent_input.left(ctrl, shift),
+            Keysym::Right => self.agent_input.right(ctrl, shift),
+            Keysym::Up => self.agent_input.vertical(font, w, -1, shift),
+            Keysym::Down => self.agent_input.vertical(font, w, 1, shift),
+            Keysym::Home => self.agent_input.home(font, w, ctrl, shift),
+            Keysym::End => self.agent_input.end(font, w, ctrl, shift),
+            Keysym::BackSpace => changed = self.agent_input.backspace(ctrl),
+            Keysym::Delete => changed = self.agent_input.delete_fwd(ctrl),
+            Keysym::Tab => changed = self.agent_input.insert("    "),
+            Keysym::a | Keysym::A if ctrl => self.agent_input.select_all(),
+            Keysym::c | Keysym::C if ctrl => {
+                let t = self.agent_input.selected_text();
+                if !t.is_empty() {
+                    sys::clipboard_set(&t);
+                    self.agent_input.clip = t;
+                }
+            }
+            Keysym::x | Keysym::X if ctrl => {
+                if let Some(t) = self.agent_input.cut() {
+                    sys::clipboard_set(&t);
+                    self.agent_input.clip = t;
+                    changed = true;
+                }
+            }
+            Keysym::v | Keysym::V if ctrl => {
+                let t = sys::clipboard_get()
+                    .filter(|t| !t.is_empty())
+                    .unwrap_or_else(|| self.agent_input.clip.clone());
+                changed = self.agent_input.paste(&t);
+            }
+            Keysym::z | Keysym::Z if ctrl => {
+                changed = if shift { self.agent_input.do_redo() } else { self.agent_input.do_undo() };
+            }
+            Keysym::y | Keysym::Y if ctrl => changed = self.agent_input.do_redo(),
+            _ => {
+                if ctrl {
+                    return;
+                }
+                let Some(t) = &ev.utf8 else { return };
+                let t: String = t.chars().filter(|c| !c.is_control()).collect();
+                if t.is_empty() {
+                    return;
+                }
+                changed = self.agent_input.insert(&t);
+            }
+        }
+        if changed {
+            self.agent_caret_moved();
+        } else {
+            self.redraw();
+        }
+    }
+
+    fn agent_changed(&mut self, appended: bool) {
+        if appended {
+            if self.island.state != St::AgentChat {
+                self.agent.unread = true;
+            }
+        }
+        self.ensure_agent_anim();
+        self.redraw();
+    }
+
+    fn ensure_agent_anim(&mut self) {
+        if self.agent.status.busy() && !self.agent_anim_scheduled {
+            self.agent_anim_scheduled = true;
+            self.schedule(33, TimerEv::AgentAnim);
+        }
+    }
+
+    fn on_agent(&mut self, m: AgentMsg) {
+        let prev_len = self.agent.entries.len();
+        let snapshot = matches!(m, AgentMsg::Snapshot { .. });
+        let content = matches!(
+            &m,
+            AgentMsg::Event(AgentEvent::Entry(_)) | AgentMsg::Event(AgentEvent::Approval(_))
+        );
+        self.agent.apply(m);
+        // a reconnect snapshot only counts as new content when it brings entries we did not have
+        let fresh = content || (snapshot && self.agent.entries.len() > prev_len);
+        self.agent_changed(fresh);
+    }
+
+    fn update_hover(&mut self) {
+        let under = self.hits.iter().find(|h| h.contains(self.ptr.0, self.ptr.1)).map(|h| h.act);
+        // tray bubble under the pointer (tooltip)
+        let tray_h = match under {
+            Some(Act::TrayItem(i)) => Some(i as usize),
+            _ => None,
+        };
+        let act = if self.island.state == St::OmniCalendar {
+            under.filter(|a| !matches!(a, Act::Noop | Act::ToggleCalendar | Act::CalEditor))
+        } else if self.island.state == St::AgentChat {
+            under.filter(|a| !matches!(a, Act::Noop | Act::AgentInput))
+        } else if matches!(under, Some(Act::TrayMenuItem(_) | Act::GifCard(_) | Act::WallCard(_) | Act::WallBack)) {
+            under
+        } else {
+            None
+        };
+        let changed = act != self.hover_act || tray_h != self.tray_hover;
+        self.hover_act = act;
+        self.tray_hover = tray_h;
+        if changed {
+            self.redraw();
+        }
+    }
+
+    /// Cursor shape for whatever is under the pointer. Read-only backgrounds stay an arrow.
+    fn cursor_target(&self) -> CursorIcon {
+        if self.dash.drag.is_some() {
+            return CursorIcon::Grabbing;
+        }
+        let Some(hit) = self.hits.iter().find(|h| h.contains(self.ptr.0, self.ptr.1)) else {
+            return CursorIcon::Default;
+        };
+        match hit.act {
+            Act::Noop | Act::DashClose | Act::TrayMenuBg => CursorIcon::Default,
+            Act::SetText(_) | Act::CalEditor | Act::AgentInput => CursorIcon::Text,
+            Act::Slider(_) => CursorIcon::Grab,
+            _ => CursorIcon::Pointer,
+        }
+    }
+
+    /// Push the cursor to the compositor only when the shape actually changes.
+    fn update_cursor(&mut self, force: bool) {
+        let icon = self.cursor_target();
+        if !force && icon == self.cursor_icon {
+            return;
+        }
+        self.cursor_icon = icon;
+        if let Some(p) = &self.pointer {
+            let _ = p.set_cursor(&self.conn, icon);
+        }
+    }
+
+    // ---------------- system tray ----------------
+
+    fn on_tray(&mut self, m: TrayMsg) {
+        match m {
+            TrayMsg::Items(v) => {
+                self.tray.apply(v);
+                self.redraw();
+            }
+            TrayMsg::Menu { service, items } => {
+                let ok = self
+                    .tray
+                    .menu_for
+                    .and_then(|i| self.tray.items.get(i))
+                    .map(|e| e.service == service)
+                    .unwrap_or(false);
+                if ok {
+                    self.tray.menu = items;
+                    self.tray.menu_loading = false;
+                    self.redraw();
+                }
+            }
+        }
+    }
+
+    fn tray_toggle_menu(&mut self, i: usize) {
+        if self.tray.menu_for == Some(i) {
+            self.tray.close_menu();
+            return self.redraw();
+        }
+        self.tray.close_menu();
+        let Some(e) = self.tray.items.get(i) else { return };
+        let svc = e.service.clone();
+        match e.menu_path.clone() {
+            Some(path) => {
+                self.tray.menu_for = Some(i);
+                self.tray.menu_loading = true;
+                let _ = self.tray_tx.send(TrayCmd::FetchMenu(svc, path));
+            }
+            // no dbusmenu: ask the app to show its own menu
+            None => {
+                let _ = self.tray_tx.send(TrayCmd::Context(svc));
+            }
+        }
+        self.redraw();
+    }
+
+    fn tray_row_click(&mut self, r: usize) {
+        let (id, has_children, enabled) = match self.tray.rows().get(r) {
+            Some(row) => (row.item.id, !row.item.children.is_empty(), row.item.enabled),
+            None => return,
+        };
+        if !enabled {
+            return;
+        }
+        if has_children {
+            if !self.tray.expanded.remove(&id) {
+                self.tray.expanded.insert(id);
+            }
+        } else {
+            if let Some(e) = self.tray.menu_for.and_then(|i| self.tray.items.get(i)) {
+                if let Some(path) = e.menu_path.clone() {
+                    let _ = self.tray_tx.send(TrayCmd::MenuEvent(e.service.clone(), path, id));
+                }
+            }
+            self.tray.close_menu();
+        }
+        self.redraw();
+    }
+
+    /// Returns true when the press was consumed by the tray (bubble, menu or menu backdrop).
+    fn tray_press(&mut self, button: u32, pos: (f64, f64)) -> bool {
+        let act = self.hits.iter().find(|h| h.contains(pos.0, pos.1)).map(|h| h.act);
+        match act {
+            Some(Act::TrayItem(i)) => {
+                let i = i as usize;
+                let Some(e) = self.tray.items.get(i) else { return true };
+                let (svc, only_menu) = (e.service.clone(), e.only_menu);
+                match button {
+                    BTN_LEFT => {
+                        if only_menu {
+                            self.tray_toggle_menu(i);
+                        } else {
+                            self.tray.close_menu();
+                            let _ = self.tray_tx.send(TrayCmd::Activate(svc));
+                            self.redraw();
+                        }
+                    }
+                    BTN_MIDDLE => {
+                        let _ = self.tray_tx.send(TrayCmd::Secondary(svc));
+                    }
+                    BTN_RIGHT => self.tray_toggle_menu(i),
+                    _ => {}
+                }
+                true
+            }
+            Some(Act::TrayMenuItem(r)) => {
+                if button == BTN_LEFT {
+                    self.tray_row_click(r as usize);
+                }
+                true
+            }
+            Some(Act::TrayMenuBg) => true,
+            Some(Act::TrayMenuClose) => {
+                self.tray.close_menu();
+                self.redraw();
+                true
+            }
+            _ => {
+                if self.tray.menu_for.is_some() {
+                    self.tray.close_menu();
+                    self.redraw();
+                }
+                false
+            }
+        }
+    }
+
+    fn tray_scroll(&mut self, i: usize, horizontal: f64, vertical: f64) {
+        let Some(e) = self.tray.items.get(i) else { return };
+        let svc = e.service.clone();
+        let (delta, horiz) = if horizontal.abs() > vertical.abs() {
+            (if horizontal > 0.0 { 120 } else { -120 }, true)
+        } else if vertical != 0.0 {
+            // Wayland: positive = down; SNI/Qt: positive = up
+            (if vertical > 0.0 { -120 } else { 120 }, false)
+        } else {
+            return;
+        };
+        let _ = self.tray_tx.send(TrayCmd::Scroll(svc, delta, horiz));
+    }
+
+    fn timer_visible(&self) -> bool {
+        self.timer.has_session()
+    }
+
+    fn schedule_timer_tick(&mut self) {
+        if self.timer.running {
+            self.tgen += 1;
+            let ms = self.timer.ms_to_next_second();
+            self.schedule(ms, TimerEv::TimerTick(self.tgen));
+        }
+    }
+
+    /// Call after the timer session started or ended.
+    fn timer_session_changed(&mut self) {
+        self.island.has_timer = self.timer.has_session();
+        if !self.island.has_timer {
+            if self.island.sel == Sel::Timer {
+                self.island.sel = Sel::Clock;
+            }
+            if matches!(self.island.state, St::TimerSetup | St::TimerCompact | St::TimerExpanded) {
+                return self.go_resting();
+            }
+        }
+        self.redraw();
+    }
+
+    fn power_activate(&mut self, i: usize) {
+        if i >= 2 && self.power_armed != Some(i) {
+            self.power_armed = Some(i);
+            self.redraw();
+            return;
+        }
+        let cmd = ["hyprlock", "systemctl suspend", "systemctl reboot", "systemctl poweroff"][i.min(3)];
+        sys::run_detached(cmd);
+        self.power_armed = None;
+        self.go_resting();
+    }
+
+    fn key(&mut self, ev: KeyEvent) {
+        match self.island.state {
+            St::AgentChat => self.agent_key(ev),
+            St::OmniCalendar => {
+                if self.cal.sel_day.is_some() {
+                    self.cal_key(ev);
+                }
+            }
+            St::Power => {
+                match ev.keysym {
+                    Keysym::Left => {
+                        self.power_armed = None;
+                        self.power_idx = (self.power_idx + 3) % 4;
+                    }
+                    Keysym::Right => {
+                        self.power_armed = None;
+                        self.power_idx = (self.power_idx + 1) % 4;
+                    }
+                    Keysym::Return | Keysym::KP_Enter => {
+                        let i = self.power_idx;
+                        return self.power_activate(i);
+                    }
+                    Keysym::Escape => {
+                        if self.power_armed.is_some() {
+                            self.power_armed = None;
+                        } else {
+                            return self.go_resting();
+                        }
+                    }
+                    _ => return,
+                }
+                self.redraw();
+            }
+            St::Dashboard => {
+                if self.dash.view == DView::Settings {
+                    if let Some(id) = self.dash.set_edit {
+                        match ev.keysym {
+                            Keysym::Escape => {
+                                self.dash.set_edit = None;
+                                self.dash.set_buf.clear();
+                                self.apply_kb_focus();
+                            }
+                            Keysym::Return | Keysym::KP_Enter => {
+                                let mut c = config::get();
+                                let v = std::mem::take(&mut self.dash.set_buf);
+                                config::text_set(&mut c, id, v);
+                                config::save(&c);
+                                self.cfg_mtime = config::mtime();
+                                self.dash.set_edit = None;
+                                self.apply_config();
+                                self.apply_kb_focus();
+                            }
+                            Keysym::BackSpace => {
+                                self.dash.set_buf.pop();
+                            }
+                            _ => {
+                                if self.mods.ctrl {
+                                    return;
+                                }
+                                let Some(t) = &ev.utf8 else { return };
+                                let t: String = t.chars().filter(|c| !c.is_control()).collect();
+                                if t.is_empty()
+                                    || self.dash.set_buf.chars().count() + t.chars().count() > 256
+                                {
+                                    return;
+                                }
+                                self.dash.set_buf.push_str(&t);
+                            }
+                        }
+                        self.redraw();
+                    }
+                    return;
+                }
+                if self.dash.view != DView::WifiPassword || self.dash.flow != Flow::Password {
+                    return;
+                }
+                match ev.keysym {
+                    Keysym::Escape => {
+                        self.dash.password.clear();
+                        return self.dash_set_view(DView::Wifi);
+                    }
+                    Keysym::Return | Keysym::KP_Enter => {
+                        return self.wifi_connect_with_password();
+                    }
+                    Keysym::BackSpace => {
+                        self.dash.password.pop();
+                    }
+                    _ => {
+                        if self.mods.ctrl {
+                            return;
+                        }
+                        if let Some(t) = &ev.utf8 {
+                            let t: String = t.chars().filter(|c| !c.is_control()).collect();
+                            if t.is_empty() || self.dash.password.len() > 120 {
+                                return;
+                            }
+                            self.dash.password.push_str(&t);
+                        } else {
+                            return;
+                        }
+                    }
+                }
+                self.redraw();
+            }
+            St::TimerSetup => {
+                match ev.keysym {
+                    Keysym::Escape => {
+                        if self.timer.focus != 0 {
+                            self.timer.focus = 0;
+                        } else {
+                            return self.go_resting();
+                        }
+                    }
+                    Keysym::Tab | Keysym::ISO_Left_Tab => {
+                        self.timer.focus = if self.timer.focus == 1 { 2 } else { 1 };
+                    }
+                    Keysym::Return | Keysym::KP_Enter => {
+                        if self.timer.focus != 0 {
+                            self.timer.apply_custom();
+                            self.timer.sync_fields();
+                            self.timer.focus = 0;
+                        } else {
+                            self.timer.start();
+                            self.timer_session_changed();
+                            self.schedule_timer_tick();
+                            return self.go_resting();
+                        }
+                    }
+                    Keysym::BackSpace => {
+                        match self.timer.focus {
+                            1 => {
+                                self.timer.h.pop();
+                            }
+                            2 => {
+                                self.timer.m.pop();
+                            }
+                            _ => {}
+                        }
+                    }
+                    _ => {
+                        if let Some(t) = &ev.utf8 {
+                            for c in t.chars().filter(|c| c.is_ascii_digit()) {
+                                let f = match self.timer.focus {
+                                    1 => &mut self.timer.h,
+                                    2 => &mut self.timer.m,
+                                    _ => return,
+                                };
+                                if f.len() >= 2 {
+                                    f.clear();
+                                }
+                                if f.as_str() == "0" {
+                                    f.clear();
+                                }
+                                f.push(c);
+                            }
+                        } else {
+                            return;
+                        }
+                    }
+                }
+                self.redraw();
+            }
+            St::AppLauncher => {
+                let ctrl = self.mods.ctrl;
+                match ev.keysym {
+                    Keysym::Escape => {
+                        if !self.launcher.query.is_empty() {
+                            self.launcher.query.clear();
+                            self.launcher.rebuild();
+                        } else {
+                            return self.go_resting();
+                        }
+                    }
+                    Keysym::Return | Keysym::KP_Enter => {
+                        if self.launcher.launch_current() {
+                            return self.go_resting();
+                        }
+                    }
+                    Keysym::Down | Keysym::Right | Keysym::Tab => self.launcher.step(1),
+                    Keysym::Up | Keysym::Left | Keysym::ISO_Left_Tab => self.launcher.step(-1),
+                    Keysym::BackSpace => self.launcher.backspace(),
+                    Keysym::f if ctrl => {
+                        let c = self.launcher.cur;
+                        self.launcher.toggle_fav_at(c);
+                    }
+                    _ => {
+                        if ctrl {
+                            return;
+                        }
+                        if let Some(t) = &ev.utf8 {
+                            let t: String = t.chars().filter(|c| !c.is_control()).collect();
+                            if t.is_empty() {
+                                return;
+                            }
+                            self.launcher.type_str(&t);
+                        } else {
+                            return;
+                        }
+                    }
+                }
+                self.redraw();
+            }
+            St::GifPicker => {
+                let tx = self.gif_tx.clone();
+                let (shift, ctrl) = (self.mods.shift, self.mods.ctrl);
+                match self.gif.handle_key(ev.keysym, ev.utf8.as_deref(), shift, ctrl, &tx) {
+                    KeyRes::Close => return self.go_resting(),
+                    KeyRes::Redraw => self.redraw(),
+                    KeyRes::Ignored => {}
+                }
+            }
+            St::Wallpaper => {
+                let tx = self.wall_tx.clone();
+                let shift = self.mods.shift;
+                let ctrl = self.mods.ctrl;
+                let before = (self.wall.view, self.wall.count());
+                let res = self.wall.handle_key(ev.keysym, ev.utf8.as_deref(), shift, ctrl, &tx);
+                if (self.wall.view, self.wall.count()) != before {
+                    self.island.invalidate_target();
+                }
+                match res {
+                    KeyRes::Close => return self.go_resting(),
+                    KeyRes::Redraw => self.redraw(),
+                    KeyRes::Ignored => {}
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn schedule(&self, ms: u64, ev: TimerEv) {
+        let _ = self.lh.insert_source(
+            Timer::from_duration(Duration::from_millis(ms)),
+            move |_, _, app: &mut App| {
+                app.on_timer(ev);
+                TimeoutAction::Drop
+            },
+        );
+    }
+
+    fn set_deadline(&mut self, ms: u64, st: St) {
+        self.dgen += 1;
+        self.deadline = Some((self.dgen, st));
+        self.schedule(ms, TimerEv::Deadline(self.dgen));
+    }
+
+    fn vis_active(&self) -> bool {
+        self.music.as_ref().map(|m| m.playing).unwrap_or(false)
+            && matches!(
+                self.island.state,
+                St::Omni | St::OmniExpanded | St::MusicExpanded | St::Lyrics
+            )
+    }
+
+    fn on_timer(&mut self, ev: TimerEv) {
+        match ev {
+            TimerEv::Deadline(g) => {
+                if let Some((dg, st)) = self.deadline {
+                    if dg == g {
+                        self.deadline = None;
+                        if self.island.state == st {
+                            match st {
+                                St::NotificationPill => self.go_nret(),
+                                _ => self.go_resting(),
+                            }
+                        }
+                    }
+                }
+            }
+            TimerEv::HoverExpand(g) => {
+                if g == self.hgen && self.hover && self.island.state == St::MusicCompact {
+                    self.go(St::MusicExpanded);
+                    self.hover_expanded = true;
+                }
+            }
+            TimerEv::HoverCollapse(g) => {
+                if g == self.hgen
+                    && !self.hover
+                    && self.hover_expanded
+                    && self.island.state == St::MusicExpanded
+                {
+                    self.hover_expanded = false;
+                    self.go_resting();
+                }
+            }
+            TimerEv::TimerTick(g) => {
+                if g == self.tgen {
+                    if self.timer.refresh() {
+                        self.timer_session_changed();
+                        self.go(St::TimerExpanded);
+                    } else {
+                        if self.timer_visible() {
+                            self.redraw();
+                        }
+                        self.schedule_timer_tick();
+                    }
+                }
+            }
+            TimerEv::DashPoll(g) => {
+                if g == self.dpgen && self.island.state == St::Dashboard {
+                    self.dash.poll_n += 1;
+                    let n = self.dash.poll_n;
+                    match self.dash.view {
+                        DView::Main => {
+                            if n % 5 == 0 {
+                                net::wifi_status(self.net_tx.clone());
+                                net::bt_poll(self.net_tx.clone());
+                            }
+                        }
+                        DView::Wifi => {
+                            if n % 2 == 0 {
+                                net::wifi_list(self.net_tx.clone(), n % 4 == 0);
+                            }
+                        }
+                        DView::Bt => net::bt_poll(self.net_tx.clone()),
+                        _ => {}
+                    }
+                    self.schedule(2000, TimerEv::DashPoll(g));
+                }
+            }
+            TimerEv::DashAnim => {
+                self.dash.anim_scheduled = false;
+                if self.island.state == St::Dashboard && self.dash.needs_anim() {
+                    self.redraw();
+                    self.ensure_dash_anim();
+                }
+            }
+            TimerEv::SliderFlush => {
+                self.slider_sched = false;
+                self.flush_slider();
+            }
+            TimerEv::FlowDone(g) => {
+                if g == self.flow_gen
+                    && self.island.state == St::Dashboard
+                    && self.dash.view == DView::WifiPassword
+                    && self.dash.flow == Flow::Success
+                {
+                    self.dash.flow = Flow::Password;
+                    self.dash_set_view(DView::Wifi);
+                }
+            }
+            TimerEv::LyricsEvict(g) => {
+                if g == self.lyr_gen && !self.lyrics.available() {
+                    if self.island.sel == Sel::Lyrics {
+                        self.island.sel = Sel::Clock;
+                    }
+                    if self.island.state == St::Lyrics {
+                        self.go_resting();
+                    }
+                }
+            }
+            TimerEv::LyricsRestart => self.start_lyrics(),
+            TimerEv::NotesSave(g) => {
+                if g == self.cal.save_gen {
+                    self.cal.notes.flush();
+                }
+            }
+            TimerEv::CaretBlink(g) => {
+                if g == self.cal.blink_gen && self.island.state == St::OmniCalendar && self.cal.sel_day.is_some() {
+                    self.cal.caret_on = !self.cal.caret_on;
+                    self.redraw();
+                    self.schedule(530, TimerEv::CaretBlink(g));
+                }
+            }
+            TimerEv::CalUnload(g) => {
+                if g == self.cal.unload_gen && self.island.state != St::OmniCalendar {
+                    self.cal.unload();
+                    sys::malloc_trim();
+                }
+            }
+            TimerEv::AgentAnim => {
+                self.agent_anim_scheduled = false;
+                if self.agent.status.busy() {
+                    self.redraw();
+                }
+            }
+            TimerEv::AgentCaret(g) => {
+                if g == self.agent_blink_gen && self.island.state == St::AgentChat {
+                    self.agent_caret_on = !self.agent_caret_on;
+                    self.redraw();
+                    self.schedule(530, TimerEv::AgentCaret(g));
+                }
+            }
+            TimerEv::KeyRepeat(g) => {
+                if g == self.rep_gen && self.kb_exclusive {
+                    if let Some(ev) = self.held_key.clone() {
+                        self.key(ev);
+                        self.schedule(35, TimerEv::KeyRepeat(g));
+                    }
+                }
+            }
+            TimerEv::VolPoll(g) => {
+                if g == self.vgen {
+                    self.poll_volume();
+                }
+            }
+            TimerEv::Vis => {
+                self.vis_scheduled = false;
+                if self.vis_active() {
+                    self.redraw();
+                }
+            }
+        }
+    }
+
+    fn est_pos_us(&self) -> i64 {
+        match &self.music {
+            Some(m) => {
+                let mut p = m.position_us;
+                if m.playing {
+                    p += self.music_stamp.elapsed().as_micros() as i64;
+                }
+                if m.length_us > 0 {
+                    p = p.min(m.length_us);
+                }
+                p.max(0)
+            }
+            None => 0,
+        }
+    }
+
+    fn on_mpris(&mut self, m: MprisMsg) {
+        match m {
+            MprisMsg::Music(st) => {
+                let had = self.music.is_some();
+                let new_url = st.as_ref().map(|s| s.art_url.clone()).unwrap_or_default();
+                let only_pos = match (&self.music, &st) {
+                    (Some(old), Some(new)) => {
+                        let mut o = old.clone();
+                        o.position_us = new.position_us;
+                        o == *new
+                    }
+                    _ => false,
+                };
+                self.music = st;
+                self.music_stamp = Instant::now();
+                if new_url != self.art_url {
+                    self.art = None;
+                    self.art_url = new_url;
+                    mpris::spawn_art(self.art_url.clone(), self.art_tx.clone());
+                }
+                let has = self.music.is_some();
+                self.island.has_track = has;
+                self.sync_lyrics_flag();
+                if had != has {
+                    self.track_presence_changed(has);
+                }
+                let shows_progress = matches!(self.island.state, St::OmniExpanded | St::MusicExpanded);
+                let uses_music = matches!(
+                    self.island.state,
+                    St::Omni | St::OmniExpanded | St::MusicCompact | St::MusicExpanded
+                );
+                if uses_music && (!only_pos || shows_progress) {
+                    self.redraw();
+                }
+            }
+            MprisMsg::Art(url, data) => {
+                if url == self.art_url {
+                    self.art = build_pixmap(&data);
+                    self.redraw();
+                }
+            }
+        }
+    }
+
+    fn track_presence_changed(&mut self, has: bool) {
+        self.sync_lyrics_flag();
+        if !has {
+            match self.island.sel {
+                Sel::Lyrics => {
+                    self.restore_lyrics = true;
+                    self.restore_music = false;
+                    self.island.sel = Sel::Clock;
+                }
+                Sel::Music => {
+                    self.restore_music = true;
+                    self.restore_lyrics = false;
+                    self.island.sel = Sel::Clock;
+                }
+                _ => {}
+            }
+            if matches!(
+                self.island.state,
+                St::Idle | St::MusicCompact | St::MusicExpanded | St::OmniExpanded | St::Lyrics
+            ) {
+                self.go_resting();
+            }
+        } else {
+            if self.restore_lyrics {
+                self.restore_lyrics = false;
+                if self.lyrics.available() {
+                    self.island.sel = Sel::Lyrics;
+                }
+            } else if self.restore_music {
+                self.restore_music = false;
+                self.island.sel = Sel::Music;
+            }
+            if matches!(
+                self.island.state,
+                St::Idle | St::MusicCompact | St::MusicExpanded | St::Lyrics
+            ) {
+                self.go_resting();
+            }
+        }
+    }
+
+    /// Lyrics island exists only while a track plays and the backend has / is looking for lyrics.
+    fn sync_lyrics_flag(&mut self) {
+        self.island.has_lyrics =
+            self.music.is_some() && self.lyrics.available() && config::get().islands.lyrics;
+    }
+
+    fn lyrics_changed(&mut self, c: lyrics::Changed) {
+        if c.avail {
+            self.sync_lyrics_flag();
+            self.lyr_gen += 1;
+            self.schedule(150, TimerEv::LyricsEvict(self.lyr_gen));
+        }
+        if c.avail || c.line {
+            self.redraw();
+        }
+    }
+
+    fn start_lyrics(&mut self) {
+        if !config::get().islands.lyrics || self.lyrics_child.is_some() {
+            return;
+        }
+        let Some((child, out)) = lyrics::spawn_backend() else { return };
+        self.lyrics_child = Some(child);
+        let mut carry = String::new();
+        let _ = self.lh.insert_source(Generic::new(out, Interest::READ, Mode::Level), move |_, o, app| {
+            // SAFETY: the stream is owned by the source and never dropped here.
+            let (open, lines) = lyrics::read_lines(unsafe { o.get_mut() }, &mut carry);
+            for l in lines {
+                if let Ok(v) = serde_json::from_str::<serde_json::Value>(&l) {
+                    let c = app.lyrics.handle(&v);
+                    app.lyrics_changed(c);
+                }
+            }
+            if !open {
+                // backend died: clear the pill and restart it after 2 s
+                if let Some(mut ch) = app.lyrics_child.take() {
+                    let _ = ch.wait();
+                }
+                let c = app.lyrics.reset();
+                app.lyrics_changed(c);
+                app.schedule(2000, TimerEv::LyricsRestart);
+                return Ok(PostAction::Remove);
+            }
+            Ok(PostAction::Continue)
+        });
+    }
+
+    fn pill_active(&self) -> bool {
+        matches!(self.island.state, St::NotificationPill | St::NotificationExpanded)
+    }
+
+    fn go_nret(&mut self) {
+        let s = self.nret;
+        self.go(s);
+    }
+
+    fn show_pill(&mut self) {
+        let cur = self.island.state;
+        if !self.pill_active() {
+            self.nret = match cur {
+                St::Idle | St::Omni | St::Notifications => cur,
+                _ => self.island.resting(),
+            };
+        }
+        self.go(St::NotificationPill);
+        self.set_deadline(2500, St::NotificationPill);
+    }
+
+    fn after_remove(&mut self) {
+        if self.store.list.is_empty() {
+            match self.island.state {
+                St::NotificationPill => return self.go(St::Idle),
+                St::NotificationExpanded => return self.go_nret(),
+                _ => {}
+            }
+        } else if self.island.state == St::NotificationExpanded && self.store.latest.is_none() {
+            return self.go_nret();
+        }
+        self.redraw();
+    }
+
+    fn on_notif(&mut self, m: Msg) {
+        match m {
+            Msg::Notify(n) => {
+                self.store.add(n);
+                self.show_pill();
+            }
+            Msg::Close(id) => {
+                self.store.remove(id);
+                self.after_remove();
+            }
+        }
+    }
+
+    fn go_resting(&mut self) {
+        let r = self.island.resting();
+        self.go(r);
+    }
+
+    fn toggle_calendar(&mut self) {
+        match self.island.state {
+            St::OmniCalendar => self.go(St::Omni),
+            St::Omni | St::OmniExpanded => self.go(St::OmniCalendar),
+            _ => {}
+        }
+    }
+
+    fn draw(&mut self) {
+        if !self.prof.on {
+            return self.draw_inner();
+        }
+        let t0 = Instant::now();
+        self.draw_inner();
+        let ms = t0.elapsed().as_secs_f64() * 1000.0;
+        self.prof.record(t0, ms);
+    }
+
+    /// Rows (logical px) that everything drawn this frame can reach from the island's top edge:
+    /// the island itself, and the tray tooltip / menu, which hang below it.
+    fn full_frame_rows(&self) -> u32 {
+        let (_, _, _, h) = self.island.rect();
+        ((h.ceil() as u32) + 3)
+            .max(self.island.tray_bottom.ceil() as u32 + 3)
+            .min(SURF_H)
+    }
+
+    /// Horizontal extent (logical px) of everything drawn this frame.
+    fn damage_x(&self) -> (f32, f32) {
+        if self.island.tray_menu_visible() {
+            return (0.0, SURF_W as f32);
+        }
+        let (ix, _, iw, _) = self.island.rect();
+        let (mut x0, mut x1) = (ix, ix + iw);
+        if let Some((bx, _, bw, _)) = self.island.timer_bubble {
+            x1 = x1.max(bx + bw);
+        }
+        if let Some((bx, _, bw, _)) = self.island.agent_bubble {
+            x1 = x1.max(bx + bw);
+        }
+        if let Some((bx, _, bw, _)) = self.island.tray_bar {
+            x0 = x0.min(bx - 120.0); // tooltip hangs ~110 px to each side of its bubble
+            x1 = x1.max(bx + bw + 120.0);
+        }
+        ((x0 - 4.0).max(0.0), (x1 + 4.0).min(SURF_W as f32))
+    }
+
+    fn draw_inner(&mut self) {
+        if !self.configured {
+            return;
+        }
+        let t = Instant::now();
+        let dt = match self.last_frame {
+            Some(l) => t.duration_since(l).as_secs_f32().min(0.05),
+            None => 1.0 / 60.0,
+        };
+        self.last_frame = Some(t);
+
+        let pos_s = self.est_pos_us() as f64 / 1e6;
+        if self.island.state == St::AppLauncher {
+            self.launcher.ensure_icons();
+        }
+        {
+            let cx = Ctx {
+                fonts: &self.fonts,
+                theme: &self.theme,
+                cfg: &self.cfg,
+                ws_ids: &self.hypr.ids,
+                ws_active: self.hypr.active,
+                ws_name: &self.hypr.active_name,
+                now: self.now,
+                batt: self.batt.as_ref(),
+                notifs: &self.store.list,
+                latest: self.store.latest.as_ref(),
+                music: self.music.as_ref(),
+                art: self.art.as_ref(),
+                pos_s,
+                vis_phase: self.start.elapsed().as_secs_f32() * 4.0,
+                osd_kind: self.osd_kind,
+                osd_value: self.osd_value,
+                muted: self.muted,
+                power_idx: self.power_idx,
+                power_armed: self.power_armed,
+                launcher: &self.launcher,
+                wall: &self.wall,
+                gif: &self.gif,
+                cal: &self.cal,
+                lyrics: &self.lyrics,
+                tray: &self.tray,
+                tray_hover: self.tray_hover,
+                agent: &self.agent,
+                agent_input: &self.agent_input,
+                agent_caret: self.agent_caret_on,
+                hover: self.hover_act,
+                timer: &self.timer,
+                timer_rem: self.timer.remaining_now(),
+                dash: &self.dash,
+                bright: self.bright,
+                vol: self.vol,
+            };
+            // measure a *settled* island once, with the pixel snapping the static frame will use:
+            // `targets()` renders a static frame for the notification height and a snapping flip
+            // half a pixel later re-measures it, which snaps the notification pill one pixel
+            if self.island.settled() {
+                gfx::set_snap(true);
+            }
+            self.island.retarget(&cx);
+            self.island.step(dt);
+            gfx::set_snap(
+                !(self.island.morphing()
+                    || (self.island.state == St::Wallpaper && self.wall.animating())
+                    || (self.island.state == St::GifPicker && self.gif.animating())),
+            );
+            // clear only the rows that may hold old pixels (last 3 frames: triple buffering)
+            let cur_rows = self.full_frame_rows();
+            self.row_hist = [self.row_hist[1], self.row_hist[2], cur_rows];
+            let rows = *self.row_hist.iter().max().unwrap();
+            let pw = self.pixmap.width();
+            let rows_p = (((rows as f32) * gfx::gscale()).ceil() as u32 + 1).min(self.pixmap.height());
+            let n = (rows_p * pw * 4) as usize;
+            self.pixmap.data_mut()[..n].fill(0);
+            self.hits = self.island.render(&mut self.pixmap, &cx);
+        }
+        // layout changes under a stationary pointer (view switch, IPC) still update the shape
+        self.update_cursor(false);
+        if !self.island.animating() {
+            self.last_frame = None;
+        }
+
+        // input region follows the island rect; everything else click-through
+        let (x, y, w, h) = self.island.rect();
+        if let Ok(region) = Region::new(&self.compositor) {
+            region.add(x.floor() as i32, y.floor() as i32, w.ceil() as i32 + 1, h.ceil() as i32 + 1);
+            if let Some((bx, by, bw, bh)) = self.island.timer_bubble {
+                region.add(bx.floor() as i32, by.floor() as i32, bw.ceil() as i32 + 1, bh.ceil() as i32 + 1);
+            }
+            if let Some((bx, by, bw, bh)) = self.island.agent_bubble {
+                region.add(bx.floor() as i32, by.floor() as i32, bw.ceil() as i32 + 1, bh.ceil() as i32 + 1);
+            }
+            if let Some((bx, by, bw, bh)) = self.island.tray_bar {
+                region.add(bx.floor() as i32, by.floor() as i32, bw.ceil() as i32 + 1, bh.ceil() as i32 + 1);
+            }
+            if self.island.tray_menu_visible() {
+                // an open menu catches clicks everywhere (click outside closes it)
+                region.add(0, 0, SURF_W as i32, SURF_H as i32);
+            }
+            self.layer.wl_surface().set_input_region(Some(region.wl_region()));
+        }
+
+        let (sw, sh) = (self.pixmap.width() as i32, self.pixmap.height() as i32);
+        let (buffer, canvas) = self
+            .pool
+            .create_buffer(sw, sh, sw * 4, wl_shm::Format::Argb8888)
+            .expect("create buffer");
+        // tiny-skia: RGBA premultiplied. wl_shm Argb8888 (LE): B G R A.
+        let rows = *self.row_hist.iter().max().unwrap();
+        let rows = (((rows as f32) * gfx::gscale()).ceil() as u32 + 1).min(sh as u32);
+        let n = (rows * sw as u32 * 4) as usize;
+        for (d, s) in canvas[..n].chunks_exact_mut(4).zip(self.pixmap.data()[..n].chunks_exact(4)) {
+            d[0] = s[2];
+            d[1] = s[1];
+            d[2] = s[0];
+            d[3] = s[3];
+        }
+        // Rows past the damaged band are not repainted by a damage-driven compositor, but a full
+        // surface repaint (cursor, screenshot, another layer) samples the *whole* buffer, and the
+        // pool hands back slots that still hold an older frame. Without this, closing a tall panel
+        // left a slice of its content on screen (old bytes sampled below the damage).
+        canvas[n..].fill(0);
+        let surf = self.layer.wl_surface().clone();
+        // damage = where this frame can differ from the last committed one:
+        // union of this and the previous frame's horizontal extent (less to upload / composite)
+        // Vertical damage covers the last frames' rows, so a narrow band is only kept while the
+        // bands of this and the previous frame overlap; otherwise the rows outside them would
+        // never be cleared (the band above a popup that closed stays on screen).
+        let cur = self.damage_x();
+        let (dx0, dx1) = match self.prev_dmg {
+            Some((p0, p1)) if p0 < cur.1 && cur.0 < p1 => (cur.0.min(p0), cur.1.max(p1)),
+            _ => (0.0, SURF_W as f32),
+        };
+        self.prev_dmg = Some(cur);
+        let gs = gfx::gscale();
+        let px0 = ((dx0 * gs).floor() as i32).clamp(0, sw);
+        let px1 = ((dx1 * gs).ceil() as i32).clamp(px0, sw);
+        surf.damage_buffer(px0, 0, (px1 - px0).max(1), rows as i32);
+        // Ask for the next frame callback *before* committing: a callback requested after the
+        // commit is not served by this frame, and an idle island then never commits again, so
+        // the redraw loop would wait forever for a callback that needs a new frame to exist.
+        if !self.frame_pending {
+            self.request_frame();
+        }
+        buffer.attach_to(&surf).expect("attach");
+        self.layer.commit();
+        self.dirty = false;
+
+        self.ensure_dash_anim();
+        self.ensure_agent_anim();
+        if self.vis_active() && !self.vis_scheduled {
+            self.vis_scheduled = true;
+            self.schedule(16, TimerEv::Vis);
+        }
+    }
+
+    fn click(&mut self, x: f64, y: f64) {
+        let found = self.hits.iter().find(|h| h.contains(x, y)).copied();
+        let act = found.map(|h| h.act);
+        match act {
+            Some(Act::ToggleCalendar) => self.toggle_calendar(),
+            Some(Act::CalPrev) => self.cal_shift_month(-1),
+            Some(Act::CalNext) => self.cal_shift_month(1),
+            Some(Act::CalToday) => {
+                self.cal_close_note();
+                let n = self.now;
+                self.island.cal_today(&n);
+                self.redraw();
+            }
+            Some(Act::CalClose) => self.toggle_calendar(),
+            Some(Act::Noop) => {}
+            Some(Act::CalDay(d)) => self.cal_select_day(d as u32),
+            Some(Act::CalJump(i)) => {
+                if let Some(key) = self.cal.left_keys.get(i as usize).cloned() {
+                    let mut it = key.split('-');
+                    let y: Option<i32> = it.next().and_then(|v| v.parse().ok());
+                    let m: Option<u32> = it.next().and_then(|v| v.parse().ok());
+                    let d: Option<u32> = it.next().and_then(|v| v.parse().ok());
+                    if let (Some(y), Some(m), Some(d)) = (y, m, d) {
+                        self.cal_open_date(y, m.saturating_sub(1), d);
+                    }
+                }
+            }
+            Some(Act::CalLeftToggle(k)) => {
+                if let Some((key, line)) = self.cal.left_todos().get(k as usize).cloned() {
+                    let text = self.cal.notes.note_for(&key);
+                    let new = notes::toggle_todo_text(&text, line);
+                    self.cal.notes.set_note(&key, &new);
+                    if self.cal_key_str().as_deref() == Some(key.as_str()) {
+                        self.cal.editor.replace_text(&new);
+                    }
+                    let n = self.now;
+                    self.cal.refresh_left(&n);
+                    self.cal_schedule_save();
+                    self.redraw();
+                }
+            }
+            Some(Act::CalNoteClose) => self.cal_close_note(),
+            Some(Act::CalNoteDelete) => {
+                self.cal.editor.clear_all();
+                self.cal_commit();
+                self.cal.notes.flush();
+            }
+            Some(Act::CalNoteToggle(i)) => {
+                let text = self.cal.editor.text();
+                let todos = notes::parse_todos(&text);
+                if let Some(t) = todos.get(i as usize) {
+                    let new = notes::toggle_todo_text(&text, t.line);
+                    self.cal.editor.replace_text(&new);
+                    self.cal_commit();
+                }
+            }
+            Some(Act::CalEditor) => {}
+            Some(Act::AgentBubble) => {
+                if self.island.state == St::AgentChat {
+                    self.go_resting();
+                } else if self.cfg.agent_enabled {
+                    self.go(St::AgentChat);
+                }
+            }
+            Some(Act::AgentClose) => {
+                if self.island.state == St::AgentChat {
+                    self.go_resting();
+                }
+            }
+            Some(Act::AgentSend) => self.agent_send(),
+            Some(Act::AgentCancel) => {
+                let _ = self.agent_tx.send(AgentCmd::Cancel);
+            }
+            Some(Act::AgentApprove) => {
+                if let Some(a) = &self.agent.approval {
+                    let _ = self.agent_tx.send(AgentCmd::Approve { id: a.id, decision: Decision::Yes });
+                }
+            }
+            Some(Act::AgentReject) => {
+                if let Some(a) = &self.agent.approval {
+                    let _ = self.agent_tx.send(AgentCmd::Approve { id: a.id, decision: Decision::No });
+                }
+            }
+            Some(Act::AgentAuto) => {
+                if let Some(a) = &self.agent.approval {
+                    let _ = self.agent_tx.send(AgentCmd::Approve { id: a.id, decision: Decision::Auto });
+                }
+            }
+            Some(Act::AgentClear) => {
+                let _ = self.agent_tx.send(AgentCmd::Clear);
+            }
+            Some(Act::AgentInput) => {}
+            // tray presses are handled in `tray_press` (pointer press), not as clicks
+            Some(Act::TrayItem(_) | Act::TrayMenuItem(_) | Act::TrayMenuBg | Act::TrayMenuClose) => {}
+            Some(Act::NotifPill) => match self.island.state {
+                St::NotificationPill => {
+                    self.deadline = None;
+                    self.go(St::NotificationExpanded);
+                }
+                St::NotificationExpanded => self.go_nret(),
+                _ => {}
+            },
+            Some(Act::Dismiss(id)) => {
+                self.store.remove(id);
+                if self.island.state == St::NotificationExpanded {
+                    self.go_nret();
+                } else {
+                    self.after_remove();
+                }
+            }
+            Some(Act::MediaToggle) => match self.island.state {
+                St::Omni => self.go(St::OmniExpanded),
+                St::OmniExpanded => self.go(St::Omni),
+                St::MusicCompact | St::Lyrics => self.go(St::MusicExpanded),
+                St::MusicExpanded => self.go_resting(),
+                _ => {}
+            },
+            Some(Act::PlayPause) => {
+                let _ = self.cmd_tx.send(Cmd::PlayPause);
+            }
+            Some(Act::Next) => {
+                let _ = self.cmd_tx.send(Cmd::Next);
+            }
+            Some(Act::Prev) => {
+                let _ = self.cmd_tx.send(Cmd::Prev);
+            }
+            Some(Act::SeekBar) => {
+                if let (Some(h), Some(m)) = (found, self.music.as_ref()) {
+                    let frac = ((x as f32 - h.x) / h.w).clamp(0.0, 1.0) as f64;
+                    let target = (frac * m.length_us as f64) as i64;
+                    let off = target - self.est_pos_us();
+                    let _ = self.cmd_tx.send(Cmd::Seek(off));
+                    if let Some(m) = self.music.as_mut() {
+                        m.position_us = target;
+                    }
+                    self.music_stamp = Instant::now();
+                    self.redraw();
+                }
+            }
+            Some(Act::PowerItem(i)) => {
+                let i = i as usize;
+                if i == self.power_idx {
+                    self.power_activate(i);
+                } else {
+                    self.power_idx = i;
+                    self.power_armed = None;
+                    self.redraw();
+                }
+            }
+            Some(Act::AppPick(i)) => {
+                self.launcher.cur = i as usize;
+                if self.launcher.launch_current() {
+                    self.go_resting();
+                }
+            }
+            Some(Act::OpenDashboard) => self.go(St::Dashboard),
+            Some(Act::DashClose) => self.go_resting(),
+            Some(Act::DashBack) => match self.dash.view {
+                DView::Main => self.go_resting(),
+                DView::Wifi | DView::Bt => self.dash_set_view(DView::Main),
+                DView::WifiDetail => self.dash_set_view(DView::Wifi),
+                DView::WifiPassword => {
+                    self.dash.password.clear();
+                    self.dash.flow = Flow::Password;
+                    self.dash_set_view(DView::Wifi);
+                }
+                DView::BtDetail => self.dash_set_view(DView::Bt),
+                DView::Settings => {
+                    if self.dash.set_edit.is_some() {
+                        self.dash.set_edit = None;
+                        self.dash.set_buf.clear();
+                        self.apply_kb_focus();
+                        self.redraw();
+                    } else {
+                        self.dash_set_view(DView::Main);
+                    }
+                }
+            },
+            Some(Act::DashSettings) => self.dash_set_view(DView::Settings),
+            Some(Act::SetToggle(id)) => {
+                let mut c = config::get();
+                let v = !config::toggle_value(&c, id);
+                config::toggle_set(&mut c, id, v);
+                config::save(&c);
+                self.cfg_mtime = config::mtime();
+                self.apply_config();
+            }
+            Some(Act::SetText(id)) => {
+                self.dash.set_edit = Some(id);
+                self.dash.set_buf = config::text_get(&self.cfg, id);
+                self.apply_kb_focus();
+                self.redraw();
+            }
+            Some(Act::DashWifi) => self.dash_set_view(DView::Wifi),
+            Some(Act::DashBt) => self.dash_set_view(DView::Bt),
+            Some(Act::WifiToggle) => {
+                self.dash.wifi_enabled = !self.dash.wifi_enabled;
+                let on = if self.dash.wifi_enabled { "on" } else { "off" };
+                net::wifi_cmd(self.net_tx.clone(), vec!["radio".into(), "wifi".into(), on.into()]);
+                self.redraw();
+            }
+            Some(Act::BtToggle) => {
+                self.dash.bt_powered = !self.dash.bt_powered;
+                let on = if self.dash.bt_powered { "on" } else { "off" };
+                net::bt_cmd(self.net_tx.clone(), vec!["power".into(), on.into()]);
+                self.redraw();
+            }
+            Some(Act::WifiRow(i)) => {
+                if let Some(n) = self.dash.wifi_list.get(i as usize).cloned() {
+                    self.dash.target_ssid = n.ssid.clone();
+                    self.dash.target_secured = n.secured;
+                    if n.inuse {
+                        self.dash_set_view(DView::WifiDetail);
+                    } else {
+                        self.dash.flow = Flow::Connecting;
+                        self.dash.password.clear();
+                        self.dash_set_view(DView::WifiPassword);
+                        net::wifi_connect(self.net_tx.clone(), n.ssid, None, true);
+                    }
+                }
+            }
+            Some(Act::WifiDisconnect) => {
+                net::wifi_cmd(self.net_tx.clone(), vec!["connection".into(), "down".into(), self.dash.target_ssid.clone()]);
+            }
+            Some(Act::WifiForget) => {
+                net::wifi_cmd(self.net_tx.clone(), vec!["connection".into(), "delete".into(), self.dash.target_ssid.clone()]);
+            }
+            Some(Act::WifiConnectBtn) => self.wifi_connect_with_password(),
+            Some(Act::BtRow(i)) => {
+                if let Some(d) = self.dash.bt_devices.get(i as usize).cloned() {
+                    self.bt_toggle_device(d.mac, d.connected, d.paired);
+                }
+            }
+            Some(Act::BtInfo(i)) => {
+                if let Some(d) = self.dash.bt_devices.get(i as usize) {
+                    self.dash.bt_sel = Some(d.mac.clone());
+                    self.dash_set_view(DView::BtDetail);
+                }
+            }
+            Some(Act::BtConnToggle) => {
+                if let Some(d) = self.dash.bt_selected().cloned() {
+                    self.bt_toggle_device(d.mac, d.connected, d.paired);
+                }
+            }
+            Some(Act::BtTrust) => {
+                if let Some(d) = self.dash.bt_selected().cloned() {
+                    let cmd = if d.trusted { "untrust" } else { "trust" };
+                    net::bt_cmd(self.net_tx.clone(), vec![cmd.into(), d.mac]);
+                }
+            }
+            Some(Act::BtForget) => {
+                if let Some(d) = self.dash.bt_selected().cloned() {
+                    net::bt_cmd(self.net_tx.clone(), vec!["remove".into(), d.mac]);
+                    self.dash_set_view(DView::Bt);
+                }
+            }
+            Some(Act::WallCard(d)) => {
+                let tx = self.wall_tx.clone();
+                let before = (self.wall.view, self.wall.count());
+                self.wall.click_offset(d as i64, &tx);
+                if (self.wall.view, self.wall.count()) != before {
+                    self.island.invalidate_target();
+                }
+                self.redraw();
+            }
+            Some(Act::GifCard(d)) => {
+                let tx = self.gif_tx.clone();
+                if let Some(path) = self.gif.click_offset(d as i64, &tx) {
+                    GifPicker::apply(&path);
+                }
+                self.redraw();
+            }
+            Some(Act::GifSearch) => {
+                self.gif.toggle_search();
+                self.redraw();
+            }
+            Some(Act::WallBack) => {
+                let tx = self.wall_tx.clone();
+                let before = (self.wall.view, self.wall.count());
+                self.wall.back(&tx);
+                if (self.wall.view, self.wall.count()) != before {
+                    self.island.invalidate_target();
+                }
+                self.redraw();
+            }
+            Some(Act::Slider(_)) => {}
+            Some(Act::TimerPreset(i)) => {
+                let m = [1, 5, 10, 15, 20, 30][(i as usize).min(5)];
+                self.timer.set_preset(m);
+                self.redraw();
+            }
+            Some(Act::TimerFocus(f)) => {
+                self.timer.focus = f;
+                self.redraw();
+            }
+            Some(Act::TimerSet) => {
+                self.timer.apply_custom();
+                self.timer.sync_fields();
+                self.timer.focus = 0;
+                self.redraw();
+            }
+            Some(Act::TimerStart) => {
+                self.timer.apply_custom_if_focused();
+                self.timer.start();
+                self.timer_session_changed();
+                self.schedule_timer_tick();
+                self.go_resting();
+            }
+            Some(Act::TimerClose) => self.go_resting(),
+            Some(Act::TimerExpand) => {
+                if self.timer.has_session() {
+                    self.go(St::TimerExpanded);
+                }
+            }
+            Some(Act::TimerAddMin) => {
+                self.timer.add_minute();
+                self.schedule_timer_tick();
+                self.redraw();
+            }
+            Some(Act::TimerPause) => {
+                if self.timer.running {
+                    self.timer.pause();
+                } else {
+                    self.timer.resume();
+                    self.schedule_timer_tick();
+                }
+                self.redraw();
+            }
+            Some(Act::TimerCancel) => {
+                self.timer.cancel();
+                self.tgen += 1;
+                self.timer_session_changed();
+            }
+            Some(Act::ClearAll) => {
+                self.store.clear();
+                self.redraw();
+            }
+            None => {}
+        }
+    }
+
+    fn swipe(&mut self, dx: f64) {
+        if !matches!(
+            self.island.state,
+            St::Idle | St::Omni | St::MusicCompact | St::Lyrics | St::TimerCompact
+        ) {
+            return;
+        }
+        let now = self.now;
+        self.island.cycle(if dx < 0.0 { 1 } else { -1 }, &now);
+        self.redraw();
+    }
+
+    fn on_workspace_changed(&mut self) {
+        if matches!(self.island.state, St::Idle | St::Omni | St::WorkspaceOsd) {
+            let now = self.now;
+            self.island.set_state(St::WorkspaceOsd, &now);
+            self.set_deadline(500, St::WorkspaceOsd);
+        }
+        self.redraw();
+    }
+
+    fn tick(&mut self) {
+        self.ticks += 1;
+        if let Some(b) = sys::read_brightness().filter(|_| self.dash.drag.is_none()) {
+            if self.bright < 0.0 {
+                self.bright = b;
+            } else if (b - self.bright).abs() > 0.01 {
+                self.bright = b;
+                self.show_osd(OsdKind::Brightness, b);
+            }
+        }
+        if self.ticks % 2 == 0 {
+            let n = timeinfo::now();
+            if n != self.now {
+                self.now = n;
+                if self.cal.open {
+                    self.cal.refresh_left(&n);
+                }
+                self.redraw();
+            }
+        }
+        if self.cal.open && self.ticks % 4 == 0 && self.cal.notes.reload_if_external() {
+            let n = self.now;
+            self.cal.refresh_left(&n);
+            self.redraw();
+        }
+        if self.ticks % 4 == 0 && self.theme.poll() {
+            self.redraw();
+        }
+        if self.ticks % 4 == 0 {
+            let m = config::mtime();
+            if m != self.cfg_mtime {
+                self.cfg_mtime = m;
+                config::load();
+                self.apply_config();
+            }
+        }
+        // battery sysfs is three tiny file reads: poll every second so percentage and
+        // charging status changes show up immediately
+        if self.ticks % 2 == 1 {
+            let b = read_battery();
+            let changed = match (&b, &self.batt) {
+                (Some(a), Some(c)) => a.pct != c.pct || a.charging != c.charging,
+                (None, None) => false,
+                _ => true,
+            };
+            self.batt = b;
+            if changed {
+                self.redraw();
+            }
+        }
+    }
+
+    fn ipc(&mut self, cmd: &str) -> String {
+        let now = self.now;
+        match cmd.trim() {
+            "nextIsland" => {
+                self.island.cycle(1, &now);
+                self.redraw();
+            }
+            "previousIsland" => {
+                self.island.cycle(-1, &now);
+                self.redraw();
+            }
+            "toggleOmniCalendar" => {
+                if self.island.state == St::OmniCalendar {
+                    self.go(St::Omni)
+                } else {
+                    self.island.sel = Sel::Omni;
+                    self.go(St::OmniCalendar)
+                }
+            }
+            "openOmniCalendar" => {
+                self.island.sel = Sel::Omni;
+                self.go(St::OmniCalendar)
+            }
+            "closeOmniCalendar" => {
+                if self.island.state == St::OmniCalendar {
+                    self.go(St::Omni)
+                }
+            }
+            "close" => self.go_resting(),
+            "toggleMusic" => {
+                if self.music.is_some() {
+                    if self.island.state == St::MusicExpanded {
+                        self.go_resting();
+                    } else {
+                        self.go(St::MusicExpanded);
+                    }
+                }
+            }
+            "openMusic" => {
+                if self.music.is_some() {
+                    self.go(St::MusicExpanded);
+                }
+            }
+            "closeMusic" => {
+                if self.music.is_some() {
+                    self.go_resting();
+                }
+            }
+            "openOmniMedia" => {
+                if self.music.is_some() {
+                    self.go(St::OmniExpanded);
+                }
+            }
+            "closeOmniMedia" => {
+                if self.island.state == St::OmniExpanded {
+                    self.go(St::Omni);
+                }
+            }
+            "toggleOmniMedia" => {
+                if self.island.state == St::OmniExpanded {
+                    self.go(St::Omni);
+                } else if self.music.is_some() {
+                    self.go(St::OmniExpanded);
+                }
+            }
+            "toggleDashboard" => {
+                if self.island.state == St::Dashboard {
+                    self.go_resting();
+                } else {
+                    self.go(St::Dashboard);
+                }
+            }
+            "openDashboard" => self.go(St::Dashboard),
+            "closeDashboard" => {
+                if self.island.state == St::Dashboard {
+                    self.go_resting();
+                }
+            }
+            "toggleTimerSetup" => {
+                if self.island.state == St::TimerSetup {
+                    self.go_resting();
+                } else {
+                    self.go(St::TimerSetup);
+                }
+            }
+            "openTimerSetup" => self.go(St::TimerSetup),
+            "toggleTimer" => {
+                if self.timer.has_session() {
+                    if self.island.state == St::TimerExpanded {
+                        self.go_resting();
+                    } else {
+                        self.go(St::TimerExpanded);
+                    }
+                }
+            }
+            "cancelTimer" => {
+                self.timer.cancel();
+                self.tgen += 1;
+                self.timer_session_changed();
+            }
+            "togglePower" => {
+                if self.island.state == St::Power {
+                    self.go_resting();
+                } else {
+                    self.go(St::Power);
+                }
+            }
+            "openPower" => self.go(St::Power),
+            "closePower" => {
+                if self.island.state == St::Power {
+                    self.go_resting();
+                }
+            }
+            "toggleGifPicker" => {
+                if self.island.state == St::GifPicker {
+                    self.go_resting();
+                } else {
+                    self.go(St::GifPicker);
+                }
+            }
+            "openGifPicker" => self.go(St::GifPicker),
+            "closeGifPicker" => {
+                if self.island.state == St::GifPicker {
+                    self.go_resting();
+                }
+            }
+            "toggleWallpaper" => {
+                if self.island.state == St::Wallpaper {
+                    self.go_resting();
+                } else {
+                    self.go(St::Wallpaper);
+                }
+            }
+            "openWallpaper" => self.go(St::Wallpaper),
+            "closeWallpaper" => {
+                if self.island.state == St::Wallpaper {
+                    self.go_resting();
+                }
+            }
+            "toggleAppLauncher" => {
+                if self.island.state == St::AppLauncher {
+                    self.go_resting();
+                } else {
+                    self.go(St::AppLauncher);
+                }
+            }
+            "openAppLauncher" => self.go(St::AppLauncher),
+            "closeAppLauncher" => {
+                if self.island.state == St::AppLauncher {
+                    self.go_resting();
+                }
+            }
+            "expandNotification" => {
+                if self.store.latest.is_some() {
+                    if !self.pill_active() {
+                        self.show_pill();
+                    }
+                    self.deadline = None;
+                    self.go(St::NotificationExpanded);
+                }
+            }
+            "dismissNotification" => {
+                if self.pill_active() {
+                    self.go_nret();
+                }
+            }
+            "openNotifications" => self.go(St::Notifications),
+            "closeNotifications" => {
+                if self.island.state == St::Notifications {
+                    self.go_resting();
+                }
+            }
+            "toggleNotifications" => {
+                if self.island.state == St::Notifications {
+                    self.go_resting();
+                } else {
+                    self.go(St::Notifications);
+                }
+            }
+            "clearNotifications" => {
+                self.store.clear();
+                if self.island.state == St::Notifications {
+                    self.go_resting();
+                } else {
+                    self.after_remove();
+                }
+            }
+            "omniDebug" => {
+                return format!(
+                    "state={} track={} notifs={} ws={} ids={:?} batt={}",
+                    self.island.state.name(),
+                    self.music.as_ref().map(|m| m.title.as_str()).unwrap_or("-"),
+                    self.store.list.len(),
+                    self.hypr.active,
+                    self.hypr.ids,
+                    self.batt.as_ref().map(|b| b.pct as i32).unwrap_or(-1)
+                )
+            }
+            "toggleAgent" => {
+                if self.island.state == St::AgentChat {
+                    self.go_resting();
+                } else if self.cfg.agent_enabled {
+                    self.go(St::AgentChat);
+                }
+            }
+            "openAgent" => {
+                if self.island.state != St::AgentChat && self.cfg.agent_enabled {
+                    self.go(St::AgentChat);
+                }
+            }
+            "closeAgent" => {
+                if self.island.state == St::AgentChat {
+                    self.go_resting();
+                }
+            }
+            "agentDebug" => {
+                return format!(
+                    "state={} connected={} status={:?} entries={} approval={} auto={} full={} unread={}",
+                    self.island.state.name(),
+                    self.agent.connected,
+                    self.agent.status,
+                    self.agent.entries.len(),
+                    self.agent.approval.as_ref().map(|a| a.id).unwrap_or(0),
+                    self.agent.auto,
+                    self.agent.full,
+                    self.agent.unread
+                )
+            }
+            other => return format!("unimplemented (later stage): {other}"),
+        }
+        "ok".into()
+    }
+}
+
+// ---------------- sctk handlers ----------------
+
+impl CompositorHandler for App {
+    fn scale_factor_changed(&mut self, _: &Connection, _: &QueueHandle<Self>, _: &wl_surface::WlSurface, _: i32) {}
+    fn transform_changed(&mut self, _: &Connection, _: &QueueHandle<Self>, _: &wl_surface::WlSurface, _: wl_output::Transform) {}
+    #[allow(unused_variables)]
+    fn frame(&mut self, _: &Connection, _: &QueueHandle<Self>, _: &wl_surface::WlSurface, _: u32) {
+        // The compositor presented the last commit: the next frame may be drawn now. Pumping
+        // here (and not only on buffer release) is what keeps the loop alive: when a release
+        // arrives before this callback it finds `frame_pending` set and stands down, so this is
+        // the event that has to start the next frame. Without it the redraw loop died as soon as
+        // a release came first and the morphs froze mid-flight.
+        self.frame_pending = false;
+        self.got_callback = true;
+        self.pump_frame();
+    }
+    fn surface_enter(&mut self, _: &Connection, _: &QueueHandle<Self>, _: &wl_surface::WlSurface, _: &wl_output::WlOutput) {}
+    fn surface_leave(&mut self, _: &Connection, _: &QueueHandle<Self>, _: &wl_surface::WlSurface, _: &wl_output::WlOutput) {}
+}
+
+impl OutputHandler for App {
+    fn output_state(&mut self) -> &mut OutputState {
+        &mut self.output_state
+    }
+    fn new_output(&mut self, _: &Connection, _: &QueueHandle<Self>, _: wl_output::WlOutput) {}
+    fn update_output(&mut self, _: &Connection, _: &QueueHandle<Self>, _: wl_output::WlOutput) {}
+    fn output_destroyed(&mut self, _: &Connection, _: &QueueHandle<Self>, _: wl_output::WlOutput) {}
+}
+
+impl LayerShellHandler for App {
+    fn closed(&mut self, _: &Connection, _: &QueueHandle<Self>, _: &LayerSurface) {
+        self.exit = true;
+    }
+    fn configure(&mut self, _: &Connection, _: &QueueHandle<Self>, _: &LayerSurface, _: LayerSurfaceConfigure, _: u32) {
+        self.configured = true;
+        self.dirty = true;
+        self.draw();
+    }
+}
+
+impl SeatHandler for App {
+    fn seat_state(&mut self) -> &mut SeatState {
+        &mut self.seat_state
+    }
+    fn new_seat(&mut self, _: &Connection, _: &QueueHandle<Self>, _: wl_seat::WlSeat) {}
+    fn new_capability(&mut self, _: &Connection, qh: &QueueHandle<Self>, seat: wl_seat::WlSeat, cap: Capability) {
+        if cap == Capability::Pointer && self.pointer.is_none() {
+            // own cursor surface + system theme; SCTK prefers cursor-shape-v1 and falls
+            // back to loading XCursor images when the compositor does not support it
+            let cursor_surface = self.compositor.create_surface(qh);
+            self.pointer = self
+                .seat_state
+                .get_pointer_with_theme(qh, &seat, self.shm.wl_shm(), cursor_surface, ThemeSpec::System)
+                .ok();
+            self.cursor_icon = CursorIcon::Default;
+        }
+        if cap == Capability::Keyboard && self.keyboard.is_none() {
+            self.keyboard = self.seat_state.get_keyboard(qh, &seat, None).ok();
+        }
+    }
+    fn remove_capability(&mut self, _: &Connection, _: &QueueHandle<Self>, _: wl_seat::WlSeat, cap: Capability) {
+        if cap == Capability::Pointer {
+            // drops the ThemedPointer: releases the wl_pointer and destroys the cursor surface
+            self.pointer = None;
+            self.cursor_icon = CursorIcon::Default;
+        }
+        if cap == Capability::Keyboard {
+            if let Some(k) = self.keyboard.take() {
+                k.release();
+            }
+        }
+    }
+    fn remove_seat(&mut self, _: &Connection, _: &QueueHandle<Self>, _: wl_seat::WlSeat) {}
+}
+
+impl PointerHandler for App {
+    fn pointer_frame(&mut self, _: &Connection, _: &QueueHandle<Self>, _: &wl_pointer::WlPointer, events: &[PointerEvent]) {
+        for ev in events {
+            match ev.kind {
+                PointerEventKind::Enter { .. } | PointerEventKind::Motion { .. } => {
+                    self.ptr = ev.position;
+                    self.update_hover();
+                    self.update_cursor(matches!(ev.kind, PointerEventKind::Enter { .. }));
+                }
+                PointerEventKind::Leave { .. } => {
+                    self.island.set_press(None);
+                    self.island.set_gif_press(false);
+                    self.island.set_wall_press(false);
+                    self.cursor_icon = CursorIcon::Default;
+                    if self.hover_act.is_some() {
+                        self.hover_act = None;
+                        self.redraw();
+                    }
+                }
+                PointerEventKind::Release { .. } => {
+                    // button released: transport icons spring back to scale 1.0 (100 ms)
+                    self.island.set_press(None);
+                    self.island.set_gif_press(false);
+                    self.island.set_wall_press(false);
+                    self.redraw();
+                }
+                _ => {}
+            }
+            match ev.kind {
+                PointerEventKind::Press { button, .. } if self.tray_press(button, ev.position) => {}
+                PointerEventKind::Enter { .. } => {
+                    self.hover = true;
+                    self.hgen += 1;
+                    if self.island.state == St::MusicCompact {
+                        self.schedule(250, TimerEv::HoverExpand(self.hgen));
+                    }
+                }
+                PointerEventKind::Leave { .. } => {
+                    self.hover = false;
+                    self.hgen += 1;
+                    if self.hover_expanded && self.island.state == St::MusicExpanded {
+                        self.schedule(250, TimerEv::HoverCollapse(self.hgen));
+                    }
+                }
+                PointerEventKind::Press { button, .. } if button == BTN_LEFT => {
+                    let hit = self.hits.iter().find(|h| h.contains(ev.position.0, ev.position.1)).copied();
+                    if self.island.state == St::GifPicker && hit.map(|h| h.act) == Some(Act::GifCard(0)) {
+                        self.island.set_gif_press(true);
+                        self.redraw();
+                    }
+                    if self.island.state == St::Wallpaper && hit.map(|h| h.act) == Some(Act::WallCard(0)) {
+                        self.island.set_wall_press(true);
+                        self.redraw();
+                    }
+                    if matches!(self.island.state, St::OmniExpanded | St::MusicExpanded) {
+                        let idx = match hit.map(|h| h.act) {
+                            Some(Act::Prev) => Some(0u8),
+                            Some(Act::PlayPause) => Some(1),
+                            Some(Act::Next) => Some(2),
+                            _ => None,
+                        };
+                        if idx.is_some() {
+                            self.island.set_press(idx);
+                            self.redraw();
+                        }
+                    }
+                    if let (St::Dashboard, Some(h)) = (self.island.state, hit) {
+                        if let Act::Slider(k) = h.act {
+                            let cur = if k == 0 { self.bright.max(0.0) } else { self.vol };
+                            self.dash.drag = Some((k, h.x + 4.0, h.w - 8.0, cur));
+                            let v = self.slider_frac(k, ev.position.0);
+                            self.set_slider(k, v);
+                            self.press = None;
+                            self.update_cursor(false);
+                            continue;
+                        }
+                    }
+                    if self.island.state == St::OmniCalendar {
+                        if let Some(h) = hit {
+                            if h.act == Act::CalEditor {
+                                self.editor_press(ev.position);
+                                self.press = None;
+                                continue;
+                            }
+                        }
+                    }
+                    if self.island.state == St::AgentChat {
+                        if let Some(h) = hit {
+                            if h.act == Act::AgentInput {
+                                self.agent_editor_press(ev.position);
+                                self.press = None;
+                                continue;
+                            }
+                        }
+                    }
+                    self.press = Some(ev.position);
+                }
+                PointerEventKind::Motion { .. } => {
+                    if self.edit_drag {
+                        self.editor_drag(ev.position);
+                    }
+                    if self.agent_drag {
+                        self.agent_editor_drag(ev.position);
+                    }
+                    if let Some((k, ..)) = self.dash.drag {
+                        let v = self.slider_frac(k, ev.position.0);
+                        self.set_slider(k, v);
+                    }
+                }
+                PointerEventKind::Press { button, .. } if button == BTN_RIGHT => {
+                    let hit = self.hits.iter().find(|h| h.contains(ev.position.0, ev.position.1)).copied();
+                    match (self.island.state, hit.map(|h| h.act)) {
+                        (St::AppLauncher, Some(Act::AppPick(i))) => {
+                            self.launcher.toggle_fav_at(i as usize);
+                            self.redraw();
+                        }
+                        (St::Wallpaper, _) => self.go_resting(),
+                        _ => self.go(St::Wallpaper),
+                    }
+                }
+                PointerEventKind::Release { button, .. } if button == BTN_LEFT && self.edit_drag => {
+                    self.edit_drag = false;
+                }
+                PointerEventKind::Release { button, .. } if button == BTN_LEFT && self.agent_drag => {
+                    self.agent_drag = false;
+                }
+                PointerEventKind::Release { button, .. } if button == BTN_LEFT && self.dash.drag.is_some() => {
+                    self.dash.drag = None;
+                    self.update_cursor(false);
+                    self.redraw();
+                }
+                PointerEventKind::Release { button, .. } if button == BTN_LEFT => {
+                    if let Some(p) = self.press.take() {
+                        let dx = ev.position.0 - p.0;
+                        let dy = ev.position.1 - p.1;
+                        if dx.abs() < 6.0 && dy.abs() < 6.0 {
+                            self.click(ev.position.0, ev.position.1);
+                        } else if dx.abs() >= 55.0 && dy.abs() < dx.abs() * 0.6 + 45.0 {
+                            self.swipe(dx);
+                        }
+                    }
+                    self.update_cursor(false);
+                }
+                PointerEventKind::Axis { horizontal, vertical, .. } => {
+                    let under = self.hits.iter().find(|h| h.contains(self.ptr.0, self.ptr.1)).map(|h| h.act);
+                    if let Some(Act::TrayItem(i)) = under {
+                        self.tray_scroll(i as usize, horizontal.absolute, vertical.absolute);
+                        continue;
+                    }
+                    if matches!(self.island.state, St::OmniExpanded | St::MusicExpanded) {
+                        let d = if vertical.discrete != 0 { vertical.discrete as f32 } else { vertical.absolute as f32 };
+                        if d != 0.0 {
+                            sys::volume_step(if d > 0.0 { -3 } else { 3 });
+                        }
+                    } else if self.island.state == St::AgentChat {
+                        let d = if vertical.discrete != 0 {
+                            vertical.discrete as f32 * 48.0
+                        } else {
+                            vertical.absolute as f32
+                        };
+                        if d != 0.0 {
+                            self.agent_scroll_by(d);
+                        }
+                    } else if self.island.state == St::Dashboard {
+                        let d = if vertical.discrete != 0 { vertical.discrete as f32 * 40.0 } else { vertical.absolute as f32 };
+                        self.island.dash_scroll = (self.island.dash_scroll + d).max(0.0);
+                        self.redraw();
+                    } else if self.island.state == St::AppLauncher {
+                        let d = if vertical.discrete != 0 { vertical.discrete as f32 } else { vertical.absolute as f32 };
+                        if d != 0.0 {
+                            self.launcher.step(if d > 0.0 { 1 } else { -1 });
+                            self.redraw();
+                        }
+                    } else if self.island.state == St::GifPicker {
+                        let d = if vertical.discrete != 0 { vertical.discrete as f32 } else { vertical.absolute as f32 };
+                        if d != 0.0 {
+                            let tx = self.gif_tx.clone();
+                            self.gif.step(if d > 0.0 { 1 } else { -1 }, &tx);
+                            self.redraw();
+                        }
+                    } else if self.island.state == St::Wallpaper {
+                        let d = if vertical.discrete != 0 { vertical.discrete as f32 } else { vertical.absolute as f32 };
+                        if d != 0.0 {
+                            let tx = self.wall_tx.clone();
+                            self.wall.step(if d > 0.0 { 1 } else { -1 }, &tx);
+                            self.redraw();
+                        }
+                    } else if self.island.state == St::Notifications {
+                        let d = if vertical.discrete != 0 {
+                            vertical.discrete as f32 * 40.0
+                        } else {
+                            vertical.absolute as f32
+                        };
+                        self.island.notif_scroll = (self.island.notif_scroll + d).max(0.0);
+                        self.redraw();
+                    } else if self.island.state == St::OmniCalendar {
+                        let d = if vertical.discrete != 0 { vertical.discrete as f32 * 40.0 } else { vertical.absolute as f32 };
+                        let (px, py) = (self.ptr.0 as f32, self.ptr.1 as f32);
+                        let over = |r: Option<(f32, f32, f32, f32)>| {
+                            r.map(|(x, y, w, h)| px >= x && px <= x + w && py >= y && py <= y + h).unwrap_or(false)
+                        };
+                        if d != 0.0 && over(self.island.note_view) {
+                            let vh = self.cal_view_h();
+                            self.cal.editor.scroll_by(&self.fonts.regular, cal_ui::EDITOR_W, vh, d);
+                            self.redraw();
+                        } else if d != 0.0 && over(self.island.left_rect) {
+                            let max = self.island.left_max;
+                            self.island.left_scroll = (self.island.left_scroll + d).clamp(0.0, max);
+                            self.redraw();
+                        } else if vertical.absolute != 0.0 {
+                            self.cal_shift_month(if vertical.absolute > 0.0 { 1 } else { -1 });
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+}
+
+impl KeyboardHandler for App {
+    fn enter(&mut self, _: &Connection, _: &QueueHandle<Self>, _: &wl_keyboard::WlKeyboard, _: &wl_surface::WlSurface, _: u32, _: &[u32], _: &[Keysym]) {}
+    fn leave(&mut self, _: &Connection, _: &QueueHandle<Self>, _: &wl_keyboard::WlKeyboard, _: &wl_surface::WlSurface, _: u32) {
+        self.stop_repeat();
+    }
+    fn press_key(&mut self, _: &Connection, _: &QueueHandle<Self>, _: &wl_keyboard::WlKeyboard, _: u32, event: KeyEvent) {
+        self.key(event.clone());
+        self.start_repeat(event);
+    }
+    fn release_key(&mut self, _: &Connection, _: &QueueHandle<Self>, _: &wl_keyboard::WlKeyboard, _: u32, event: KeyEvent) {
+        if self.held_key.as_ref().map(|k| k.raw_code) == Some(event.raw_code) {
+            self.stop_repeat();
+        }
+    }
+    fn update_modifiers(&mut self, _: &Connection, _: &QueueHandle<Self>, _: &wl_keyboard::WlKeyboard, _: u32, modifiers: Modifiers, _: u32) {
+        self.mods = modifiers;
+    }
+}
+
+impl Dispatch<WlBuffer, ()> for App {
+    fn event(state: &mut Self, _: &WlBuffer, event: wl_buffer::Event, _: &(), _: &Connection, _: &QueueHandle<Self>) {
+        if let wl_buffer::Event::Release = event {
+            state.pump_frame();
+        }
+    }
+}
+
+impl Dispatch<WpFractionalScaleManagerV1, ()> for App {
+    fn event(_: &mut Self, _: &WpFractionalScaleManagerV1, _: <WpFractionalScaleManagerV1 as Proxy>::Event, _: &(), _: &Connection, _: &QueueHandle<Self>) {}
+}
+
+impl Dispatch<WpFractionalScaleV1, ()> for App {
+    fn event(state: &mut Self, _: &WpFractionalScaleV1, event: wp_fractional_scale_v1::Event, _: &(), _: &Connection, _: &QueueHandle<Self>) {
+        if let wp_fractional_scale_v1::Event::PreferredScale { scale } = event {
+            state.set_scale(scale as f32 / 120.0);
+        }
+    }
+}
+
+impl Dispatch<WpViewporter, ()> for App {
+    fn event(_: &mut Self, _: &WpViewporter, _: <WpViewporter as Proxy>::Event, _: &(), _: &Connection, _: &QueueHandle<Self>) {}
+}
+
+impl Dispatch<WpViewport, ()> for App {
+    fn event(_: &mut Self, _: &WpViewport, _: <WpViewport as Proxy>::Event, _: &(), _: &Connection, _: &QueueHandle<Self>) {}
+}
+
+impl ShmHandler for App {
+    fn shm_state(&mut self) -> &mut Shm {
+        &mut self.shm
+    }
+}
+
+impl ProvidesRegistryState for App {
+    fn registry(&mut self) -> &mut RegistryState {
+        &mut self.registry_state
+    }
+    registry_handlers![OutputState, SeatState];
+}
+
+delegate_compositor!(App);
+delegate_output!(App);
+delegate_shm!(App);
+delegate_seat!(App);
+delegate_pointer!(App);
+delegate_keyboard!(App);
+delegate_layer!(App);
+delegate_registry!(App);
+
+// ---------------- main ----------------
+
+fn run_cli(args: &[String]) -> ! {
+    let cmd = args.join(" ");
+    let path = ipc_path();
+    match UnixStream::connect(&path) {
+        Ok(mut s) => {
+            let _ = s.write_all(format!("{cmd}\n").as_bytes());
+            let mut out = String::new();
+            let _ = s.read_to_string(&mut out);
+            ipc_log(&format!("ok   cmd={cmd:?} -> {out:?}"));
+            println!("{out}");
+            std::process::exit(0)
+        }
+        Err(e) => {
+            ipc_log(&format!(
+                "FAIL cmd={cmd:?} socket={path} err={e} XDG_RUNTIME_DIR={:?}",
+                std::env::var("XDG_RUNTIME_DIR").ok()
+            ));
+            eprintln!("island-shell not running: {e}");
+            std::process::exit(1)
+        }
+    }
+}
+
+fn main() {
+    sys::tune_malloc();
+    let args: Vec<String> = std::env::args().collect();
+    if args.len() >= 3 && args[1] == "ipc" {
+        run_cli(&args[2..]);
+    }
+
+    if let Some(g) = std::env::var("ISLAND_TEXT_GAMMA").ok().and_then(|v| v.parse::<f32>().ok()) {
+        gfx::set_text_gamma(g);
+    }
+    let fonts = gfx::Fonts::load().unwrap_or_else(|e| {
+        eprintln!("{e}");
+        std::process::exit(1)
+    });
+
+    let conn = Connection::connect_to_env().expect("wayland connect");
+    let (globals, event_queue) = registry_queue_init(&conn).expect("registry");
+    let qh = event_queue.handle();
+
+    let compositor = CompositorState::bind(&globals, &qh).expect("wl_compositor");
+    let layer_shell = LayerShell::bind(&globals, &qh).expect("zwlr_layer_shell_v1");
+    let shm = Shm::bind(&globals, &qh).expect("wl_shm");
+
+    let surface = compositor.create_surface(&qh);
+    // fractional scale + viewport: render at native resolution, display 1:1
+    let viewporter: Option<WpViewporter> = globals.bind(&qh, 1..=1, ()).ok();
+    let frac_mgr: Option<WpFractionalScaleManagerV1> = globals.bind(&qh, 1..=1, ()).ok();
+    let viewport = viewporter.as_ref().map(|v| v.get_viewport(&surface, &qh, ()));
+    if let Some(vp) = &viewport {
+        vp.set_destination(SURF_W as i32, SURF_H as i32);
+    }
+    let frac = frac_mgr.as_ref().map(|m| m.get_fractional_scale(&surface, &qh, ()));
+    let layer = layer_shell.create_layer_surface(&qh, surface, Layer::Top, Some("custom-island"), None);
+    layer.set_anchor(Anchor::TOP);
+    layer.set_size(SURF_W, SURF_H);
+    layer.set_margin(5, 0, 0, 0);
+    layer.set_exclusive_zone(40);
+    layer.set_keyboard_interactivity(KeyboardInteractivity::None);
+    layer.commit();
+
+    let pool = SlotPool::new((SURF_W * SURF_H * 4 * 2) as usize, &shm).expect("shm pool");
+
+    let mut event_loop: EventLoop<'static, App> = EventLoop::try_new().expect("event loop");
+    let lh = event_loop.handle();
+    let (mtx, mrx) = channel::<MprisMsg>();
+    let (cmd_tx, cmd_rx) = std::sync::mpsc::channel::<Cmd>();
+
+    let (ntx2, nrx2) = channel::<NetMsg>();
+    let (wtx, wrx) = channel::<WallMsg>();
+    let (ttx, trx) = channel::<TrayMsg>();
+    let (tray_cmd_tx, tray_cmd_rx) = std::sync::mpsc::channel::<TrayCmd>();
+    let (gtx, grx) = channel::<GifMsg>();
+    let (atx, arx) = channel::<AgentMsg>();
+    let (agent_tx, agent_rx) = std::sync::mpsc::channel::<AgentCmd>();
+    let cfg = config::load();
+    timeinfo::set_24h(cfg.clock_24h);
+    let agent_enabled = cfg.agent_enabled;
+    let agent_cmd = cfg.agent_cmd.clone();
+    let mut app = App {
+        prof: Prof::new(),
+        prev_dmg: None,
+        gif: GifPicker::new(),
+        gif_tx: gtx,
+        tray: TrayModel::new(),
+        tray_tx: tray_cmd_tx,
+        tray_hover: None,
+        agent: AgentModel::new(),
+        agent_tx,
+        agent_input: editor::Editor::new(),
+        agent_caret_on: true,
+        agent_blink_gen: 0,
+        agent_drag: false,
+        agent_anim_scheduled: false,
+        agent_cmd_sent: agent_cmd.clone(),
+        lyrics: Lyrics::new(),
+        lyrics_child: None,
+        lyr_gen: 0,
+        restore_lyrics: false,
+        cal: CalModel::new(),
+        ptr: (0.0, 0.0),
+        hover_act: None,
+        edit_drag: false,
+        click_n: 0,
+        click_t: Instant::now(),
+        click_pos: (0.0, 0.0),
+        held_key: None,
+        rep_gen: 0,
+        dash: Dash::new(),
+        cfg,
+        cfg_mtime: config::mtime(),
+        net_tx: ntx2,
+        dpgen: 0,
+        flow_gen: 0,
+        slider_pending: None,
+        slider_last: Instant::now(),
+        slider_sched: false,
+        timer: TimerModel::new(),
+        tgen: 0,
+        viewport,
+        _frac: frac,
+        registry_state: RegistryState::new(&globals),
+        seat_state: SeatState::new(&globals, &qh),
+        output_state: OutputState::new(&globals, &qh),
+        shm,
+        compositor,
+        pool,
+        layer,
+        qh: qh.clone(),
+        conn: conn.clone(),
+        pointer: None,
+        cursor_icon: CursorIcon::Default,
+        configured: false,
+        frame_pending: false,
+        got_callback: false,
+        dirty: true,
+        exit: false,
+        last_frame: None,
+        pixmap: tiny_skia::Pixmap::new(SURF_W, SURF_H).expect("pixmap"),
+        fonts,
+        theme: theme::Theme::new(),
+        hypr: hypr::Hypr::new(),
+        island: Island::new(),
+        now: timeinfo::now(),
+        batt: read_battery(),
+        hits: Vec::new(),
+        press: None,
+        keyboard: None,
+        mods: Modifiers::default(),
+        kb_exclusive: false,
+        launcher: Launcher::new(),
+        wall: Wallpaper::new(),
+        wall_tx: wtx,
+        power_idx: 0,
+        power_armed: None,
+        vol: sys::read_volume().map(|v| v.0).unwrap_or(0.0),
+        muted: sys::read_volume().map(|v| v.1).unwrap_or(false),
+        bright: sys::read_brightness().unwrap_or(-1.0),
+        osd_kind: OsdKind::Volume,
+        osd_value: 0.0,
+        vgen: 0,
+        pactl: None,
+        lh: lh.clone(),
+        music: None,
+        music_stamp: Instant::now(),
+        art: None,
+        art_url: String::new(),
+        cmd_tx,
+        art_tx: mtx.clone(),
+        start: Instant::now(),
+        restore_music: false,
+        hover: false,
+        hover_expanded: false,
+        hgen: 0,
+        dgen: 0,
+        vis_scheduled: false,
+        deadline: None,
+        ticks: 0,
+        store: Store::default(),
+        nret: St::Idle,
+        row_hist: [0; 3],
+        _dbus: None,
+    };
+
+    WaylandSource::new(conn.clone(), event_queue)
+        .insert(lh.clone())
+        .expect("wayland source");
+
+    // Notifications: D-Bus thread -> calloop channel
+    let (ntx, nrx) = channel::<Msg>();
+    lh.insert_source(nrx, |ev, _, app| {
+        if let ChanEvent::Msg(m) = ev {
+            app.on_notif(m);
+        }
+    })
+    .expect("notif channel");
+    match notif::start_server(ntx) {
+        Ok(c) => app._dbus = Some(c),
+        Err(e) => eprintln!("notifications disabled (another daemon running?): {e}"),
+    }
+
+    // GIF picker (scan, thumbnails, live playback thread) -> calloop
+    lh.insert_source(grx, |ev, _, app| {
+        if let ChanEvent::Msg(m) = ev {
+            let tx = app.gif_tx.clone();
+            if app.gif.on_msg(m, &tx) {
+                app.redraw();
+            }
+        }
+    })
+    .expect("gif channel");
+
+    // Wallpaper picker channel
+    lh.insert_source(wrx, |ev, _, app| {
+        if let ChanEvent::Msg(m) = ev {
+            let tx = app.wall_tx.clone();
+            let before = (app.wall.view, app.wall.count());
+            if app.wall.on_msg(m, &tx) { app.redraw(); }
+            // categories/wallpaper lists arrive asynchronously, often while the picker is still
+            // morphing open: drop the cached destination so the morph retargets to the final width
+            if (app.wall.view, app.wall.count()) != before {
+                app.island.invalidate_target();
+            }
+        }
+    }).expect("wall channel");
+
+    // Volume events: `pactl subscribe` (external process, no PipeWire bindings)
+    if let Some((child, out)) = sys::spawn_pactl_subscribe() {
+        app.pactl = Some(child);
+        let mut carry = String::new();
+        lh.insert_source(Generic::new(out, Interest::READ, Mode::Level), move |_, o, app| {
+            // SAFETY: stream is owned by the source and never dropped here.
+            let (open, ev) = sys::drain_pactl(unsafe { o.get_mut() }, &mut carry);
+            if ev {
+                app.vgen += 1;
+                let g = app.vgen;
+                app.schedule(40, TimerEv::VolPoll(g));
+            }
+            Ok(if open { PostAction::Continue } else { PostAction::Remove })
+        })
+        .expect("pactl source");
+    }
+
+    // Wi-Fi / Bluetooth results -> calloop
+    lh.insert_source(nrx2, |ev, _, app| {
+        if let ChanEvent::Msg(m) = ev {
+            app.on_net(m);
+        }
+    })
+    .expect("net channel");
+
+    // system tray: StatusNotifier host/watcher thread -> calloop
+    lh.insert_source(trx, |ev, _, app| {
+        if let ChanEvent::Msg(m) = ev {
+            app.on_tray(m);
+        }
+    })
+    .expect("tray channel");
+    tray::spawn(ttx, tray_cmd_rx);
+
+    // agent daemon client: detached Python process + newline JSON over a UNIX socket
+    lh.insert_source(arx, |ev, _, app| {
+        if let ChanEvent::Msg(m) = ev {
+            app.on_agent(m);
+        }
+    })
+    .expect("agent channel");
+    agent::spawn(atx, agent_rx, agent_enabled, agent_cmd);
+
+    // publish the loaded config (islands, 24h clock, lyrics backend, tray polling)
+    app.apply_config();
+
+    // lyrics backend (external lyricsmpris, started only when installed)
+    app.start_lyrics();
+
+    // MPRIS thread -> calloop
+    lh.insert_source(mrx, |ev, _, app| {
+        if let ChanEvent::Msg(m) = ev {
+            app.on_mpris(m);
+        }
+    })
+    .expect("mpris channel");
+    mpris::spawn(mtx, cmd_rx, app.cmd_tx.clone());
+
+    // 500 ms housekeeping tick (clock, osd timeout, theme, battery)
+    lh.insert_source(Timer::from_duration(Duration::from_millis(500)), |_, _, app| {
+        app.tick();
+        TimeoutAction::ToDuration(Duration::from_millis(500))
+    })
+    .expect("timer");
+
+    // Hyprland events
+    if let Some(stream) = hypr::open_events() {
+        lh.insert_source(Generic::new(stream, Interest::READ, Mode::Level), |_, s, app| {
+            let mut buf = [0u8; 4096];
+            let mut any = false;
+            let mut active = false;
+            loop {
+                // SAFETY: we do not drop or replace the stream.
+                match unsafe { s.get_mut() }.read(&mut buf) {
+                    Ok(0) => return Ok(PostAction::Remove),
+                    Ok(n) => {
+                        let (c, a) = app.hypr.feed(&buf[..n]);
+                        any |= c;
+                        active |= a;
+                    }
+                    Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => break,
+                    Err(_) => return Ok(PostAction::Remove),
+                }
+            }
+            if active {
+                app.on_workspace_changed();
+            } else if any {
+                app.redraw();
+            }
+            Ok(PostAction::Continue)
+        })
+        .expect("hypr source");
+    }
+
+    // IPC socket: `island-shell ipc toggleOmniCalendar`
+    let path = ipc_path();
+    let _ = std::fs::remove_file(&path);
+    if let Ok(listener) = UnixListener::bind(&path) {
+        ipc_log("BOOT listener");
+        listener.set_nonblocking(true).ok();
+        lh.insert_source(Generic::new(listener, Interest::READ, Mode::Level), |_, l, app| {
+            // SAFETY: listener is kept alive by the source.
+            while let Ok((mut c, _)) = unsafe { l.get_mut() }.accept() {
+                c.set_read_timeout(Some(Duration::from_millis(100))).ok();
+                let mut line = Vec::new();
+                let mut b = [0u8; 256];
+                loop {
+                    match c.read(&mut b) {
+                        Ok(0) => break,
+                        Ok(n) => {
+                            line.extend_from_slice(&b[..n]);
+                            if line.contains(&b'\n') || line.len() > 4096 {
+                                break;
+                            }
+                        }
+                        Err(_) => break,
+                    }
+                }
+                let cmd = String::from_utf8_lossy(&line).to_string();
+                ipc_log("recv");
+                let resp = app.ipc(&cmd);
+                let _ = c.write_all(resp.as_bytes());
+            }
+            Ok(PostAction::Continue)
+        })
+        .expect("ipc source");
+    }
+
+    while !app.exit {
+        if event_loop.dispatch(None, &mut app).is_err() {
+            break;
+        }
+    }
+    if let Some(mut c) = app.pactl.take() {
+        let _ = c.kill();
+    }
+    if let Some(mut c) = app.lyrics_child.take() {
+        let _ = c.kill();
+        let _ = c.wait();
+    }
+    let _ = std::fs::remove_file(ipc_path());
+}
+
+#[cfg(test)]
+mod frame_tests {
+    use super::frame_ready;
+
+    /// One `pump_frame` call: a draw always requests the next frame callback.
+    fn pump(got_callback: bool, frame_pending: bool, dirty: bool, busy: bool) -> (bool, bool) {
+        if frame_ready(got_callback, frame_pending, dirty, busy) {
+            (true, true)
+        } else {
+            (false, frame_pending)
+        }
+    }
+
+    #[test]
+    fn a_bus_event_cannot_paint_twice_in_one_frame_period() {
+        // Callback still outstanding: the request only marks the frame dirty.
+        assert!(!frame_ready(true, true, true, false));
+        // Callback delivered: the request draws.
+        assert!(frame_ready(true, false, true, false));
+    }
+
+    #[test]
+    fn animations_keep_drawing_without_new_events() {
+        assert!(frame_ready(true, false, false, true), "busy island must draw");
+        assert!(!frame_ready(true, false, false, false), "idle island stays asleep");
+    }
+
+    #[test]
+    fn startup_draws_before_the_first_callback() {
+        assert!(frame_ready(false, true, true, false));
+    }
+
+    #[test]
+    fn release_first_does_not_stall_the_loop() {
+        // Regression: the release used to be the only pump. When it arrived before the frame
+        // callback it stood down (callback still pending) and the callback then neither drew nor
+        // asked for another one, so every morph froze until an unrelated event woke the app.
+        let got = true;
+        let (drew, pending) = pump(got, true, true, true); // release, callback outstanding
+        assert!(!drew);
+        assert!(pending);
+        let (drew, _) = pump(got, false, true, true); // frame callback, buffer free
+        assert!(drew, "the callback must draw the next frame itself");
+    }
+
+    #[test]
+    fn callback_first_does_not_draw_twice() {
+        let got = true;
+        let (drew, pending) = pump(got, false, true, true); // frame callback
+        assert!(drew);
+        let (drew, _) = pump(got, pending, true, true); // late release in the same period
+        assert!(!drew);
+    }
+}

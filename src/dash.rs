@@ -1,0 +1,123 @@
+//! Dashboard model: sub-views, Wi-Fi + Bluetooth state, slider drag.
+
+use crate::net::{BtDevice, WifiNet};
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum DView {
+    Main,
+    Wifi,
+    WifiDetail,
+    WifiPassword,
+    Bt,
+    BtDetail,
+    Settings,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Flow {
+    Password,
+    Connecting,
+    Success,
+    Error,
+}
+
+pub struct Dash {
+    pub view: DView,
+    pub scroll: f32,
+    pub wifi_enabled: bool,
+    pub wifi_ssid: String,
+    pub wifi_list: Vec<WifiNet>,
+    pub wifi_scanning: bool,
+    pub target_ssid: String,
+    pub target_secured: bool,
+    pub flow: Flow,
+    pub password: String,
+    pub bt_available: bool,
+    pub bt_powered: bool,
+    pub bt_scanning: bool,
+    /// connected first, then paired, then others
+    pub bt_devices: Vec<BtDevice>,
+    pub bt_sel: Option<String>,
+    /// (slider kind 0=brightness 1=volume, x, width, current value)
+    pub drag: Option<(u8, f32, f32, f32)>,
+    pub poll_n: u32,
+    pub anim_scheduled: bool,
+    /// Settings: the text row being edited and its working buffer.
+    pub set_edit: Option<u8>,
+    pub set_buf: String,
+}
+
+impl Dash {
+    pub fn new() -> Self {
+        Dash {
+            view: DView::Main,
+            scroll: 0.0,
+            wifi_enabled: false,
+            wifi_ssid: "Disconnected".into(),
+            wifi_list: Vec::new(),
+            wifi_scanning: false,
+            target_ssid: String::new(),
+            target_secured: false,
+            flow: Flow::Password,
+            password: String::new(),
+            bt_available: true,
+            bt_powered: false,
+            bt_scanning: false,
+            bt_devices: Vec::new(),
+            bt_sel: None,
+            drag: None,
+            poll_n: 0,
+            anim_scheduled: false,
+            set_edit: None,
+            set_buf: String::new(),
+        }
+    }
+
+    /// Reset when the dashboard closes: drop lists, wipe the password.
+    pub fn close(&mut self) {
+        self.view = DView::Main;
+        self.scroll = 0.0;
+        self.wifi_list = Vec::new();
+        self.wifi_scanning = false;
+        self.flow = Flow::Password;
+        self.password.clear();
+        self.password.shrink_to_fit();
+        self.bt_devices = Vec::new();
+        self.bt_scanning = false;
+        self.bt_sel = None;
+        self.drag = None;
+        self.poll_n = 0;
+        self.set_edit = None;
+        self.set_buf.clear();
+    }
+
+    pub fn set_bt(&mut self, available: bool, powered: bool, mut devices: Vec<BtDevice>) {
+        self.bt_available = available;
+        self.bt_powered = powered;
+        devices.sort_by(|a, b| {
+            let rank = |d: &BtDevice| if d.connected { 0 } else if d.paired { 1 } else { 2 };
+            rank(a).cmp(&rank(b)).then(a.name.to_lowercase().cmp(&b.name.to_lowercase()))
+        });
+        self.bt_devices = devices;
+    }
+
+    pub fn bt_summary(&self) -> String {
+        let n = self.bt_devices.iter().filter(|d| d.connected).count();
+        match n {
+            0 => "On".to_string(),
+            1 => self.bt_devices.iter().find(|d| d.connected).map(|d| d.name.clone()).unwrap_or_default(),
+            n => format!("{n} Connected"),
+        }
+    }
+
+    pub fn bt_selected(&self) -> Option<&BtDevice> {
+        let m = self.bt_sel.as_ref()?;
+        self.bt_devices.iter().find(|d| &d.mac == m)
+    }
+
+    pub fn needs_anim(&self) -> bool {
+        (self.view == DView::Wifi && self.wifi_scanning)
+            || (self.view == DView::Bt && self.bt_scanning)
+            || (self.view == DView::WifiPassword && self.flow == Flow::Connecting)
+    }
+}

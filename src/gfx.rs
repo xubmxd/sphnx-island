@@ -1,0 +1,937 @@
+//! tiny-skia + ab_glyph helpers.
+
+use ab_glyph::{point, Font, FontVec, GlyphId, OutlinedGlyph, PxScale, ScaleFont};
+use unicode_script::{Script, UnicodeScript};
+use std::path::Path as FsPath;
+use std::sync::{Arc, Mutex, OnceLock};
+use tiny_skia::*;
+
+static SCALE_BITS: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0x3f80_0000);
+
+/// Output scale (1.0, 1.25, 1.5 ...). All drawing coordinates stay logical;
+/// helpers multiply by this so the buffer is rendered at native resolution.
+pub fn gscale() -> f32 {
+    f32::from_bits(SCALE_BITS.load(std::sync::atomic::Ordering::Relaxed))
+}
+
+pub fn set_gscale(s: f32) {
+    SCALE_BITS.store(s.to_bits(), std::sync::atomic::Ordering::Relaxed);
+}
+
+static SNAP: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(true);
+static GAMMA_BITS: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0x3f1e_b852); // 0.62
+
+/// Snap glyphs to whole pixels (only while nothing is animating).
+pub fn set_snap(b: bool) {
+    SNAP.store(b, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// Content scale about a point, matching QML's `scale` plus `transformOrigin`.
+/// Everything the island content draws (shapes and text) goes through this, so
+/// the content can grow out of 0.45 without an offscreen buffer.
+static CONTENT_BITS: [std::sync::atomic::AtomicU32; 3] = [
+    std::sync::atomic::AtomicU32::new(0x3f80_0000), // 1.0
+    std::sync::atomic::AtomicU32::new(0),
+    std::sync::atomic::AtomicU32::new(0),
+];
+
+pub fn set_content_scale(scale: f32, cx: f32, cy: f32) {
+    use std::sync::atomic::Ordering::Relaxed;
+    CONTENT_BITS[0].store(scale.to_bits(), Relaxed);
+    CONTENT_BITS[1].store(cx.to_bits(), Relaxed);
+    CONTENT_BITS[2].store(cy.to_bits(), Relaxed);
+}
+
+/// Local transform inside the content: scale `r` about (ox, oy), then translate x by `tx`
+/// (QML `Scale` + `Translate` on a card). Applied before the content scale.
+static LOCAL_BITS: [std::sync::atomic::AtomicU32; 4] = [
+    std::sync::atomic::AtomicU32::new(0x3f80_0000), // r = 1.0
+    std::sync::atomic::AtomicU32::new(0),
+    std::sync::atomic::AtomicU32::new(0),
+    std::sync::atomic::AtomicU32::new(0),
+];
+
+pub fn set_local_transform(r: f32, ox: f32, oy: f32, tx: f32) {
+    use std::sync::atomic::Ordering::Relaxed;
+    LOCAL_BITS[0].store(r.max(0.001).to_bits(), Relaxed);
+    LOCAL_BITS[1].store(ox.to_bits(), Relaxed);
+    LOCAL_BITS[2].store(oy.to_bits(), Relaxed);
+    LOCAL_BITS[3].store(tx.to_bits(), Relaxed);
+}
+
+pub fn reset_local_transform() {
+    LOCAL_BITS[0].store(1.0f32.to_bits(), std::sync::atomic::Ordering::Relaxed);
+    LOCAL_BITS[3].store(0, std::sync::atomic::Ordering::Relaxed);
+}
+
+fn local_transform() -> (f32, f32, f32, f32) {
+    use std::sync::atomic::Ordering::Relaxed;
+    (
+        f32::from_bits(LOCAL_BITS[0].load(Relaxed)),
+        f32::from_bits(LOCAL_BITS[1].load(Relaxed)),
+        f32::from_bits(LOCAL_BITS[2].load(Relaxed)),
+        f32::from_bits(LOCAL_BITS[3].load(Relaxed)),
+    )
+}
+
+fn local_active() -> bool {
+    let (r, _, _, tx) = local_transform();
+    (r - 1.0).abs() > 1e-4 || tx.abs() > 1e-4
+}
+
+pub fn reset_content_scale() {
+    CONTENT_BITS[0].store(1.0f32.to_bits(), std::sync::atomic::Ordering::Relaxed);
+}
+
+fn content_scale() -> f32 {
+    f32::from_bits(CONTENT_BITS[0].load(std::sync::atomic::Ordering::Relaxed))
+}
+
+fn content_center() -> (f32, f32) {
+    use std::sync::atomic::Ordering::Relaxed;
+    (
+        f32::from_bits(CONTENT_BITS[1].load(Relaxed)),
+        f32::from_bits(CONTENT_BITS[2].load(Relaxed)),
+    )
+}
+
+/// Text coverage exponent: lower = heavier/brighter text. ISLAND_TEXT_GAMMA overrides.
+pub fn set_text_gamma(g: f32) {
+    GAMMA_BITS.store(g.clamp(0.3, 1.2).to_bits(), std::sync::atomic::Ordering::Relaxed);
+}
+
+fn text_gamma() -> f32 {
+    f32::from_bits(GAMMA_BITS.load(std::sync::atomic::Ordering::Relaxed))
+}
+
+/// Font size whose physical size is a whole number of pixels (crisper, stable metrics).
+fn eff_px(px: f32) -> f32 {
+    let s = gscale();
+    ((px * s).round().max(1.0)) / s
+}
+
+fn tf_content() -> Transform {
+    let s = gscale();
+    let cs = content_scale();
+    if (cs - 1.0).abs() < 1e-4 {
+        return Transform::from_scale(s, s);
+    }
+    let (cx, cy) = content_center();
+    let (cx, cy) = (cx * s, cy * s);
+    Transform::from_translate(cx, cy)
+        .pre_scale(cs, cs)
+        .pre_translate(-cx, -cy)
+        .pre_scale(s, s)
+}
+
+pub fn tf() -> Transform {
+    let base = tf_content();
+    if !local_active() {
+        return base;
+    }
+    let (r, ox, oy, tx) = local_transform();
+    base.pre_concat(Transform::from_translate(ox + tx, oy).pre_scale(r, r).pre_translate(-ox, -oy))
+}
+
+pub struct Fonts {
+    pub regular: FontVec,
+    pub bold: FontVec,
+    pub fake_bold: bool,
+    /// 500 / 600 weights (None -> fall back to regular / bold)
+    pub medium: Option<FontVec>,
+    pub semibold: Option<FontVec>,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Weight {
+    Regular,
+    Medium,
+    Semi,
+    Bold,
+}
+
+impl Fonts {
+    /// Font for a weight, and whether it needs the fake-bold double strike.
+    pub fn weight(&self, w: Weight) -> (&FontVec, bool) {
+        match w {
+            Weight::Regular => (&self.regular, false),
+            Weight::Medium => (self.medium.as_ref().unwrap_or(&self.regular), false),
+            Weight::Semi => match &self.semibold {
+                Some(f) => (f, false),
+                None => (&self.bold, self.fake_bold),
+            },
+            Weight::Bold => (&self.bold, self.fake_bold),
+        }
+    }
+}
+
+
+static TRACK_BITS: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+
+/// Letter spacing in logical px applied by `text_width` / `draw_text` until reset to 0.
+pub fn set_tracking(t: f32) {
+    TRACK_BITS.store(t.to_bits(), std::sync::atomic::Ordering::Relaxed);
+}
+
+fn tracking() -> f32 {
+    f32::from_bits(TRACK_BITS.load(std::sync::atomic::Ordering::Relaxed))
+}
+
+fn walk(dir: &FsPath, depth: u32, f: &mut dyn FnMut(&FsPath)) {
+    if depth == 0 {
+        return;
+    }
+    let Ok(rd) = std::fs::read_dir(dir) else { return };
+    for e in rd.flatten() {
+        let p = e.path();
+        if p.is_dir() {
+            walk(&p, depth - 1, f);
+        } else {
+            f(&p);
+        }
+    }
+}
+
+fn find_font(exact: &[&str]) -> Option<Vec<u8>> {
+    let home = std::env::var("HOME").unwrap_or_default();
+    let dirs = [
+        "/usr/share/fonts".to_string(),
+        "/usr/local/share/fonts".to_string(),
+        format!("{home}/.local/share/fonts"),
+        format!("{home}/.fonts"),
+    ];
+    for want in exact {
+        let mut found: Option<std::path::PathBuf> = None;
+        for d in &dirs {
+            walk(FsPath::new(d), 6, &mut |p| {
+                if found.is_some() {
+                    return;
+                }
+                if let Some(n) = p.file_name().and_then(|n| n.to_str()) {
+                    if n.eq_ignore_ascii_case(want) {
+                        found = Some(p.to_path_buf());
+                    }
+                }
+            });
+            if found.is_some() {
+                break;
+            }
+        }
+        if let Some(p) = found {
+            if let Ok(b) = std::fs::read(p) {
+                return Some(b);
+            }
+        }
+    }
+    None
+}
+
+/// One weight instance of a variable font (wght axis).
+fn variable_instance(bytes: &[u8], wght: f32) -> Option<FontVec> {
+    use ab_glyph::VariableFont;
+    let mut f = FontVec::try_from_vec(bytes.to_vec()).ok()?;
+    if f.set_variation(b"wght", wght) {
+        Some(f)
+    } else {
+        None
+    }
+}
+
+fn static_font(names: &[&str]) -> Option<FontVec> {
+    find_font(names).and_then(|b| FontVec::try_from_vec(b).ok())
+}
+
+// ---------------------------------------------------------------------------
+// Non-Latin text: fallback faces + shaping
+// ---------------------------------------------------------------------------
+// Inter covers Latin, Greek and Cyrillic only, but lyrics (and any other user
+// text) can be Devanagari, Arabic/Urdu, CJK, Thai, ... Strings the primary face
+// cannot draw are shaped with HarfBuzz and rasterized with the first fallback
+// face that has the glyphs. Everything the primary font covers keeps the plain
+// ab_glyph path, so Latin metrics and cost are unchanged.
+
+struct FbFace {
+    font: Arc<FontVec>,
+}
+
+impl FbFace {
+    fn covers(&self, c: char) -> bool {
+        self.font.glyph_id(c) != GlyphId(0)
+    }
+}
+
+#[derive(Default)]
+struct FbCache {
+    faces: Vec<FbFace>,
+    tried: Vec<&'static str>,
+    index: Option<std::collections::HashMap<String, std::path::PathBuf>>,
+}
+
+static FALLBACK: OnceLock<Mutex<FbCache>> = OnceLock::new();
+
+fn fb_cache() -> &'static Mutex<FbCache> {
+    FALLBACK.get_or_init(|| Mutex::new(FbCache::default()))
+}
+
+/// Regular-weight Noto faces for the scripts Inter does not cover. The list is
+/// probed lazily, only until a glyph is found, and every hit is kept for the
+/// life of the process.
+const FB_CANDIDATES: &[&str] = &[
+    "NotoSansDevanagari-Regular.ttf",
+    "NotoSansArabic-Regular.ttf",
+    "NotoSansHebrew-Regular.ttf",
+    "NotoSansThai-Regular.ttf",
+    "NotoSansBengali-Regular.ttf",
+    "NotoSansTamil-Regular.ttf",
+    "NotoSansTelugu-Regular.ttf",
+    "NotoSansKannada-Regular.ttf",
+    "NotoSansMalayalam-Regular.ttf",
+    "NotoSansGujarati-Regular.ttf",
+    "NotoSansGurmukhi-Regular.ttf",
+    "NotoSansOriya-Regular.ttf",
+    "NotoSansSinhala-Regular.ttf",
+    "NotoSansLao-Regular.ttf",
+    "NotoSansKhmer-Regular.ttf",
+    "NotoSansMyanmar-Regular.ttf",
+    "NotoSansSyriac-Regular.ttf",
+    "NotoSansEthiopic-Regular.ttf",
+    "NotoSansGeorgian-Regular.ttf",
+    "NotoSansArmenian-Regular.ttf",
+    "NotoSansThaana-Regular.ttf",
+    "NotoSansCJK-Regular.ttc",
+];
+
+impl FbCache {
+    /// Probe one candidate once; returns the index of the loaded face.
+    fn load(&mut self, name: &'static str) -> Option<usize> {
+        if self.tried.iter().any(|t| *t == name) {
+            return None;
+        }
+        self.tried.push(name);
+        let path = self.lookup(name)?;
+        let bytes = std::fs::read(path).ok()?;
+        let font = FontVec::try_from_vec(bytes).ok()?;
+        self.faces.push(FbFace { font: Arc::new(font) });
+        Some(self.faces.len() - 1)
+    }
+
+    fn lookup(&mut self, name: &str) -> Option<std::path::PathBuf> {
+        if self.index.is_none() {
+            let home = std::env::var("HOME").unwrap_or_default();
+            let dirs = [
+                "/usr/share/fonts".to_string(),
+                "/usr/local/share/fonts".to_string(),
+                format!("{home}/.local/share/fonts"),
+                format!("{home}/.fonts"),
+            ];
+            let mut map = std::collections::HashMap::new();
+            for d in &dirs {
+                walk(FsPath::new(d), 6, &mut |p| {
+                    if let Some(n) = p.file_name().and_then(|n| n.to_str()) {
+                        map.entry(n.to_ascii_lowercase()).or_insert_with(|| p.to_path_buf());
+                    }
+                });
+            }
+            self.index = Some(map);
+        }
+        self.index.as_ref()?.get(&name.to_ascii_lowercase()).cloned()
+    }
+
+    /// Load fallback faces until one covers the char; returns its index.
+    fn find(&mut self, c: char) -> Option<usize> {
+        if let Some(i) = self.faces.iter().position(|f| f.covers(c)) {
+            return Some(i);
+        }
+        // probe the face for this script first, so a CJK line does not load every
+        // Indic/Arabic candidate before it (25 MB vs 19 MB of reads)
+        if let Some(name) = preferred_face(c) {
+            if let Some(i) = self.load(name) {
+                if self.faces[i].covers(c) {
+                    return Some(i);
+                }
+            }
+        }
+        for cand in FB_CANDIDATES {
+            if let Some(i) = self.load(cand) {
+                if self.faces[i].covers(c) {
+                    return Some(i);
+                }
+            }
+        }
+        None
+    }
+}
+
+/// Candidate that should be probed first for a char's script.
+fn preferred_face(c: char) -> Option<&'static str> {
+    Some(match c.script() {
+        Script::Devanagari => "NotoSansDevanagari-Regular.ttf",
+        Script::Bengali => "NotoSansBengali-Regular.ttf",
+        Script::Gurmukhi => "NotoSansGurmukhi-Regular.ttf",
+        Script::Gujarati => "NotoSansGujarati-Regular.ttf",
+        Script::Oriya => "NotoSansOriya-Regular.ttf",
+        Script::Tamil => "NotoSansTamil-Regular.ttf",
+        Script::Telugu => "NotoSansTelugu-Regular.ttf",
+        Script::Kannada => "NotoSansKannada-Regular.ttf",
+        Script::Malayalam => "NotoSansMalayalam-Regular.ttf",
+        Script::Sinhala => "NotoSansSinhala-Regular.ttf",
+        Script::Thai => "NotoSansThai-Regular.ttf",
+        Script::Lao => "NotoSansLao-Regular.ttf",
+        Script::Khmer => "NotoSansKhmer-Regular.ttf",
+        Script::Myanmar => "NotoSansMyanmar-Regular.ttf",
+        Script::Georgian => "NotoSansGeorgian-Regular.ttf",
+        Script::Armenian => "NotoSansArmenian-Regular.ttf",
+        Script::Ethiopic => "NotoSansEthiopic-Regular.ttf",
+        Script::Syriac => "NotoSansSyriac-Regular.ttf",
+        Script::Arabic => "NotoSansArabic-Regular.ttf",
+        Script::Hebrew => "NotoSansHebrew-Regular.ttf",
+        Script::Thaana => "NotoSansThaana-Regular.ttf",
+        Script::Han | Script::Hiragana | Script::Katakana | Script::Bopomofo | Script::Hangul => {
+            "NotoSansCJK-Regular.ttc"
+        }
+        _ => return None,
+    })
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum FaceId {
+    Primary,
+    Fb(usize),
+}
+
+fn face_for(primary: &FontVec, c: char) -> FaceId {
+    if primary.glyph_id(c) != GlyphId(0) {
+        return FaceId::Primary;
+    }
+    match fb_cache().lock().unwrap().find(c) {
+        Some(i) => FaceId::Fb(i),
+        None => FaceId::Primary,
+    }
+}
+
+/// Scripts that need reordering / joining / mark positioning, so HarfBuzz must
+/// run even when the primary face happens to have the glyphs.
+fn complex_script(c: char) -> bool {
+    matches!(c as u32,
+        0x0300..=0x036F // combining diacritics
+        | 0x0590..=0x05FF // Hebrew
+        | 0x0600..=0x06FF | 0x0700..=0x074F | 0x0750..=0x077F | 0x08A0..=0x08FF // Arabic / Syriac / Thaana
+        | 0x0900..=0x0DFF // Indic (Devanagari .. Sinhala)
+        | 0x0E00..=0x0E7F | 0x0E80..=0x0EFF // Thai / Lao
+        | 0x1000..=0x109F | 0x10A0..=0x10FF | 0x1100..=0x11FF // Myanmar / Georgian / Hangul Jamo
+        | 0x1780..=0x17FF | 0x1A20..=0x1AAF // Khmer / Tai Tham
+        | 0x2E80..=0x9FFF | 0xA960..=0xA97F | 0xAC00..=0xD7FF // CJK / Hangul
+        | 0xF900..=0xFAFF | 0xFB00..=0xFDFF | 0xFE70..=0xFEFF)
+}
+
+fn needs_shaping(font: &FontVec, s: &str) -> bool {
+    // shaping is only worth running for text that actually needs it; the common case
+    // (plain ASCII on every draw) should not take the per-char font lookup at all
+    if s.is_ascii() && !s.chars().any(complex_script) {
+        return false;
+    }
+    s.chars().any(|c| {
+        if c.is_ascii() || c.is_control() {
+            return false;
+        }
+        complex_script(c) || font.glyph_id(c) == GlyphId(0)
+    })
+}
+
+struct SGlyph {
+    gid: u16,
+    /// offsets/advance in logical px at the requested size
+    x: f32,
+    y: f32,
+    adv: f32,
+}
+
+struct SRun {
+    /// None = the primary face; Some = a fallback face kept alive outside the lock
+    font: Option<Arc<FontVec>>,
+    glyphs: Vec<SGlyph>,
+}
+
+fn shape_into(font: &FontVec, text: &str, px: f32, rtl: bool, out: &mut Vec<SGlyph>) {
+    let Some(face) = rustybuzz::Face::from_slice(font.as_slice(), 0) else { return };
+    let upem = face.units_per_em().max(1) as f32;
+    let units = px / upem;
+    let mut buf = rustybuzz::UnicodeBuffer::new();
+    buf.push_str(text);
+    buf.set_direction(if rtl { rustybuzz::Direction::RightToLeft } else { rustybuzz::Direction::LeftToRight });
+    buf.guess_segment_properties();
+    let shaped = rustybuzz::shape(&face, &[], buf);
+    // one scale lookup per run, not per glyph
+    let sf = font.as_scaled(PxScale::from(px));
+    let glyphs = shaped
+        .glyph_infos()
+        .iter()
+        .zip(shaped.glyph_positions().iter())
+        .map(|(i, p)| SGlyph {
+            gid: i.glyph_id as u16,
+            x: p.x_offset as f32 * units,
+            y: p.y_offset as f32 * units,
+            adv: if i.glyph_id == 0 { 0.0 } else { sf.h_advance(GlyphId(i.glyph_id as u16)) },
+        });
+    out.extend(glyphs);
+}
+
+/// Layout a string as visual runs: bidi-reordered, then split by fallback face
+/// (RTL runs are split in logical order and drawn right-to-left).
+fn shaped_runs(primary: &FontVec, s: &str, px: f32) -> Vec<SRun> {
+    let bidi = unicode_bidi::BidiInfo::new(s, None);
+    let Some(para) = bidi.paragraphs.first() else { return Vec::new() };
+    let (levels, runs) = bidi.visual_runs(para, para.range.clone());
+    let mut out: Vec<SRun> = Vec::new();
+    for range in runs {
+        let rtl = levels[range.start].is_rtl();
+        let mut subs: Vec<(FaceId, std::ops::Range<usize>)> = Vec::new();
+        for (off, c) in s[range.clone()].char_indices() {
+            let id = face_for(primary, c);
+            let at = range.start + off;
+            match subs.last_mut() {
+                Some((lid, r)) if *lid == id => r.end = at + c.len_utf8(),
+                _ => subs.push((id, at..at + c.len_utf8())),
+            }
+        }
+        if rtl {
+            // visual order of the pieces inside a right-to-left run
+            subs.reverse();
+        }
+        for (id, r) in subs {
+            let font = match id {
+                FaceId::Primary => None,
+                FaceId::Fb(i) => fb_cache().lock().unwrap().faces.get(i).map(|f| f.font.clone()),
+            };
+            let face: &FontVec = font.as_deref().unwrap_or(primary);
+            let mut glyphs = Vec::new();
+            shape_into(face, &s[r], px, rtl, &mut glyphs);
+            out.push(SRun { font, glyphs });
+        }
+    }
+    out
+}
+
+/// Alpha-blend one rasterized glyph into the buffer (coverage gamma + opacity).
+fn blit_glyph(og: &OutlinedGlyph, data: &mut [u8], pw: i32, ph: i32, color: [u8; 3], alpha: f32, gamma: f32) {
+    let b = og.px_bounds();
+    let (bx, by) = (b.min.x as i32, b.min.y as i32);
+    og.draw(|gx, gy, cov| {
+        let px_ = bx + gx as i32;
+        let py_ = by + gy as i32;
+        if px_ < 0 || py_ < 0 || px_ >= pw || py_ >= ph {
+            return;
+        }
+        // coverage boost: light text on a dark island looks thin without it
+        let a = (cov.clamp(0.0, 1.0).powf(gamma) * alpha).clamp(0.0, 1.0);
+        if a <= 0.0 {
+            return;
+        }
+        let i = ((py_ * pw + px_) * 4) as usize;
+        let inv = 1.0 - a;
+        data[i] = (color[0] as f32 * a + data[i] as f32 * inv) as u8;
+        data[i + 1] = (color[1] as f32 * a + data[i + 1] as f32 * inv) as u8;
+        data[i + 2] = (color[2] as f32 * a + data[i + 2] as f32 * inv) as u8;
+        data[i + 3] = (255.0 * a + data[i + 3] as f32 * inv) as u8;
+    });
+}
+
+impl Fonts {
+    /// Resolution order (Tide): Inter Display -> Inter -> variable Inter -> DejaVu/Liberation/Noto.
+    pub fn load() -> Result<Fonts, String> {
+        let variable = find_font(&["InterVariable.ttf", "Inter-Variable.ttf", "InterDisplay-Variable.ttf"]);
+
+        let regular = static_font(&[
+            "InterDisplay-Regular.ttf",
+            "InterDisplay-Regular.otf",
+            "Inter-Regular.ttf",
+            "Inter-Regular.otf",
+        ])
+        .or_else(|| variable.as_ref().and_then(|v| variable_instance(v, 400.0)))
+        .or_else(|| {
+            static_font(&["Inter.ttf", "DejaVuSans.ttf", "LiberationSans-Regular.ttf", "NotoSans-Regular.ttf"])
+        })
+        .ok_or("no usable font found (install Inter or DejaVu)")?;
+
+        let real_bold = static_font(&[
+            "InterDisplay-Bold.ttf",
+            "InterDisplay-Bold.otf",
+            "Inter-Bold.ttf",
+            "Inter-Bold.otf",
+        ])
+        .or_else(|| variable.as_ref().and_then(|v| variable_instance(v, 700.0)))
+        .or_else(|| static_font(&["DejaVuSans-Bold.ttf", "LiberationSans-Bold.ttf", "NotoSans-Bold.ttf"]));
+        let (bold, fake_bold) = match real_bold {
+            Some(b) => (b, false),
+            None => {
+                let again = static_font(&["Inter-Regular.ttf", "InterVariable.ttf", "DejaVuSans.ttf"])
+                    .ok_or("font reload failed")?;
+                (again, true)
+            }
+        };
+
+        let medium = static_font(&[
+            "InterDisplay-Medium.ttf",
+            "InterDisplay-Medium.otf",
+            "Inter-Medium.ttf",
+            "Inter-Medium.otf",
+        ])
+        .or_else(|| variable.as_ref().and_then(|v| variable_instance(v, 500.0)));
+        let semibold = static_font(&[
+            "InterDisplay-SemiBold.ttf",
+            "InterDisplay-SemiBold.otf",
+            "Inter-SemiBold.ttf",
+            "Inter-SemiBold.otf",
+        ])
+        .or_else(|| variable.as_ref().and_then(|v| variable_instance(v, 600.0)));
+
+        Ok(Fonts { regular, bold, fake_bold, medium, semibold })
+    }
+}
+
+pub fn rgba(rgb: [u8; 3], a: f32) -> Color {
+    Color::from_rgba8(rgb[0], rgb[1], rgb[2], (a.clamp(0.0, 1.0) * 255.0) as u8)
+}
+
+pub fn text_width(font: &FontVec, px: f32, s: &str) -> f32 {
+    let px = eff_px(px);
+    let tr = tracking();
+    if needs_shaping(font, s) {
+        return shaped_runs(font, s, px)
+            .iter()
+            .flat_map(|r| r.glyphs.iter())
+            .map(|g| g.adv + tr)
+            .sum();
+    }
+    let sf = font.as_scaled(PxScale::from(px));
+    let mut w = 0.0;
+    let mut prev = None;
+    for c in s.chars() {
+        let id = font.glyph_id(c);
+        if let Some(p) = prev {
+            w += sf.kern(p, id);
+        }
+        w += sf.h_advance(id) + tr;
+        prev = Some(id);
+    }
+    w
+}
+
+pub fn elide(font: &FontVec, px: f32, s: &str, max_w: f32) -> String {
+    if text_width(font, px, s) <= max_w {
+        return s.to_string();
+    }
+    let mut out: String = s.to_string();
+    while !out.is_empty() {
+        out.pop();
+        let cand = format!("{}…", out.trim_end());
+        if text_width(font, px, &cand) <= max_w {
+            return cand;
+        }
+    }
+    String::new()
+}
+
+/// Keep the tail when the string is wider than `max_w` (long folder paths).
+pub fn elide_start(font: &FontVec, px: f32, s: &str, max_w: f32) -> String {
+    if text_width(font, px, s) <= max_w {
+        return s.to_string();
+    }
+    let mut out: String = s.to_string();
+    while !out.is_empty() {
+        out.remove(0);
+        let cand = format!("…{out}");
+        if text_width(font, px, &cand) <= max_w {
+            return cand;
+        }
+    }
+    "…".to_string()
+}
+
+/// Draw one line with its left edge at `x`, vertically centered on `cy`.
+/// Returns the advance width.
+pub fn draw_text(
+    pm: &mut Pixmap,
+    font: &FontVec,
+    px: f32,
+    x: f32,
+    cy: f32,
+    color: [u8; 3],
+    alpha: f32,
+    s: &str,
+) -> f32 {
+    // local card transform (scale about a point + x shift), applied before the content scale
+    let (lr, lox, loy, ltx) = local_transform();
+    let local_on = local_active();
+    let x = if local_on { lox + lr * (x - lox) + ltx } else { x };
+    let cy = if local_on { loy + lr * (cy - loy) } else { cy };
+    let px = eff_px(if local_on { px * lr } else { px });
+    let gs = gscale();
+    let cs = content_scale();
+    let scaled = (cs - 1.0).abs() > 1e-4 || local_on;
+    let snap = SNAP.load(std::sync::atomic::Ordering::Relaxed) && !scaled;
+    let gamma = text_gamma();
+    // letter spacing in physical px (logical tracking * output scale * content scale)
+    let track_px = tracking() * gs * cs;
+    let base_scale = PxScale::from(px * gs);
+    let sf = font.as_scaled(PxScale::from(px * gs * cs));
+    // snap baseline to a whole pixel: horizontal strokes stay crisp
+    let base = font.as_scaled(base_scale);
+    let baseline0 = cy * gs + (base.ascent() + base.descent()) / 2.0;
+    let (ccx, ccy) = content_center();
+    let (ccx, ccy) = (ccx * gs, ccy * gs);
+    let baseline_f = if scaled { ccy + (baseline0 - ccy) * cs } else { baseline0 };
+    let baseline = if snap { baseline_f.round() } else { baseline_f };
+    let (pw, ph) = (pm.width() as i32, pm.height() as i32);
+    let data = pm.data_mut();
+    let x0 = if scaled { ccx + (x * gs - ccx) * cs } else { x * gs };
+    if needs_shaping(font, s) {
+        let mut cx = x0;
+        for run in shaped_runs(font, s, px) {
+            let face: &FontVec = run.font.as_deref().unwrap_or(font);
+            for g in &run.glyphs {
+                let gx = cx + g.x * gs * cs;
+                // HarfBuzz offsets are y-up; the buffer is y-down
+                let gy = baseline - g.y * gs * cs;
+                // rasterize at exactly the size drawn: outlines are cached per outlined glyph and
+                // the regular/fallback faces packed into one shaped line were sharing 1:1 entries,
+                // so a face could outline at another face's size (advance ~4% too wide there)
+                let glyph = GlyphId(g.gid).with_scale_and_position(
+                    PxScale::from(px * gs * cs),
+                    point(if snap { gx.round() } else { gx }, gy),
+                );
+                if let Some(og) = face.outline_glyph(glyph) {
+                    blit_glyph(&og, data, pw, ph, color, alpha, gamma);
+                }
+                cx += g.adv * gs * cs + track_px;
+            }
+        }
+        let adv = (cx - x0) / (gs * cs);
+        return if local_on { adv / lr } else { adv };
+    }
+    let mut cx = x0;
+    let mut prev = None;
+    for c in s.chars() {
+        let id = font.glyph_id(c);
+        if let Some(p) = prev {
+            cx += sf.kern(p, id);
+        }
+        // snap glyph origin to a whole pixel: vertical stems stay crisp
+        let gx = if snap { cx.round() } else { cx };
+        let glyph = id.with_scale_and_position(PxScale::from(px * gs * cs), point(gx, baseline));
+        if let Some(og) = font.outline_glyph(glyph) {
+            blit_glyph(&og, data, pw, ph, color, alpha, gamma);
+        }
+        cx += sf.h_advance(id) + track_px;
+        prev = Some(id);
+    }
+    let adv = (cx - x0) / (gs * cs);
+    if local_on { adv / lr } else { adv }
+}
+
+pub fn text_centered(
+    pm: &mut Pixmap,
+    font: &FontVec,
+    px: f32,
+    cx: f32,
+    cy: f32,
+    color: [u8; 3],
+    alpha: f32,
+    s: &str,
+) {
+    let w = text_width(font, px, s);
+    draw_text(pm, font, px, cx - w / 2.0, cy, color, alpha, s);
+}
+
+pub fn rrect_path(x: f32, y: f32, w: f32, h: f32, r: f32) -> Option<Path> {
+    if w <= 0.5 || h <= 0.5 {
+        return None;
+    }
+    let r = r.max(0.0).min(w / 2.0).min(h / 2.0);
+    let k = 0.552_284_75 * r;
+    let mut pb = PathBuilder::new();
+    pb.move_to(x + r, y);
+    pb.line_to(x + w - r, y);
+    pb.cubic_to(x + w - r + k, y, x + w, y + r - k, x + w, y + r);
+    pb.line_to(x + w, y + h - r);
+    pb.cubic_to(x + w, y + h - r + k, x + w - r + k, y + h, x + w - r, y + h);
+    pb.line_to(x + r, y + h);
+    pb.cubic_to(x + r - k, y + h, x, y + h - r + k, x, y + h - r);
+    pb.line_to(x, y + r);
+    pb.cubic_to(x, y + r - k, x + r - k, y, x + r, y);
+    pb.close();
+    pb.finish()
+}
+
+pub fn fill_rrect(pm: &mut Pixmap, x: f32, y: f32, w: f32, h: f32, r: f32, color: Color) {
+    if let Some(p) = rrect_path(x, y, w, h, r) {
+        let mut paint = Paint::default();
+        paint.set_color(color);
+        paint.anti_alias = true;
+        pm.fill_path(&p, &paint, FillRule::Winding, tf(), None);
+    }
+}
+
+pub fn stroke_rrect(pm: &mut Pixmap, x: f32, y: f32, w: f32, h: f32, r: f32, lw: f32, color: Color) {
+    if let Some(p) = rrect_path(x, y, w, h, r) {
+        let mut paint = Paint::default();
+        paint.set_color(color);
+        paint.anti_alias = true;
+        let stroke = Stroke { width: lw, ..Stroke::default() };
+        pm.stroke_path(&p, &paint, &stroke, tf(), None);
+    }
+}
+
+pub fn fill_circle(pm: &mut Pixmap, cx: f32, cy: f32, r: f32, color: Color) {
+    fill_rrect(pm, cx - r, cy - r, r * 2.0, r * 2.0, r, color);
+}
+
+pub fn line(pm: &mut Pixmap, x1: f32, y1: f32, x2: f32, y2: f32, lw: f32, color: Color) {
+    let mut pb = PathBuilder::new();
+    pb.move_to(x1, y1);
+    pb.line_to(x2, y2);
+    if let Some(p) = pb.finish() {
+        let mut paint = Paint::default();
+        paint.set_color(color);
+        paint.anti_alias = true;
+        let stroke = Stroke { width: lw, line_cap: LineCap::Round, ..Stroke::default() };
+        pm.stroke_path(&p, &paint, &stroke, tf(), None);
+    }
+}
+
+/// Greedy word wrap. Last line is elided if text is cut by `max_lines`.
+pub fn wrap(font: &FontVec, px: f32, s: &str, max_w: f32, max_lines: usize) -> Vec<String> {
+    let mut lines: Vec<String> = Vec::new();
+    let mut cur = String::new();
+    let mut truncated = false;
+    'outer: for word in s.split_whitespace() {
+        // hard-split words wider than the box
+        let mut pieces: Vec<String> = Vec::new();
+        if text_width(font, px, word) > max_w {
+            let mut p = String::new();
+            for ch in word.chars() {
+                let mut t = p.clone();
+                t.push(ch);
+                if text_width(font, px, &t) > max_w && !p.is_empty() {
+                    pieces.push(std::mem::take(&mut p));
+                }
+                p.push(ch);
+            }
+            if !p.is_empty() {
+                pieces.push(p);
+            }
+        } else {
+            pieces.push(word.to_string());
+        }
+        for piece in pieces {
+            let cand = if cur.is_empty() { piece.clone() } else { format!("{cur} {piece}") };
+            if text_width(font, px, &cand) <= max_w {
+                cur = cand;
+            } else {
+                lines.push(std::mem::take(&mut cur));
+                if lines.len() >= max_lines {
+                    truncated = true;
+                    break 'outer;
+                }
+                cur = piece;
+            }
+        }
+    }
+    if !truncated && !cur.is_empty() {
+        lines.push(cur);
+        if lines.len() > max_lines {
+            lines.truncate(max_lines);
+            truncated = true;
+        }
+    }
+    if truncated {
+        if let Some(last) = lines.last_mut() {
+            let with = format!("{last}…");
+            *last = elide(font, px, &with, max_w);
+            if !last.ends_with('…') {
+                *last = elide(font, px, &format!("{last} …"), max_w);
+            }
+        }
+    }
+    lines
+}
+
+pub fn fill_rect(pm: &mut Pixmap, x: f32, y: f32, w: f32, h: f32, color: Color) {
+    if let Some(r) = Rect::from_xywh(x, y, w, h) {
+        let mut paint = Paint::default();
+        paint.set_color(color);
+        pm.fill_rect(r, &paint, tf(), None);
+    }
+}
+
+/// Simple bell glyph built from shapes. `s` = scale (1.0 ~ 14px tall).
+pub fn bell(pm: &mut Pixmap, cx: f32, cy: f32, s: f32, color: Color) {
+    fill_rrect(pm, cx - 4.5 * s, cy - 6.0 * s, 9.0 * s, 9.0 * s, 4.5 * s, color);
+    fill_rrect(pm, cx - 6.5 * s, cy + 1.0 * s, 13.0 * s, 3.0 * s, 1.5 * s, color);
+    fill_circle(pm, cx, cy + 6.5 * s, 1.8 * s, color);
+}
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The content scale and letter spacing are process globals: tests that draw or measure
+    /// shape against them, so they must not run in parallel with the parallel access above.
+    static RENDER_LOCK: Mutex<()> = Mutex::new(());
+
+    fn lock_render() -> std::sync::MutexGuard<'static, ()> {
+        RENDER_LOCK.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    fn primary() -> Option<FontVec> {
+        Fonts::load().ok().map(|f| f.regular)
+    }
+
+    fn ink(pm: &Pixmap) -> usize {
+        pm.data().chunks(4).filter(|p| p[3] > 0).count()
+    }
+
+    #[test]
+    fn latin_stays_on_the_fast_path() {
+        let _g = lock_render();
+        let Some(f) = primary() else { return };
+        assert!(!needs_shaping(&f, "Hello, world 123"));
+        assert!(!needs_shaping(&f, "café — déjà vu"));
+    }
+
+    #[test]
+    fn devanagari_falls_back_and_shapes() {
+        let _g = lock_render();
+        let Some(f) = primary() else { return };
+        if fb_cache().lock().unwrap().find('न').is_none() {
+            return; // no Devanagari font installed on this machine
+        }
+        assert!(needs_shaping(&f, "नमस्ते"));
+        let w = text_width(&f, 16.0, "नमस्ते");
+        assert!(w > 12.0, "width {w}");
+        // the ksha conjunct must come out as one glyph (no dotted circle / no tofu)
+        let runs = shaped_runs(&f, "क्ष", 16.0);
+        let n: usize = runs.iter().map(|r| r.glyphs.len()).sum();
+        assert_eq!(n, 1, "conjunct not shaped: {n} glyphs");
+        let mut pm = Pixmap::new(200, 40).unwrap();
+        let drawn = draw_text(&mut pm, &f, 16.0, 8.0, 20.0, [255, 255, 255], 1.0, "नमस्ते");
+        assert!((drawn - w).abs() < 1.0, "measure/draw disagree: {w} vs {drawn}");
+        assert!(ink(&pm) > 40, "almost no ink drawn");
+    }
+
+    #[test]
+    fn other_scripts_render() {
+        let _g = lock_render();
+        let Some(f) = primary() else { return };
+        for (text, probe) in [("こんにちは世界", 'こ'), ("تم کیسے ہو", 'ت'), ("שלום עולם", 'ש')] {
+            if fb_cache().lock().unwrap().find(probe).is_none() {
+                continue; // font not installed
+            }
+            assert!(needs_shaping(&f, text), "{text} should be shaped");
+            let w = text_width(&f, 16.0, text);
+            assert!(w > 20.0, "{text}: width {w}");
+            let mut pm = Pixmap::new(300, 40).unwrap();
+            draw_text(&mut pm, &f, 16.0, 4.0, 20.0, [255, 255, 255], 1.0, text);
+            assert!(ink(&pm) > 40, "{text}: almost no ink");
+        }
+    }
+}
