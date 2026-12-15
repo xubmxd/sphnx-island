@@ -864,23 +864,103 @@ pub fn fill_rect(pm: &mut Pixmap, x: f32, y: f32, w: f32, h: f32, color: Color) 
     }
 }
 
+/// Multiply `pm` by `mask` inside one rect only, exactly like `Pixmap::apply_mask` does over
+/// the whole surface. The island mask is zero outside the island shape, so only the shape's
+/// bounding box needs the (premultiplied) RGBA multiply; the rest of the surface is already
+/// zero before the content is drawn. This keeps the per-frame clip off the full 1000x680
+/// surface, which `Pixmap::apply_mask` walks even when only a 40 px pill is on screen.
+///
+/// `Pixmap::apply_mask` requires `mask` to be the same size as `pm`; same here.
+/// Zero every pixel outside `x0,y0..x1,y1` (surface px).
+///
+/// The clip mask used to be multiplied over the whole surface, which silently wiped anything
+/// drawn outside the island shape. Some content does spill there: while a tall panel collapses,
+/// its outgoing layout is still drawn at its own y offsets, beyond the shrinking island rect.
+/// With the mask restricted to the island's bbox that spill stays in the buffer and the
+/// compositor keeps it on screen (it stops being damaged once the pill is small). Since the
+/// bubbles and the tray are drawn *after* the mask, they are drawn after this and unaffected.
+pub fn clear_outside_rect(pm: &mut Pixmap, x0: f32, y0: f32, x1: f32, y1: f32) {
+    let (w, h) = (pm.width() as i32, pm.height() as i32);
+    if w <= 0 || h <= 0 {
+        return;
+    }
+    let rx0 = (x0.floor() as i32).clamp(0, w) as usize;
+    let rx1 = (x1.ceil() as i32).clamp(0, w) as usize;
+    let ry0 = (y0.floor() as i32).clamp(0, h);
+    let ry1 = (y1.ceil() as i32).clamp(0, h);
+    let stride = (w as usize) * 4;
+    let data = pm.data_mut();
+    if ry0 > 0 {
+        data[..(ry0 as usize) * stride].fill(0);
+    }
+    if ry1 < h {
+        data[(ry1 as usize) * stride..].fill(0);
+    }
+    for y in ry0..ry1 {
+        let row = (y as usize) * stride;
+        data[row..row + rx0 * 4].fill(0);
+        data[row + rx1 * 4..row + stride].fill(0);
+    }
+}
+
+pub fn apply_mask_rect(pm: &mut Pixmap, mask: &Mask, x0: f32, y0: f32, x1: f32, y1: f32) {
+    if mask.width() != pm.width() || mask.height() != pm.height() {
+        return;
+    }
+    let (pw, ph) = (pm.width() as i32, pm.height() as i32);
+    let (mw, mh) = (mask.width() as i32, mask.height() as i32);
+    let (ax0, ay0) = (x0.floor() as i32, y0.floor() as i32);
+    let (ax1, ay1) = (x1.ceil() as i32 + 1, y1.ceil() as i32 + 1);
+    let (rx0, ry0) = (ax0.max(0), ay0.max(0));
+    let (rx1, ry1) = (ax1.min(pw).min(mw), ay1.min(ph).min(mh));
+    if rx1 <= rx0 || ry1 <= ry0 {
+        return;
+    }
+    let stride = pw as usize;
+    let data = pm.data_mut();
+    let mdata = mask.data();
+    for y in ry0..ry1 {
+        let row = y as usize * stride;
+        let mrow = y as usize * mask.width() as usize;
+        let start = (row + rx0 as usize) * 4;
+        let end = (row + rx1 as usize) * 4;
+        let mstart = mrow + rx0 as usize;
+        let mrow_bytes = &mdata[mstart..mrow + rx1 as usize];
+        let pixels = &mut data[start..end];
+        for (px, &m) in pixels.chunks_exact_mut(4).zip(mrow_bytes) {
+            if m == 0 {
+                px.copy_from_slice(&[0, 0, 0, 0]);
+            } else if m != 255 {
+                let a = m as u32;
+                px[0] = ((px[0] as u32 * a + 127) / 255) as u8;
+                px[1] = ((px[1] as u32 * a + 127) / 255) as u8;
+                px[2] = ((px[2] as u32 * a + 127) / 255) as u8;
+                px[3] = ((px[3] as u32 * a + 127) / 255) as u8;
+            }
+        }
+    }
+}
+
 /// Simple bell glyph built from shapes. `s` = scale (1.0 ~ 14px tall).
 pub fn bell(pm: &mut Pixmap, cx: f32, cy: f32, s: f32, color: Color) {
     fill_rrect(pm, cx - 4.5 * s, cy - 6.0 * s, 9.0 * s, 9.0 * s, 4.5 * s, color);
     fill_rrect(pm, cx - 6.5 * s, cy + 1.0 * s, 13.0 * s, 3.0 * s, 1.5 * s, color);
     fill_circle(pm, cx, cy + 6.5 * s, 1.8 * s, color);
 }
+
+/// Serializes every test that draws or measures text. The content scale and letter spacing are
+/// process globals, and ab_glyph caches outlines per `(glyph id, scale, position)` for every
+/// face at once, so two tests rasterizing at 1:1 in parallel can hand one face another face's
+/// outline (`devanagari_falls_back_and_shapes` then measured 28.9 px and drew 25.9 px).
+#[cfg(test)]
+pub(crate) fn lock_render() -> std::sync::MutexGuard<'static, ()> {
+    static RENDER_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    RENDER_LOCK.lock().unwrap_or_else(|e| e.into_inner())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    /// The content scale and letter spacing are process globals: tests that draw or measure
-    /// shape against them, so they must not run in parallel with the parallel access above.
-    static RENDER_LOCK: Mutex<()> = Mutex::new(());
-
-    fn lock_render() -> std::sync::MutexGuard<'static, ()> {
-        RENDER_LOCK.lock().unwrap_or_else(|e| e.into_inner())
-    }
 
     fn primary() -> Option<FontVec> {
         Fonts::load().ok().map(|f| f.regular)
@@ -888,6 +968,65 @@ mod tests {
 
     fn ink(pm: &Pixmap) -> usize {
         pm.data().chunks(4).filter(|p| p[3] > 0).count()
+    }
+
+    /// `apply_mask_rect` must be exactly `Pixmap::apply_mask` inside the island bbox (the only
+    /// place content is drawn before the clip) and leave the rest of the buffer alone.
+    #[test]
+    fn rect_mask_matches_the_full_surface_mask() {
+        let _g = lock_render();
+        let (w, h) = (80u32, 60u32);
+        let mut base = Pixmap::new(w, h).unwrap();
+        for (i, px) in base.data_mut().chunks_exact_mut(4).enumerate() {
+            let v = (i % 200) as u8;
+            px.copy_from_slice(&[v, v / 2, v / 3, 255]);
+        }
+        let mut mask = Mask::new(w, h).unwrap();
+        if let Some(p) = rrect_path(20.0, 10.0, 30.0, 25.0, 8.0) {
+            mask.fill_path(&p, FillRule::Winding, true, Transform::identity());
+        }
+
+        let mut full = base.clone();
+        full.apply_mask(&mask);
+        let mut rect = base.clone();
+        apply_mask_rect(&mut rect, &mask, 20.0, 10.0, 50.0, 35.0);
+
+        for y in 0..h {
+            for x in 0..w {
+                let i = ((y * w + x) * 4) as usize;
+                // the helper rounds its box out by one pixel (ceil + 1)
+                if (20..51).contains(&x) && (10..36).contains(&y) {
+                    // the pipeline's fixed point rounding may differ by one step on AA edges
+                    for k in 0..4 {
+                        let (a, b) = (rect.data()[i + k] as i32, full.data()[i + k] as i32);
+                        assert!((a - b).abs() <= 1, "{x},{y}[{k}]: {a} vs {b}");
+                    }
+                } else {
+                    assert_eq!(&rect.data()[i..i + 4], &base.data()[i..i + 4], "{x},{y} changed");
+                }
+            }
+        }
+    }
+
+    /// Content that spills outside the island rect (an outgoing tall panel while the pill
+    /// collapses) must be wiped, or the compositor keeps it on screen after the damage stops.
+    #[test]
+    fn clear_outside_rect_keeps_only_the_island_box() {
+        let mut pm = Pixmap::new(64, 40).unwrap();
+        pm.data_mut().fill(200);
+        clear_outside_rect(&mut pm, 16.0, 8.0, 48.0, 24.0);
+        let d = pm.data();
+        for y in 0..40usize {
+            for x in 0..64usize {
+                let i = (y * 64 + x) * 4;
+                let inside = (16..48).contains(&x) && (8..24).contains(&y);
+                if inside {
+                    assert_eq!(d[i], 200, "{x},{y} inside the box was cleared");
+                } else {
+                    assert_eq!(d[i], 0, "{x},{y} outside the box kept its pixels");
+                }
+            }
+        }
     }
 
     #[test]

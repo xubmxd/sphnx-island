@@ -17,6 +17,8 @@ pub struct PlayerState {
     pub title: String,
     pub artist: String,
     pub art_url: String,
+    /// `mpris:trackid` (an object path): `SetPosition` needs it to identify the track.
+    pub track_id: String,
     pub length_us: i64,
     pub position_us: i64,
     pub can_seek: bool,
@@ -35,8 +37,13 @@ pub enum Cmd {
     PlayPause,
     Next,
     Prev,
-    /// relative seek in microseconds
-    Seek(i64),
+    /// Absolute seek to track `track` at `pos_us`, with `rel` (microseconds from the current
+    /// position) as the fallback for players without `SetPosition`.
+    ///
+    /// The absolute call is what makes a click on the timeline land on the requested timestamp:
+    /// Chromium/Electron players clamp a relative `Seek` to +/-5 s and ignore the offset, so a
+    /// drag across a 2 h video only nudged the playhead by five seconds.
+    SeekTo { track: String, pos_us: i64, rel: i64 },
     /// a player property changed: re-poll now instead of waiting for the next tick
     Refresh,
 }
@@ -144,6 +151,13 @@ fn parse(bus: &str, mut p: HashMap<String, OwnedValue>) -> Option<PlayerState> {
         .and_then(|v| String::try_from(v).ok())
         .unwrap_or_default();
     let length_us = md.remove("mpris:length").and_then(as_i64).unwrap_or(0);
+    // `mpris:trackid` is a D-Bus object path (`o`), not a string: `String::try_from` on it fails
+    // with "incorrect type" and `SetPosition` would then never be used.
+    let track_id = md
+        .remove("mpris:trackid")
+        .and_then(|v| zbus::zvariant::OwnedObjectPath::try_from(v).ok())
+        .map(|p| p.to_string())
+        .unwrap_or_default();
     let position_us = p.remove("Position").and_then(as_i64).unwrap_or(0);
     Some(PlayerState {
         bus: bus.to_string(),
@@ -151,6 +165,7 @@ fn parse(bus: &str, mut p: HashMap<String, OwnedValue>) -> Option<PlayerState> {
         title: crate::notif::clean(&title),
         artist: crate::notif::clean(&artist),
         art_url,
+        track_id,
         length_us,
         position_us,
         can_seek: as_bool(p.remove("CanSeek")),
@@ -189,14 +204,38 @@ fn poll(conn: &Connection) -> Option<PlayerState> {
 }
 
 fn send_cmd(conn: &Connection, bus: &str, cmd: &Cmd) {
-    let _ = match cmd {
-        Cmd::PlayPause => conn.call_method(Some(bus), PLAYER_PATH, Some(PLAYER_IFACE), "PlayPause", &()),
-        Cmd::Next => conn.call_method(Some(bus), PLAYER_PATH, Some(PLAYER_IFACE), "Next", &()),
-        Cmd::Prev => conn.call_method(Some(bus), PLAYER_PATH, Some(PLAYER_IFACE), "Previous", &()),
-        Cmd::Seek(off) => conn.call_method(Some(bus), PLAYER_PATH, Some(PLAYER_IFACE), "Seek", &(*off,)),
+    let call = |method: &str| conn.call_method(Some(bus), PLAYER_PATH, Some(PLAYER_IFACE), method, &());
+    match cmd {
+        Cmd::PlayPause => {
+            let _ = call("PlayPause");
+        }
+        Cmd::Next => {
+            let _ = call("Next");
+        }
+        Cmd::Prev => {
+            let _ = call("Previous");
+        }
+        Cmd::SeekTo { track, pos_us, rel } => {
+            // absolute first: relative offsets are clamped (Chromium: +/-5 s, offset ignored)
+            let abs = zbus::zvariant::ObjectPath::try_from(track.as_str())
+                .ok()
+                .map(|p| conn.call_method(Some(bus), PLAYER_PATH, Some(PLAYER_IFACE), "SetPosition", &(p, *pos_us)));
+            match abs {
+                Some(Ok(_)) => {}
+                abs => {
+                    if let Some(Err(e)) = abs {
+                        crate::ipc_log(&format!("seek: SetPosition rejected ({e}), using Seek"));
+                    }
+                    let r = conn.call_method(Some(bus), PLAYER_PATH, Some(PLAYER_IFACE), "Seek", &(*rel,));
+                    if let Err(e) = r {
+                        crate::ipc_log(&format!("seek: player refused the seek: {e}"));
+                    }
+                }
+            }
+        }
         // never forwarded: the poll thread handles it before reaching this point
-        Cmd::Refresh => return,
-    };
+        Cmd::Refresh => {}
+    }
 }
 
 pub fn spawn(tx: Sender<MprisMsg>, rx: Receiver<Cmd>, cmd_tx: std::sync::mpsc::Sender<Cmd>) {

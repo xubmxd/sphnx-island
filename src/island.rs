@@ -38,6 +38,7 @@ pub enum St {
     NotificationExpanded,
     MusicCompact,
     MusicExpanded,
+    Visualizer,
     Lyrics,
     OmniExpanded,
     Osd,
@@ -63,6 +64,7 @@ pub enum Sel {
     Clock,
     Omni,
     Music,
+    Visualizer,
     Lyrics,
     Timer,
 }
@@ -79,6 +81,7 @@ impl St {
             St::NotificationExpanded => "notification-expanded",
             St::MusicCompact => "music-compact",
             St::MusicExpanded => "music-expanded",
+            St::Visualizer => "visualizer",
             St::Lyrics => "lyrics",
             St::OmniExpanded => "omni-expanded",
             St::Osd => "osd",
@@ -203,6 +206,9 @@ pub struct Ctx<'a> {
     pub music: Option<&'a PlayerState>,
     pub art: Option<&'a Pixmap>,
     pub pos_s: f64,
+    /// 0..1 playhead while the timeline is being scrubbed (QML `progressTrack.dragging`):
+    /// the fill follows the finger and a 12 px handle is drawn.
+    pub seek_preview: Option<f32>,
     pub vis_phase: f32,
     pub osd_kind: OsdKind,
     pub osd_value: f32,
@@ -219,6 +225,8 @@ pub struct Ctx<'a> {
     pub vol: f32,
     pub cal: &'a CalModel,
     pub lyrics: &'a Lyrics,
+    /// latest cava bar heights for the visualizer pill
+    pub vis: &'a crate::vis::Vis,
     pub tray: &'a TrayModel,
     pub tray_hover: Option<usize>,
     pub agent: &'a crate::agent::AgentModel,
@@ -235,6 +243,7 @@ pub struct Island {
     pub has_timer: bool,
     en_omni: bool,
     en_music: bool,
+    en_vis: bool,
     en_timer: bool,
     w: Tween,
     h: Tween,
@@ -346,7 +355,7 @@ fn z_rank(st: St) -> u8 {
         St::WorkspaceOsd => 3,
         St::NotificationPill => 4,
         St::Notifications | St::NotificationExpanded => 5,
-        St::MusicCompact | St::MusicExpanded => 6,
+        St::MusicCompact | St::MusicExpanded | St::Visualizer => 6,
         St::Lyrics => 7,
         St::Omni | St::OmniCalendar => 8,
         St::OmniExpanded => 9,
@@ -381,6 +390,7 @@ impl Island {
             has_timer: false,
             en_omni: true,
             en_music: true,
+            en_vis: true,
             en_timer: true,
             w: Tween::new(120.0, MORPH, out_quint),
             h: Tween::new(40.0, MORPH, out_quint),
@@ -456,9 +466,10 @@ impl Island {
         }
     }
 
-    pub fn set_enabled(&mut self, omni: bool, music: bool, timer: bool) {
+    pub fn set_enabled(&mut self, omni: bool, music: bool, visualizer: bool, timer: bool) {
         self.en_omni = omni;
         self.en_music = music;
+        self.en_vis = visualizer;
         self.en_timer = timer;
     }
 
@@ -482,6 +493,13 @@ impl Island {
             Sel::Lyrics => {
                 if self.has_track && self.has_lyrics {
                     St::Lyrics
+                } else {
+                    St::Idle
+                }
+            }
+            Sel::Visualizer => {
+                if self.has_track && self.en_vis {
+                    St::Visualizer
                 } else {
                     St::Idle
                 }
@@ -565,6 +583,9 @@ impl Island {
         }
         if self.has_track && self.en_music {
             order.push(Sel::Music);
+        }
+        if self.has_track && self.en_vis {
+            order.push(Sel::Visualizer);
         }
         if self.has_track && self.has_lyrics {
             order.push(Sel::Lyrics);
@@ -715,6 +736,10 @@ impl Island {
                 // 14 pad + 24 art + 16 gap + text + 16 gap + 32 visualizer + 14 pad
                 let tw = ui::width(cx.fonts, &ui::LYRIC, &cx.lyrics.line);
                 ((116.0 + tw + 8.0).clamp(220.0, 1000.0), 40.0, 20.0)
+            }
+            St::Visualizer => {
+                // 16 pad + 18 bars, 5 px wide with 4 px gaps + 16 pad
+                (VIS_PILL_W, 44.0, 22.0)
             }
             St::OmniCalendar => {
                 let mut w = 24.0 + cal_ui::CAL_W;
@@ -1062,7 +1087,14 @@ impl Island {
         if let Some(p) = rrect_path(ax, ay, aw, ah, r) {
             self.mask.fill_path(&p, FillRule::Winding, true, tf());
         }
-        pm.apply_mask(&self.mask);
+        // only the island's bbox needs the mask multiply: nothing is drawn outside it before
+        // this point (the bubbles and tray are drawn after, unclipped). Both helpers work in
+        // pixmap (device) pixels, so the logical rect goes through gscale().
+        let gs = gscale();
+        apply_mask_rect(pm, &self.mask, ax * gs, ay * gs, (ax + aw) * gs, (ay + ah) * gs);
+        // the mask used to cover the whole surface and wipe anything drawn outside the island
+        // (an outgoing tall panel keeps drawing at its own y offsets while the pill collapses)
+        clear_outside_rect(pm, ax * gs, ay * gs, (ax + aw) * gs, (ay + ah) * gs);
 
         // agent bubble: right edge of the island, outside the clip (never scaled)
         self.agent_bubble = None;
@@ -1218,6 +1250,7 @@ impl Island {
             ),
             St::GifPicker => gif_ui::draw(pm, cx, x, y, w, h, a, self.gif_scale.value(), self.gif_hover.value(), hits),
             St::MusicCompact => self.draw_music_compact(pm, cx, x, y, w, a, hits),
+            St::Visualizer => self.draw_visualizer_pill(pm, cx, x, y, w, h, a, hits),
             St::Lyrics => self.draw_lyrics(pm, cx, x, y, w, a, hits),
             St::Notifications => self.draw_center(pm, cx, x, y, h, a, hits),
             St::AgentChat => {
@@ -1333,6 +1366,31 @@ impl Island {
         hits.push(Hit { x: ix, y: iy, w: iw, h: 40.0, act: Act::MediaToggle });
     }
 
+    /// Music visualizer pill: nothing but cava's bar heights. Each bar is one FFT band of the
+    /// audio actually playing on the default sink (`vis.rs`), so this is a real spectrum, not a
+    /// decoration; silence reads as a row of dots instead of hiding the pill.
+    fn draw_visualizer_pill(&self, pm: &mut Pixmap, cx: &Ctx, ix: f32, iy: f32, iw: f32, ih: f32, a: f32, hits: &mut Vec<Hit>) {
+        let th = cx.theme;
+        let cy = iy + ih / 2.0;
+        let x0 = ix + VIS_PAD;
+        // 8 px top/bottom margin at the settled 44 px height. While the pill morphs, the band
+        // shrinks with it and the bars are skipped once it is too short for a 3 px dot: a bar
+        // painted past the island box would survive, since the clip only covers that box.
+        let band = ih - 16.0;
+        let span = (crate::vis::BARS - 1) as f32 * (VIS_BAR_W + VIS_BAR_GAP) + VIS_BAR_W;
+        if band >= 4.0 && x0 + span <= ix + iw {
+            for (i, v) in cx.vis.bars.iter().enumerate() {
+                let f = *v as f32 / crate::vis::MAX as f32;
+                let bhh = 3.0 + (band - 3.0) * f;
+                let x = x0 + i as f32 * (VIS_BAR_W + VIS_BAR_GAP);
+                // silence still reads as a floor of dots instead of an empty pill
+                let col = if *v == 0 { rgba(th.c[8], 0.75 * a) } else { rgba(th.c[5], a) };
+                fill_rrect(pm, x, cy - bhh / 2.0, VIS_BAR_W, bhh, VIS_BAR_W / 2.0, col);
+            }
+        }
+        hits.push(Hit { x: ix, y: iy, w: iw, h: ih, act: Act::MediaToggle });
+    }
+
     fn draw_player(&self, pm: &mut Pixmap, cx: &Ctx, ix: f32, iy: f32, iw: f32, a: f32, hits: &mut Vec<Hit>) {
         let Some(m) = cx.music else { return };
         let th = cx.theme;
@@ -1364,9 +1422,16 @@ impl Island {
         let bx = x0 + tsw + 12.0;
         let bw = (w - tsw - tew - 24.0).max(10.0);
         fill_rrect(pm, bx, py - 3.0, bw, 6.0, 3.0, rgba(th.c[8], 0.2 * a));
-        let frac = if len_s > 0.0 { (pos_s / len_s).clamp(0.0, 1.0) as f32 } else { 0.0 };
+        let live = if len_s > 0.0 { (pos_s / len_s).clamp(0.0, 1.0) as f32 } else { 0.0 };
+        // while scrubbing the fill follows the finger instead of the playback position
+        let frac = cx.seek_preview.unwrap_or(live).clamp(0.0, 1.0);
         fill_rrect(pm, bx, py - 3.0, (bw * frac).max(if frac > 0.0 { 6.0 } else { 0.0 }), 6.0, 3.0, rgba(th.c[4], a));
+        if cx.seek_preview.is_some() {
+            // 12 px scrub handle, only while dragging (QML `progressTrack.dragging`)
+            fill_circle(pm, bx + bw * frac, py, 6.0, rgba(th.c[4], a));
+        }
         if m.can_seek && len_s > 0.0 {
+            // the hit rect is the track itself, taller than the 6 px bar so it is easy to grab
             hits.push(Hit { x: bx, y: py - 12.0, w: bw, h: 24.0, act: Act::SeekBar });
         }
 
@@ -2424,6 +2489,14 @@ fn draw_visualizer(
     }
 }
 
+/// Visualizer pill spectrum: `crate::vis::BARS` bars, 5 px wide with 4 px gaps, 16 px side padding.
+const VIS_BAR_W: f32 = 5.0;
+const VIS_BAR_GAP: f32 = 4.0;
+const VIS_PAD: f32 = 16.0;
+const VIS_PILL_W: f32 = 2.0 * VIS_PAD
+    + crate::vis::BARS as f32 * VIS_BAR_W
+    + (crate::vis::BARS - 1) as f32 * VIS_BAR_GAP;
+
 #[derive(Clone, Copy)]
 enum Ctl {
     Prev,
@@ -2474,19 +2547,60 @@ fn ctl_icon(pm: &mut Pixmap, kind: Ctl, cx: f32, cy: f32, sc: f32, c: Color) {
     }
 }
 
+/// Opaque pattern fill for the album art: the fade lives in the pixmap's alpha
+/// (see `draw_art`), never in `Pattern`'s opacity.
+fn art_paint<'a>(src: PixmapRef<'a>, x: f32, y: f32, s: f32) -> Paint<'a> {
+    let mut paint = Paint::default();
+    paint.shader = Pattern::new(
+        src,
+        SpreadMode::Pad,
+        FilterQuality::Bilinear,
+        1.0,
+        Transform::from_translate(x, y).pre_scale(s, s),
+    );
+    paint.anti_alias = true;
+    paint
+}
+
+thread_local! {
+    /// Reused buffer for the faded album art (one per thread, never two arts at once).
+    static FADED_ART: std::cell::RefCell<Option<Pixmap>> = const { std::cell::RefCell::new(None) };
+}
+
+/// tiny-skia applies a `Pattern`'s opacity to fully covered pixels only: the
+/// anti-aliased edge of the shape is painted as if it were opaque, so fading the
+/// album art with pattern opacity left a bright 1 px outline of the thumbnail
+/// (most visible while the expanded player collapses). Fading the pixmap's own
+/// premultiplied pixels and drawing the pattern at full opacity has no such edge.
 fn draw_art(pm: &mut Pixmap, art: Option<&Pixmap>, x: f32, y: f32, size: f32, radius: f32, a: f32, subtle: [u8; 3]) {
     if let (Some(art), Some(path)) = (art, rrect_path(x, y, size, size, radius)) {
         let s = size / art.width() as f32;
-        let mut paint = Paint::default();
-        paint.shader = Pattern::new(
-            art.as_ref(),
-            SpreadMode::Pad,
-            FilterQuality::Bilinear,
-            a,
-            Transform::from_translate(x, y).pre_scale(s, s),
-        );
-        paint.anti_alias = true;
-        pm.fill_path(&path, &paint, FillRule::Winding, tf(), None);
+        if a >= 0.999 {
+            let paint = art_paint(art.as_ref(), x, y, s);
+            pm.fill_path(&path, &paint, FillRule::Winding, tf(), None);
+        } else {
+            FADED_ART.with(|cell| {
+                let mut slot = cell.borrow_mut();
+                let fits = slot
+                    .as_ref()
+                    .is_some_and(|p| p.width() == art.width() && p.height() == art.height());
+                if !fits {
+                    *slot = Pixmap::new(art.width(), art.height());
+                }
+                let Some(faded) = slot.as_mut() else { return };
+                let k = (a.clamp(0.0, 1.0) * 255.0 + 0.5) as u32;
+                if k == 0 {
+                    return; // fully transparent: drawing it would only hurt (the AA edge bug)
+                }
+                for (dst, src) in faded.data_mut().chunks_exact_mut(4).zip(art.data().chunks_exact(4)) {
+                    for c in 0..4 {
+                        dst[c] = ((src[c] as u32 * k + 127) / 255) as u8;
+                    }
+                }
+                let paint = art_paint(faded.as_ref(), x, y, s);
+                pm.fill_path(&path, &paint, FillRule::Winding, tf(), None);
+            });
+        }
         return;
     }
     fill_rrect(pm, x, y, size, size, radius.max(size * 0.2), rgba([255, 255, 255], 0.06 * a));
@@ -2718,7 +2832,7 @@ mod tests {
         let mut isl = Island::new();
         isl.has_track = true;
         isl.has_timer = true;
-        isl.set_enabled(false, true, false);
+        isl.set_enabled(false, true, true, false);
         isl.sel = Sel::Clock;
         let mut seen = Vec::new();
         for _ in 0..8 {
@@ -2734,5 +2848,326 @@ mod tests {
         isl.cycle(1, &n);
         assert_eq!(isl.sel, Sel::Music);
         assert_eq!(isl.resting(), St::MusicCompact);
+    }
+
+    #[test]
+    fn visualizer_island_is_optional_and_needs_a_track() {
+        let n = timeinfo::now();
+        let mut isl = Island::new();
+        isl.has_track = true;
+        let mut seen = Vec::new();
+        for _ in 0..8 {
+            isl.cycle(1, &n);
+            seen.push(isl.sel);
+        }
+        assert!(seen.contains(&Sel::Visualizer));
+        isl.sel = Sel::Visualizer;
+        assert_eq!(isl.resting(), St::Visualizer);
+
+        // the settings toggle removes it from the rotation and it never rests on the pill
+        isl.set_enabled(true, true, false, true);
+        isl.cycle(1, &n);
+        assert_ne!(isl.sel, Sel::Visualizer);
+        isl.sel = Sel::Visualizer;
+        assert_eq!(isl.resting(), St::Idle);
+
+        // re-enabled but without a track it still cannot be shown
+        isl.set_enabled(true, true, true, true);
+        isl.has_track = false;
+        isl.sel = Sel::Visualizer;
+        assert_eq!(isl.resting(), St::Idle);
+    }
+
+    /// The pill is laid out in the animating island rect, so during the 400 ms morph it is only a
+    /// few px wide. Every size on the way up must draw without panicking (the text is elided
+    /// against whatever space the right-anchored spectrum leaves).
+    #[test]
+    fn visualizer_pill_draws_while_the_island_morphs() {
+        // renders: text measurement uses process-wide globals shared with the gfx tests
+        let _g = crate::gfx::lock_render();
+        let fonts = crate::gfx::Fonts::load().expect("fonts");
+        let theme = Theme::new();
+        let cfg = crate::config::get();
+        let launcher = crate::apps::Launcher::new();
+        let wall = crate::wallpaper::Wallpaper::new();
+        let gif = crate::gifpicker::GifPicker::new();
+        let timer = crate::timer::TimerModel::new();
+        let dash = crate::dash::Dash::new();
+        let cal = crate::cal::CalModel::new();
+        let lyrics = crate::lyrics::Lyrics::new();
+        let tray = crate::tray::TrayModel::new();
+        let input = crate::editor::Editor::new();
+        let agent = crate::agent::AgentModel::new();
+        let now = crate::timeinfo::now();
+        let ws_ids: Vec<i32> = Vec::new();
+        let vis = crate::vis::Vis::new();
+        let music = PlayerState {
+            bus: "org.mpris.MediaPlayer2.test".into(),
+            playing: true,
+            title: "Midnight City".into(),
+            artist: "M83".into(),
+            art_url: String::new(),
+            track_id: "/org/mpris/MediaPlayer2/test/Track1".into(),
+            length_us: 240_000_000,
+            position_us: 60_000_000,
+            can_seek: true,
+            can_prev: true,
+            can_next: true,
+            can_control: true,
+        };
+        let cx = Ctx {
+            fonts: &fonts,
+            theme: &theme,
+            cfg: &cfg,
+            ws_ids: &ws_ids,
+            ws_active: 0,
+            ws_name: "1",
+            now,
+            batt: None,
+            notifs: &[],
+            latest: None,
+            music: Some(&music),
+            art: None,
+            pos_s: 60.0,
+            seek_preview: None,
+            vis_phase: 3.7,
+            vis: &vis,
+            osd_kind: OsdKind::Volume,
+            osd_value: 0.5,
+            muted: false,
+            power_idx: 0,
+            power_armed: None,
+            launcher: &launcher,
+            wall: &wall,
+            gif: &gif,
+            timer: &timer,
+            timer_rem: 0,
+            dash: &dash,
+            bright: 0.5,
+            vol: 0.5,
+            cal: &cal,
+            lyrics: &lyrics,
+            tray: &tray,
+            tray_hover: None,
+            agent: &agent,
+            agent_input: &input,
+            agent_caret: false,
+            hover: None,
+        };
+        let mut pm = Pixmap::new(SURF_W, SURF_H).unwrap();
+        let mut isl = Island::new();
+        isl.has_track = true;
+        isl.sel = Sel::Visualizer;
+        isl.state = St::Visualizer;
+        isl.prev_state = St::Visualizer;
+        isl.trans = MORPH;
+        isl.vis_mix.jump(1.0);
+        for w in [20.0, 60.0, 95.0, 140.0, 200.0, 260.0, 320.0, 353.0] {
+            for h in [4.0, 20.0, 40.0, 44.0] {
+                isl.w.jump(w);
+                isl.h.jump(h);
+                isl.r.jump((h / 2.0).min(22.0));
+                let hits = isl.render(&mut pm, &cx);
+                assert!(hits.iter().any(|x| x.act == Act::MediaToggle));
+            }
+        }
+    }
+
+    /// The pill is drawn in the animating rect and the renderer clips only to that rect, so a bar
+    /// taller or wider than the pill at that frame would be committed. This mirrors the geometry
+    /// of `draw_visualizer_pill` across the whole 400 ms morph (44 px settles the layout): every
+    /// bar must sit inside the 8 px band, and a pill too small for one must draw none.
+    #[test]
+    fn visualizer_bars_stay_inside_the_pill() {
+        let bar_span = (crate::vis::BARS - 1) as f32 * (VIS_BAR_W + VIS_BAR_GAP) + VIS_BAR_W;
+        let mut drew = 0;
+        let mut heights = Vec::new();
+        // 4 px is the smallest the island gets; 44 px is its settled pill height
+        for ih in [4.0, 6.0, 10.0, 13.0, 16.0, 19.0, 20.0, 24.0, 30.0, 36.0, 40.0, 44.0] {
+            for iw in [VIS_PILL_W, VIS_PILL_W + 10.0, VIS_PILL_W + 60.0, VIS_PILL_W + 180.0] {
+                let band = ih - 16.0;
+                // same gate as the draw code
+                if band < 4.0 || VIS_PAD + bar_span > iw {
+                    continue;
+                }
+                drew += 1;
+                let cy = ih / 2.0;
+                for v in [0u8, 1, crate::vis::MAX] {
+                    let f = v as f32 / crate::vis::MAX as f32;
+                    let bhh = 3.0 + (band - 3.0) * f;
+                    assert!(bhh <= band, "h={ih}: bar {bhh} taller than the band {band}");
+                    assert!(
+                        cy - bhh / 2.0 >= 8.0 - 1e-6 && cy + bhh / 2.0 <= ih - 8.0 + 1e-6,
+                        "h={ih} v={v}: bar leaves the 8 px margin"
+                    );
+                    heights.push(bhh);
+                }
+                // the last bar's right edge stays inside the pill
+                let right = VIS_PAD + (crate::vis::BARS - 1) as f32 * (VIS_BAR_W + VIS_BAR_GAP) + VIS_BAR_W;
+                assert!(right <= iw, "w={iw}: bars run {right} px wide");
+            }
+        }
+        assert!(drew > 0 && !heights.is_empty());
+    }
+
+    /// The timeline maps a press/drag x to a fraction of the track. The press captures the bar's
+    /// `(x, w)` and the release reuses it, so the bar's geometry must not move while scrubbing:
+    /// a label that changed width mid-drag would shift every later update of the same drag.
+    #[test]
+    fn timeline_scrub_keeps_the_bar_geometry() {
+        // rasterizes Latin text at 1:1, like every other renderer: serialize with the gfx tests
+        let _g = crate::gfx::lock_render();
+
+        struct Fixture {
+            fonts: crate::gfx::Fonts,
+            theme: Theme,
+            cfg: crate::config::Config,
+            launcher: crate::apps::Launcher,
+            wall: crate::wallpaper::Wallpaper,
+            gif: crate::gifpicker::GifPicker,
+            timer: crate::timer::TimerModel,
+            dash: crate::dash::Dash,
+            cal: crate::cal::CalModel,
+            lyrics: crate::lyrics::Lyrics,
+            tray: crate::tray::TrayModel,
+            input: crate::editor::Editor,
+            agent: crate::agent::AgentModel,
+            vis: crate::vis::Vis,
+            music: PlayerState,
+            ws_ids: Vec<i32>,
+            now: Now,
+        }
+        impl Fixture {
+            fn new() -> Self {
+                Fixture {
+                    fonts: crate::gfx::Fonts::load().expect("fonts"),
+                    theme: Theme::new(),
+                    cfg: crate::config::get(),
+                    launcher: crate::apps::Launcher::new(),
+                    wall: crate::wallpaper::Wallpaper::new(),
+                    gif: crate::gifpicker::GifPicker::new(),
+                    timer: crate::timer::TimerModel::new(),
+                    dash: crate::dash::Dash::new(),
+                    cal: crate::cal::CalModel::new(),
+                    lyrics: crate::lyrics::Lyrics::new(),
+                    tray: crate::tray::TrayModel::new(),
+                    input: crate::editor::Editor::new(),
+                    agent: crate::agent::AgentModel::new(),
+                    vis: crate::vis::Vis::new(),
+                    music: PlayerState {
+                        bus: "org.mpris.MediaPlayer2.test".into(),
+                        playing: true,
+                        title: "Midnight City".into(),
+                        artist: "M83".into(),
+                        art_url: String::new(),
+                        track_id: "/org/mpris/MediaPlayer2/test/Track1".into(),
+                        length_us: 240_000_000,
+                        position_us: 60_000_000,
+                        can_seek: true,
+                        can_prev: true,
+                        can_next: true,
+                        can_control: true,
+                    },
+                    ws_ids: Vec::new(),
+                    now: crate::timeinfo::now(),
+                }
+            }
+
+            fn ctx(&self, pos_s: f64, seek_preview: Option<f32>) -> Ctx<'_> {
+                Ctx {
+                    fonts: &self.fonts,
+                    theme: &self.theme,
+                    cfg: &self.cfg,
+                    ws_ids: &self.ws_ids,
+                    ws_active: 0,
+                    ws_name: "1",
+                    now: self.now,
+                    batt: None,
+                    notifs: &[],
+                    latest: None,
+                    music: Some(&self.music),
+                    art: None,
+                    pos_s,
+                    seek_preview,
+                    vis_phase: 3.7,
+                    vis: &self.vis,
+                    osd_kind: OsdKind::Volume,
+                    osd_value: 0.5,
+                    muted: false,
+                    power_idx: 0,
+                    power_armed: None,
+                    launcher: &self.launcher,
+                    wall: &self.wall,
+                    gif: &self.gif,
+                    timer: &self.timer,
+                    timer_rem: 0,
+                    dash: &self.dash,
+                    bright: 0.5,
+                    vol: 0.5,
+                    cal: &self.cal,
+                    lyrics: &self.lyrics,
+                    tray: &self.tray,
+                    tray_hover: None,
+                    agent: &self.agent,
+                    agent_input: &self.input,
+                    agent_caret: false,
+                    hover: None,
+                }
+            }
+        }
+
+        let fx = Fixture::new();
+        let mut pm = Pixmap::new(SURF_W, SURF_H).unwrap();
+        let mut isl = Island::new();
+        isl.has_track = true;
+        isl.state = St::MusicExpanded;
+        isl.prev_state = St::MusicExpanded;
+        isl.trans = MORPH;
+        isl.w.jump(410.0);
+        isl.h.jump(165.0);
+        isl.r.jump(32.0);
+
+        let (ix, iy, iw, ih) = isl.rect();
+        let settled = isl.render(&mut pm, &fx.ctx(60.0, None));
+        let bar = settled
+            .iter()
+            .find(|h| h.act == Act::SeekBar)
+            .copied()
+            .expect("seekable track must expose the timeline hit");
+        assert!(bar.w > 20.0 && bar.h >= 20.0, "{bar:?}");
+        // the hit sits inside the island so the press can reach it at all
+        assert!(bar.x >= ix && bar.x + bar.w <= ix + iw, "hit {bar:?} outside the island");
+        assert!(bar.y >= iy && bar.y + bar.h <= iy + ih, "hit {bar:?} outside the island");
+
+        // scrubbing draws the fill at the finger and the handle on it, never past the bar's ends
+        for frac in [0.0f32, 0.005, 0.25, 0.5, 0.75, 0.995, 1.0] {
+            let hits = isl.render(&mut pm, &fx.ctx(60.0, Some(frac)));
+            let again = hits.iter().find(|h| h.act == Act::SeekBar).copied().unwrap();
+            assert_eq!((again.x, again.w), (bar.x, bar.w), "bar moved while scrubbing to {frac}");
+            // the 12 px handle straddles the fill end; both stay inside the island's content box
+            let hx = bar.x + bar.w * frac;
+            assert!(hx - 6.0 >= ix && hx + 6.0 <= ix + iw, "handle leaves the island at {frac}");
+        }
+
+        // a track that cannot be seeked exposes no hit at all
+        let mut fx = Fixture::new();
+        fx.music.can_seek = false;
+        let hits = isl.render(&mut pm, &fx.ctx(60.0, None));
+        assert!(!hits.iter().any(|h| h.act == Act::SeekBar));
+    }
+
+    #[test]
+    fn fading_album_art_has_no_opaque_outline() {
+        // tiny-skia paints the anti-aliased edge of a shader fill as if the pattern were
+        // opaque, so fading the art with `Pattern` opacity left a bright 1 px outline of the
+        // thumbnail during a collapse. The fade must live in the pixmap's alpha.
+        let mut art = Pixmap::new(8, 8).unwrap();
+        for px in art.data_mut().chunks_exact_mut(4) {
+            px.copy_from_slice(&[255, 0, 255, 255]);
+        }
+        let mut pm = Pixmap::new(120, 120).unwrap();
+        draw_art(&mut pm, Some(&art), 20.0, 20.0, 60.0, 10.0, 0.05, [255, 255, 255]);
+        let max = pm.data().chunks_exact(4).map(|p| p[0]).max().unwrap_or(0);
+        assert!(max <= 16, "faded art still has an opaque edge: {max}");
     }
 }

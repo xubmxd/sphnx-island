@@ -11,13 +11,15 @@ use std::time::SystemTime;
 pub struct Islands {
     pub omni: bool,
     pub music: bool,
+    /// wide visualizer pill in the rotation (needs a playing track)
+    pub visualizer: bool,
     pub lyrics: bool,
     pub timer: bool,
 }
 
 impl Default for Islands {
     fn default() -> Self {
-        Islands { omni: true, music: true, lyrics: true, timer: true }
+        Islands { omni: true, music: true, visualizer: true, lyrics: true, timer: true }
     }
 }
 
@@ -145,7 +147,8 @@ pub const T_PYWAL: u8 = 6;
 pub const T_AGENT: u8 = 7;
 pub const T_AGENT_AUTO: u8 = 8;
 pub const T_AGENT_FULL: u8 = 9;
-pub const TOGGLES: usize = 10;
+pub const T_VISUAL: u8 = 10;
+pub const TOGGLES: usize = 11;
 pub const X_WALLPAPER: u8 = 11;
 pub const X_GIF: u8 = 12;
 pub const X_AGENT_CMD: u8 = 13;
@@ -155,10 +158,11 @@ const fn r(kind: RowKind, label: &'static str, id: u8) -> Row {
 }
 
 /// The settings screen, top to bottom. Add a row here + its getter/setter below.
-pub const ROWS: [Row; 20] = [
+pub const ROWS: [Row; 21] = [
     r(RowKind::Section, "ISLANDS", 0),
     r(RowKind::Toggle, "Omni pill", T_OMNI),
     r(RowKind::Toggle, "Music player", T_MUSIC),
+    r(RowKind::Toggle, "Visualizer", T_VISUAL),
     r(RowKind::Toggle, "Lyrics", T_LYRICS),
     r(RowKind::Toggle, "Timer", T_TIMER),
     r(RowKind::Section, "APPEARANCE", 0),
@@ -182,6 +186,7 @@ pub fn toggle_value(c: &Config, id: u8) -> bool {
     match id {
         T_OMNI => c.islands.omni,
         T_MUSIC => c.islands.music,
+        T_VISUAL => c.islands.visualizer,
         T_LYRICS => c.islands.lyrics,
         T_TIMER => c.islands.timer,
         T_24H => c.clock_24h,
@@ -198,6 +203,7 @@ pub fn toggle_set(c: &mut Config, id: u8, v: bool) {
     match id {
         T_OMNI => c.islands.omni = v,
         T_MUSIC => c.islands.music = v,
+        T_VISUAL => c.islands.visualizer = v,
         T_LYRICS => c.islands.lyrics = v,
         T_TIMER => c.islands.timer = v,
         T_24H => c.clock_24h = v,
@@ -249,11 +255,12 @@ mod tests {
     fn missing_keys_use_defaults() {
         let c: Config = serde_json::from_str(r#"{"clock_24h": true}"#).unwrap();
         assert!(c.clock_24h && c.tray_enabled && c.pywal && c.islands.omni);
+        assert!(c.islands.visualizer, "the visualizer pill is on by default");
         assert_eq!(c.gif_dir, "~/Pictures/gifs");
         assert!(c.agent_enabled && !c.agent_auto && !c.agent_full_access);
         assert!(c.agent_cmd.ends_with("--serve"));
         let c: Config = serde_json::from_str(r#"{"islands": {"lyrics": false}}"#).unwrap();
-        assert!(!c.islands.lyrics && c.islands.music);
+        assert!(!c.islands.lyrics && c.islands.music && c.islands.visualizer);
     }
 
     #[test]

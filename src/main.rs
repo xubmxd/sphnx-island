@@ -26,6 +26,7 @@ mod timer;
 mod tray;
 mod tray_ui;
 mod ui;
+mod vis;
 mod wallpaper;
 mod wallpaper_ui;
 
@@ -93,6 +94,12 @@ use smithay_client_toolkit::reexports::protocols::wp::viewporter::client::{
 const BTN_LEFT: u32 = 0x110;
 const BTN_RIGHT: u32 = 0x111;
 const BTN_MIDDLE: u32 = 0x112;
+
+/// How long an optimistic seek target wins over the polled position (QML `seekOverrideTimer`).
+const SEEK_HOLD_MS: u64 = 1500;
+/// A polled position this close to the held target means the backend applied the seek, so its
+/// value can take over immediately instead of waiting out `SEEK_HOLD_MS`.
+const SEEK_LANDED_US: i64 = 800_000;
 
 fn runtime_dir() -> String {
     // keybind-launched processes may lack XDG_RUNTIME_DIR: fall back to /run/user/<uid>
@@ -221,6 +228,23 @@ enum TimerEv {
     CalUnload(u64),
     AgentAnim,
     AgentCaret(u64),
+    /// cava died while the visualizer pill was on screen: try it again
+    VisRestart(u64),
+    /// an optimistic seek target expires and the polled position takes over again
+    SeekHold(u64),
+}
+
+/// Copy premultiplied RGBA (tiny-skia) into a wl_shm Argb8888 (little endian: B G R A) buffer.
+/// Word-sized instead of byte-by-byte: `dst` is the same length as `src`, and this runs over the
+/// full width of the surface on every frame.
+fn copy_swizzled(dst: &mut [u8], src: &[u8]) {
+    let n = dst.len().min(src.len()) & !3;
+    for (d, s) in dst[..n].chunks_exact_mut(4).zip(src[..n].chunks_exact(4)) {
+        // LE u32 of RGBA is A<<24|B<<16|G<<8|R; swap the red and blue bytes
+        let v = u32::from_le_bytes([s[0], s[1], s[2], s[3]]);
+        let w = (v & 0xFF00_FF00) | ((v >> 16) & 0xFF) | ((v & 0xFF) << 16);
+        d.copy_from_slice(&w.to_le_bytes());
+    }
 }
 
 fn build_pixmap(data: &[u8]) -> Option<tiny_skia::Pixmap> {
@@ -259,6 +283,12 @@ struct App {
     lyrics_child: Option<std::process::Child>,
     lyr_gen: u64,
     restore_lyrics: bool,
+    vis: vis::Vis,
+    vis_child: Option<std::process::Child>,
+    /// bumped on every start/stop, so a late fd callback from an old stream is a no-op
+    vis_gen: u64,
+    /// whether the cava process should be running (the pill was on screen on the last frame)
+    vis_want: bool,
     cal: CalModel,
     ptr: (f64, f64),
     hover_act: Option<Act>,
@@ -299,6 +329,15 @@ struct App {
     lh: LoopHandle<'static, App>,
     music: Option<PlayerState>,
     music_stamp: Instant,
+    /// Optimistic playhead after a seek: `(target_us, when)`. The backend applies a seek
+    /// asynchronously over D-Bus, so a poll that reads back the OLD position before it lands
+    /// would snap the bar back to the pre-seek spot and keep ticking from there, then jerk
+    /// forward once the real seek arrives. Hold our own value for `SEEK_HOLD_MS` so a stale
+    /// poll cannot clobber it (QML `progressTrack.seekOverrideTimer`).
+    seek_hold: Option<(i64, Instant)>,
+    /// Active timeline scrub: `(bar x, bar w, fraction)`. The release seeks to `fraction`.
+    seek_drag: Option<(f32, f32, f32)>,
+    seek_gen: u64,
     art: Option<tiny_skia::Pixmap>,
     art_url: String,
     cmd_tx: std::sync::mpsc::Sender<Cmd>,
@@ -552,13 +591,14 @@ impl App {
         self.cfg = c.clone();
         timeinfo::set_24h(c.clock_24h);
         self.theme.set_pywal(c.pywal);
-        self.island.set_enabled(c.islands.omni, c.islands.music, c.islands.timer);
+        self.island.set_enabled(c.islands.omni, c.islands.music, c.islands.visualizer, c.islands.timer);
         // a now-disabled selected island falls back to the clock
         let still_ok = match self.island.sel {
             Sel::Omni => c.islands.omni,
             Sel::Music => c.islands.music,
             Sel::Timer => c.islands.timer,
             Sel::Lyrics => c.islands.lyrics,
+            Sel::Visualizer => c.islands.visualizer,
             Sel::Clock => true,
         };
         if !still_ok {
@@ -569,6 +609,7 @@ impl App {
                 Sel::Music => matches!(self.island.state, St::MusicCompact | St::MusicExpanded),
                 Sel::Timer => matches!(self.island.state, St::TimerCompact | St::TimerExpanded),
                 Sel::Lyrics => self.island.state == St::Lyrics,
+                Sel::Visualizer => self.island.state == St::Visualizer,
                 Sel::Clock => false,
             };
             if active {
@@ -613,7 +654,7 @@ impl App {
         }
         if !matches!(
             self.island.state,
-            St::Idle | St::Omni | St::MusicCompact | St::Osd | St::WorkspaceOsd
+            St::Idle | St::Omni | St::MusicCompact | St::Visualizer | St::Osd | St::WorkspaceOsd
         ) {
             return;
         }
@@ -1199,7 +1240,7 @@ impl App {
 
     /// Cursor shape for whatever is under the pointer. Read-only backgrounds stay an arrow.
     fn cursor_target(&self) -> CursorIcon {
-        if self.dash.drag.is_some() {
+        if self.dash.drag.is_some() || self.seek_drag.is_some() {
             return CursorIcon::Grabbing;
         }
         let Some(hit) = self.hits.iter().find(|h| h.contains(self.ptr.0, self.ptr.1)) else {
@@ -1644,7 +1685,7 @@ impl App {
         self.music.as_ref().map(|m| m.playing).unwrap_or(false)
             && matches!(
                 self.island.state,
-                St::Omni | St::OmniExpanded | St::MusicExpanded | St::Lyrics
+                St::Omni | St::OmniExpanded | St::MusicExpanded | St::Lyrics | St::Visualizer
             )
     }
 
@@ -1796,10 +1837,35 @@ impl App {
                     self.redraw();
                 }
             }
+            TimerEv::VisRestart(g) => {
+                // cava died (or never started) while the pill was up: try again
+                if g == self.vis_gen && self.island.state == St::Visualizer {
+                    self.start_vis();
+                }
+            }
+            TimerEv::SeekHold(g) => {
+                if g == self.seek_gen && self.seek_hold.take().is_some() {
+                    self.redraw();
+                }
+            }
         }
     }
 
     fn est_pos_us(&self) -> i64 {
+        // A seek is applied by the player asynchronously: while our own target is still fresh,
+        // report it instead of the (possibly stale) polled position.
+        if let Some((target, at)) = self.seek_hold {
+            let mut p = target;
+            if self.music.as_ref().map(|m| m.playing).unwrap_or(false) {
+                p += at.elapsed().as_micros() as i64;
+            }
+            if let Some(m) = &self.music {
+                if m.length_us > 0 {
+                    p = p.min(m.length_us);
+                }
+            }
+            return p.max(0);
+        }
         match &self.music {
             Some(m) => {
                 let mut p = m.position_us;
@@ -1815,6 +1881,29 @@ impl App {
         }
     }
 
+    /// Seek the current track to `frac` (0..1) of its length.
+    fn seek_frac(&mut self, frac: f32) {
+        let Some(m) = self.music.as_ref() else { return };
+        if !m.can_seek || m.length_us <= 0 {
+            return;
+        }
+        let target = ((frac.clamp(0.0, 1.0) as f64) * m.length_us as f64) as i64;
+        let track = m.track_id.clone();
+        // relative offset against our best estimate of where the player is right now; only used
+        // by players that do not implement `SetPosition`
+        let rel = target - self.est_pos_us();
+        let _ = self.cmd_tx.send(Cmd::SeekTo { track, pos_us: target, rel });
+        // re-read immediately: a paused player only polls every 2 s, which would leave the bar
+        // showing the old spot long after the seek landed
+        let _ = self.cmd_tx.send(Cmd::Refresh);
+        // hold the target for a beat so the poll cannot snap the bar back to the old spot
+        self.seek_hold = Some((target, Instant::now()));
+        self.seek_gen += 1;
+        self.schedule(SEEK_HOLD_MS, TimerEv::SeekHold(self.seek_gen));
+        self.music_stamp = Instant::now();
+        self.redraw();
+    }
+
     fn on_mpris(&mut self, m: MprisMsg) {
         match m {
             MprisMsg::Music(st) => {
@@ -1828,6 +1917,29 @@ impl App {
                     }
                     _ => false,
                 };
+                // a different track (or no track) makes any pending seek target meaningless
+                let same_track = match (&self.music, &st) {
+                    (Some(old), Some(new)) => old.bus == new.bus && old.title == new.title,
+                    (None, None) => true,
+                    _ => false,
+                };
+                if !same_track {
+                    self.seek_hold = None;
+                } else if let Some((target, at)) = self.seek_hold {
+                    // the backend has applied our seek: its own position is the truth again
+                    let expect = target
+                        + match st.as_ref() {
+                            Some(s) if s.playing => at.elapsed().as_micros() as i64,
+                            _ => 0,
+                        };
+                    let landed = st
+                        .as_ref()
+                        .map(|s| (s.position_us - expect).abs() < SEEK_LANDED_US)
+                        .unwrap_or(false);
+                    if landed {
+                        self.seek_hold = None;
+                    }
+                }
                 self.music = st;
                 self.music_stamp = Instant::now();
                 if new_url != self.art_url {
@@ -1844,7 +1956,11 @@ impl App {
                 let shows_progress = matches!(self.island.state, St::OmniExpanded | St::MusicExpanded);
                 let uses_music = matches!(
                     self.island.state,
-                    St::Omni | St::OmniExpanded | St::MusicCompact | St::MusicExpanded
+                    St::Omni
+                        | St::OmniExpanded
+                        | St::MusicCompact
+                        | St::MusicExpanded
+                        | St::Visualizer
                 );
                 if uses_music && (!only_pos || shows_progress) {
                     self.redraw();
@@ -1873,11 +1989,19 @@ impl App {
                     self.restore_lyrics = false;
                     self.island.sel = Sel::Clock;
                 }
+                Sel::Visualizer => {
+                    self.island.sel = Sel::Clock;
+                }
                 _ => {}
             }
             if matches!(
                 self.island.state,
-                St::Idle | St::MusicCompact | St::MusicExpanded | St::OmniExpanded | St::Lyrics
+                St::Idle
+                    | St::MusicCompact
+                    | St::MusicExpanded
+                    | St::OmniExpanded
+                    | St::Lyrics
+                    | St::Visualizer
             ) {
                 self.go_resting();
             }
@@ -1893,7 +2017,7 @@ impl App {
             }
             if matches!(
                 self.island.state,
-                St::Idle | St::MusicCompact | St::MusicExpanded | St::Lyrics
+                St::Idle | St::MusicCompact | St::MusicExpanded | St::Lyrics | St::Visualizer
             ) {
                 self.go_resting();
             }
@@ -1945,6 +2069,71 @@ impl App {
             }
             Ok(PostAction::Continue)
         });
+    }
+
+    /// Start cava when the visualizer pill comes on screen, stop it when it leaves. Runs from
+    /// `draw_inner`, so every transition path (swipe, IPC, settings, track loss) is covered
+    /// without touching them individually.
+    fn sync_vis(&mut self) {
+        let want = self.island.state == St::Visualizer;
+        if want == self.vis_want {
+            return;
+        }
+        self.vis_want = want;
+        if want {
+            self.start_vis();
+        } else {
+            self.stop_vis();
+        }
+    }
+
+    fn start_vis(&mut self) {
+        if self.vis_child.is_some() {
+            return;
+        }
+        self.vis_gen += 1;
+        let gen = self.vis_gen;
+        let Some((child, out)) = vis::spawn() else {
+            ipc_log("vis: could not start cava (is it installed?)");
+            self.vis.bars = [0; vis::BARS];
+            self.schedule(5000, TimerEv::VisRestart(gen));
+            return;
+        };
+        self.vis_child = Some(child);
+        self.vis.bars = [0; vis::BARS];
+        let mut carry: Vec<u8> = Vec::new();
+        let _ = self.lh.insert_source(Generic::new(out, Interest::READ, Mode::Level), move |_, o, app| {
+            // SAFETY: the stream is owned by the source and never dropped here.
+            let (open, frames) = vis::read_frames(unsafe { o.get_mut() }, &mut carry);
+            if app.vis_gen != gen {
+                // the pill left while this read was queued: the stream is not ours any more
+                return Ok(PostAction::Remove);
+            }
+            if let Some(f) = frames.last() {
+                app.vis.bars = *f;
+                app.redraw();
+            }
+            if !open {
+                if let Some(mut ch) = app.vis_child.take() {
+                    let _ = ch.kill();
+                    let _ = ch.wait();
+                }
+                app.vis.bars = [0; vis::BARS];
+                app.redraw();
+                app.schedule(2000, TimerEv::VisRestart(gen));
+                return Ok(PostAction::Remove);
+            }
+            Ok(PostAction::Continue)
+        });
+    }
+
+    /// Kill cava. The bars are left as they are: the pill is still fading out with its last frame.
+    fn stop_vis(&mut self) {
+        self.vis_gen += 1;
+        if let Some(mut ch) = self.vis_child.take() {
+            let _ = ch.kill();
+            let _ = ch.wait();
+        }
     }
 
     fn pill_active(&self) -> bool {
@@ -2058,6 +2247,8 @@ impl App {
         self.last_frame = Some(t);
 
         let pos_s = self.est_pos_us() as f64 / 1e6;
+        // cava is a continuous audio capture + FFT: run it only while the pill is on screen.
+        self.sync_vis();
         if self.island.state == St::AppLauncher {
             self.launcher.ensure_icons();
         }
@@ -2076,6 +2267,7 @@ impl App {
                 music: self.music.as_ref(),
                 art: self.art.as_ref(),
                 pos_s,
+                seek_preview: self.seek_drag.map(|d| d.2),
                 vis_phase: self.start.elapsed().as_secs_f32() * 4.0,
                 osd_kind: self.osd_kind,
                 osd_value: self.osd_value,
@@ -2087,6 +2279,7 @@ impl App {
                 gif: &self.gif,
                 cal: &self.cal,
                 lyrics: &self.lyrics,
+                vis: &self.vis,
                 tray: &self.tray,
                 tray_hover: self.tray_hover,
                 agent: &self.agent,
@@ -2157,12 +2350,8 @@ impl App {
         let rows = *self.row_hist.iter().max().unwrap();
         let rows = (((rows as f32) * gfx::gscale()).ceil() as u32 + 1).min(sh as u32);
         let n = (rows * sw as u32 * 4) as usize;
-        for (d, s) in canvas[..n].chunks_exact_mut(4).zip(self.pixmap.data()[..n].chunks_exact(4)) {
-            d[0] = s[2];
-            d[1] = s[1];
-            d[2] = s[0];
-            d[3] = s[3];
-        }
+        let (dst, src) = (&mut canvas[..n], &self.pixmap.data()[..n]);
+        copy_swizzled(dst, src);
         // Rows past the damaged band are not repainted by a damage-driven compositor, but a full
         // surface repaint (cursor, screenshot, another layer) samples the *whole* buffer, and the
         // pool hands back slots that still hold an older frame. Without this, closing a tall panel
@@ -2315,7 +2504,7 @@ impl App {
             Some(Act::MediaToggle) => match self.island.state {
                 St::Omni => self.go(St::OmniExpanded),
                 St::OmniExpanded => self.go(St::Omni),
-                St::MusicCompact | St::Lyrics => self.go(St::MusicExpanded),
+                St::MusicCompact | St::Lyrics | St::Visualizer => self.go(St::MusicExpanded),
                 St::MusicExpanded => self.go_resting(),
                 _ => {}
             },
@@ -2329,16 +2518,9 @@ impl App {
                 let _ = self.cmd_tx.send(Cmd::Prev);
             }
             Some(Act::SeekBar) => {
-                if let (Some(h), Some(m)) = (found, self.music.as_ref()) {
-                    let frac = ((x as f32 - h.x) / h.w).clamp(0.0, 1.0) as f64;
-                    let target = (frac * m.length_us as f64) as i64;
-                    let off = target - self.est_pos_us();
-                    let _ = self.cmd_tx.send(Cmd::Seek(off));
-                    if let Some(m) = self.music.as_mut() {
-                        m.position_us = target;
-                    }
-                    self.music_stamp = Instant::now();
-                    self.redraw();
+                if let Some(h) = found {
+                    let frac = ((x as f32 - h.x) / h.w).clamp(0.0, 1.0);
+                    self.seek_frac(frac);
                 }
             }
             Some(Act::PowerItem(i)) => {
@@ -2546,7 +2728,7 @@ impl App {
     fn swipe(&mut self, dx: f64) {
         if !matches!(
             self.island.state,
-            St::Idle | St::Omni | St::MusicCompact | St::Lyrics | St::TimerCompact
+            St::Idle | St::Omni | St::MusicCompact | St::Visualizer | St::Lyrics | St::TimerCompact
         ) {
             return;
         }
@@ -2662,6 +2844,27 @@ impl App {
             "closeMusic" => {
                 if self.music.is_some() {
                     self.go_resting();
+                }
+            }
+            "openVisualizer" => {
+                if self.music.is_some() && config::get().islands.visualizer {
+                    self.island.sel = Sel::Visualizer;
+                    self.go(St::Visualizer);
+                }
+            }
+            "closeVisualizer" => {
+                if self.island.sel == Sel::Visualizer {
+                    self.island.sel = Sel::Clock;
+                    self.go_resting();
+                }
+            }
+            "toggleVisualizer" => {
+                if self.island.sel == Sel::Visualizer {
+                    self.island.sel = Sel::Clock;
+                    self.go_resting();
+                } else if self.music.is_some() && config::get().islands.visualizer {
+                    self.island.sel = Sel::Visualizer;
+                    self.go(St::Visualizer);
                 }
             }
             "openOmniMedia" => {
@@ -2965,6 +3168,10 @@ impl PointerHandler for App {
                 PointerEventKind::Leave { .. } => {
                     self.hover = false;
                     self.hgen += 1;
+                    // a lost grab cancels the scrub without seeking (QML `onCanceled`)
+                    if self.seek_drag.take().is_some() {
+                        self.redraw();
+                    }
                     if self.hover_expanded && self.island.state == St::MusicExpanded {
                         self.schedule(250, TimerEv::HoverCollapse(self.hgen));
                     }
@@ -2989,6 +3196,16 @@ impl PointerHandler for App {
                         if idx.is_some() {
                             self.island.set_press(idx);
                             self.redraw();
+                        }
+                        // press on the timeline grabs the playhead; the release seeks
+                        if let Some(h) = hit {
+                            if h.act == Act::SeekBar {
+                                let frac = ((ev.position.0 as f32 - h.x) / h.w).clamp(0.0, 1.0);
+                                self.seek_drag = Some((h.x, h.w, frac));
+                                self.press = None;
+                                self.redraw();
+                                continue;
+                            }
                         }
                     }
                     if let (St::Dashboard, Some(h)) = (self.island.state, hit) {
@@ -3023,6 +3240,11 @@ impl PointerHandler for App {
                     self.press = Some(ev.position);
                 }
                 PointerEventKind::Motion { .. } => {
+                    if let Some((bx, bw, _)) = self.seek_drag {
+                        let frac = ((ev.position.0 as f32 - bx) / bw).clamp(0.0, 1.0);
+                        self.seek_drag = Some((bx, bw, frac));
+                        self.redraw();
+                    }
                     if self.edit_drag {
                         self.editor_drag(ev.position);
                     }
@@ -3044,6 +3266,13 @@ impl PointerHandler for App {
                         (St::Wallpaper, _) => self.go_resting(),
                         _ => self.go(St::Wallpaper),
                     }
+                }
+                PointerEventKind::Release { button, .. } if button == BTN_LEFT && self.seek_drag.is_some() => {
+                    // scrub release: seek once, to where the finger let go (QML `onReleased`)
+                    if let Some((_, _, frac)) = self.seek_drag.take() {
+                        self.seek_frac(frac);
+                    }
+                    self.update_cursor(false);
                 }
                 PointerEventKind::Release { button, .. } if button == BTN_LEFT && self.edit_drag => {
                     self.edit_drag = false;
@@ -3317,6 +3546,10 @@ fn main() {
         lyrics_child: None,
         lyr_gen: 0,
         restore_lyrics: false,
+        vis: vis::Vis::new(),
+        vis_child: None,
+        vis_gen: 0,
+        vis_want: false,
         cal: CalModel::new(),
         ptr: (0.0, 0.0),
         hover_act: None,
@@ -3383,6 +3616,9 @@ fn main() {
         lh: lh.clone(),
         music: None,
         music_stamp: Instant::now(),
+        seek_hold: None,
+        seek_drag: None,
+        seek_gen: 0,
         art: None,
         art_url: String::new(),
         cmd_tx,
@@ -3584,12 +3820,22 @@ fn main() {
         let _ = c.kill();
         let _ = c.wait();
     }
+    app.stop_vis();
     let _ = std::fs::remove_file(ipc_path());
 }
 
 #[cfg(test)]
 mod frame_tests {
-    use super::frame_ready;
+    use super::{copy_swizzled, frame_ready};
+
+    #[test]
+    fn shm_copy_swaps_red_and_blue_only() {
+        // tiny-skia RGBA -> wl_shm Argb8888 little endian: bytes B G R A
+        let src = [10u8, 20, 30, 255, 1, 2, 3, 4];
+        let mut dst = [0u8; 8];
+        copy_swizzled(&mut dst, &src);
+        assert_eq!(dst, [30, 20, 10, 255, 3, 2, 1, 4]);
+    }
 
     /// One `pump_frame` call: a draw always requests the next frame callback.
     fn pump(got_callback: bool, frame_pending: bool, dirty: bool, busy: bool) -> (bool, bool) {

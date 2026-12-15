@@ -144,6 +144,38 @@ QML source of truth: `LyricsService.qml`, `LyricsPill.qml`, island order / evict
 - Lyrics text is not assumed to be Latin: the pill goes through the same shaped/fallback path as
   the rest of the UI (see "Non-Latin text" below), so Hindi/Japanese/Urdu lines render normally.
 
+## Visualizer pill
+
+`Sel::Visualizer` / `St::Visualizer` (`draw_visualizer_pill`) is a **visualizer only**: no artwork,
+no title, no controls. It draws 18 bars fed by `crate::vis`, one per FFT band of whatever is
+actually playing on the default sink, like cava. Bar heights are the real spectrum, not phases.
+
+- `vis.rs` runs the external `cava` (a hard runtime dependency) in raw-output mode, like `lyrics.rs`
+  runs `lyricsmpris`: a generated config in `$XDG_RUNTIME_DIR/island-cava.conf` (never
+  `~/.config/cava/config`), `bars = 18`, `framerate = 60`, `ascii_max_range = 100`,
+  `bar_delimiter = 59` (`;`), `frame_delimiter = 10` (newline), and `[input] method = pulse`
+  with `source = auto`. cava ends each frame with a trailing `;`, so a frame is 18 non-empty fields plus
+  an empty one; `parse_frame` skips empty fields and requires exactly `BARS` numbers, rejecting
+  anything else. Orphaned cava processes are reaped with an anchored `pkill -f` on the config path,
+  which never matches the user's own cava.
+- cava is an audio capture + FFT loop, so it only runs while the pill is on screen:
+  `App::sync_vis()` (called from `draw_inner`) starts it when the state becomes `St::Visualizer`
+  and kills it when it leaves, so an idle island pays nothing. A read callback on its stdout feeds
+  `App::vis.bars` and redraws; if it exits, `TimerEv::VisRestart` retries in 2 s (5 s when the
+  binary is missing). `vis_gen` is bumped on every start/stop so a late callback from an old stream
+  is a no-op. `stop_vis()` also runs at shutdown.
+- Layout: 18 bars, 5 px wide with 4 px gaps, 16 px side padding, so the settled pill is 190 x 44,
+  radius 22. Bars grow from 3 px (a dot, used for silence too, in `th.c[8]`) to fill the
+  `ih - 16` band in `th.c[5]`; the band shrinks with the pill while it morphs.
+- **The pill is drawn in the animating rect and the renderer only clips to that rect**, so a bar
+  taller or wider than the pill at that frame would survive. The draw skips the whole row of bars
+  while `ih - 16 < 4` or the pill is narrower than the bars; `visualizer_bars_stay_inside_the_pill`
+  covers the whole morph range.
+- It exists only while a track plays and `config::islands.visualizer` is on (`T_VISUAL` settings
+  row); click opens `MusicExpanded` and it does not hover-expand like `MusicCompact`. There is no
+  tween of its own: the bars are live data. IPC: `toggleVisualizer`, `openVisualizer`,
+  `closeVisualizer`.
+
 ## Non-Latin text (fallback + shaping)
 
 - `gfx::text_width` / `gfx::draw_text` handle every script; callers (including `ui.rs`) never branch.
@@ -186,6 +218,33 @@ cross-fade/scale): do not adopt the spec's 280 ms timings.
 - Omni strip: groups 16 px apart, 14 px padding, 220 px minimum, track name capped at 180 px,
   no divider lines. Idle clock is 140 px wide.
 
+## Timeline seek (expanded player)
+
+QML source of truth: the `progressTrack` block in `MusicPlayer.qml`.
+
+- The track is a scrub surface, not just a click target: a left press on `Act::SeekBar` grabs the
+  playhead (`App::seek_drag` = bar x/w + fraction), motion moves the fill and draws the 12 px
+  handle (`Ctx::seek_preview`), and the release seeks once. A press never falls through to
+  `Act::MediaToggle`, so grabbing the playhead cannot collapse the player, and a long drag does not
+  reach `swipe()`. A lost grab (`Leave`) cancels without seeking.
+- `App::seek_frac()` sends `Cmd::SeekTo { track, pos_us, rel }`: `mpris::send_cmd` calls
+  `SetPosition(mpris:trackid, pos_us)` and only falls back to the relative `Seek(rel)` when the
+  player rejects it. **The absolute call is what makes the timeline work at all**: Chromium/Electron
+  players (Brave, Chrome, Spotify, ...) clamp a relative `Seek` to ±5 s and ignore the offset, so
+  dragging to 40% of a 2 h video moved the playhead five seconds (`SetPosition` on the same player
+  lands with 0 µs error). `mpris:trackid` is a D-Bus object path, not a string —
+  `String::try_from` fails on it with "incorrect type" and `SetPosition` would never be used.
+  A `Cmd::Refresh` follows the seek so a paused player (2 s poll) re-reads immediately.
+- **Never let the poll overwrite the playhead right after a seek.** The backend applies it
+  asynchronously over D-Bus; a poll that reads back the old position snaps the bar to the pre-seek
+  spot and keeps ticking from there, then jerks forward when the real seek lands. `seek_hold`
+  `(target, at)` reports `target + elapsed` from `est_pos_us()` and is dropped when a poll lands
+  within `SEEK_LANDED_US` (0.8 s) of that expectation, or after `SEEK_HOLD_MS` (1500 ms, the QML
+  `seekOverrideTimer`), or when the track changes.
+- The bar geometry (`bx`, `bw`) is derived from the label widths, so the label must keep showing the
+  playback/override time while scrubbing; a label that changed width mid-drag would move the bar
+  under the finger (`timeline_scrub_keeps_the_bar_geometry`).
+
 ## Album art (stage 11)
 
 - Art is loaded by `mpris::load_art()` in a short-lived thread: `file://` / absolute paths are read
@@ -196,6 +255,12 @@ cross-fade/scale): do not adopt the spec's 280 ms timings.
   these files: it guesses the format from the extension and the downloaded temp file has none.**
 - One 128x128 pixmap (64 KB) is kept for the current track; it is dropped when the track changes.
 - Failures are logged to `/tmp/island-ipc.log` (`art: ...`).
+- **Never fade the art with `Pattern`'s opacity.** tiny-skia applies a pattern's opacity to fully
+  covered pixels only and paints the anti-aliased edge of the shape at full strength, so a fading
+  thumbnail kept a bright 1 px rounded-rect outline (visible while the expanded player collapses).
+  `island::draw_art` multiplies the art's premultiplied pixels by the content alpha into a reused
+  thread-local pixmap and draws that at opacity 1.0; `fading_album_art_has_no_opaque_outline`
+  covers it. The same pattern applies to any fading `Pattern` fill (tray icons, picker thumbnails).
 
 ## System tray (stage 13)
 
@@ -281,9 +346,59 @@ QML source of truth: `GifPicker.qml` + the `gif-picker` block in `shell.qml`. Lo
   settled frame re-measures. Without this the wallpaper picker opened at its empty-list width
   (420 px) with 13 categories, because the scan landed during the opening morph and the cached
   420 was never revisited until the next key press.
-- A profiled run at a 1.25 monitor scale showed `draw` ~5-6 ms (p99 ~12-16 ms) inside a morph, so
-  the per-frame work is not the bottleneck; the frame period (7-12 ms average, 28-40 ms max) comes
-  from the compositor/blur and the ~1170x795 px client buffer of the 1000x680 logical surface.
+- A profiled run at a 1.25 monitor scale showed `draw` ~5-6 ms (p99 ~12-16 ms) inside a morph; the
+  frame period (18-20 ms average, 37-100 ms max) then sits above the 16.7 ms budget, which is what
+  reads as an inconsistent FPS. Part of that `draw` was avoidable fixed cost, see below.
+
+### Per-frame cost: the clip mask is applied to the island, not the surface (stage 17)
+
+Reported symptom: morphs sometimes drop frames and the pacing feels uneven. A profiled run on the
+user's machine (Tiger Lake UHD G4, 1.25 monitor scale, `/tmp/island-ipc.log`) showed a *single*
+settled redraw at `draw avg=6.8-8.5 ms` and morph windows with `frame period avg=18-20 ms,
+max=37-101 ms`. Measured with a temporary release-mode bench that called `retarget()` +
+`step()` + `render()` at 1250x850:
+
+| per-frame step | before | after |
+|---|---|---|
+| `Mask` clear + rrect fill | ~0.06 ms | ~0.06 ms |
+| mask apply | **3.1-4.6 ms** (whole 1250x850 surface) | **0.16 ms** (island bbox only) |
+| RGBA -> BGRA copy into the shm buffer | 1.18 ms (byte loop) | 0.76 ms (u32 word loop) |
+| pixmap row clear | ~0.3 ms | ~0.3 ms |
+| island render (content + mask) | — | 0.36 ms idle, ~1.4-1.7 ms in a morph |
+| clear outside the island box | — | ~0.3 ms (needed, see below) |
+
+The cause was `Pixmap::apply_mask(&self.mask)`, which walks the **entire** pixmap (1.06 M px at
+1.25 scale) even when the island is a 140x40 pill. That is ~4 ms of CPU on every frame, before the
+compositor gets anything, so on a weak iGPU (whose blur/composite of the ~1250x850 layer shares the
+same memory bandwidth) a frame has very little headroom left in 16.7 ms. It was not the drawing
+itself: the content render is ~1-2 ms even for the calendar/chat cards.
+
+- `gfx::apply_mask_rect(pm, mask, x0, y0, x1, y1)` does the same premultiplied RGBA multiply as
+  `Pixmap::apply_mask`, over one rect only. `Island::render()` applies it over the island bbox.
+  Both helpers take **pixmap (device) pixels**, so the logical island rect goes through
+  `gscale()`. Passing logical coords silently clips only the left/top 1/gscale of the island.
+- **The mask is not a full-surface wipe any more, so the spill outside the island must be cleared
+  explicitly.** `gfx::clear_outside_rect(pm, ...)` runs right after the mask, still before the
+  agent/timer bubbles and the tray (which are drawn unclipped on purpose). It is required because
+  some content really does draw outside the island rect: while a tall panel collapses, its outgoing
+  layout is laid out at its own y offsets and sticks out below the shrinking pill. Under the old
+  full-surface `apply_mask` those pixels were wiped; with the bbox-only mask they were committed,
+  and once the damage band shrank the compositor kept them on screen (the reported artifact: a
+  ghost of the dashboard's green volume slider hanging under the clock pill after closing it).
+  The clear costs ~0.3 ms (a memset of the surface minus the island box) and must stay.
+- `mask` must stay the same size as the pixmap (`resize_mask()` on configure);
+  `apply_mask_rect` returns without clipping on a size mismatch.
+- `main.rs::copy_swizzled` swizzles RGBA -> BGRA a `u32` at a time; it runs over the full surface
+  width on every frame and feeds the same bytes as the old byte loop (`gfx` test
+  `rect_mask_matches_the_full_surface_mask` covers the mask equivalence).
+- What is left is compositor-side: the layer is still a 1000x680 logical (~1250x850 px) buffer, so
+  Hyprland's blur/composite cost and the iGPU remain the pacing floor even when our draw is ~2 ms.
+  Shrinking the committed surface to the island bounds would be the next step; do not "fix" the
+  remaining jitter by flattening the morphs or shortening the tweens.
+- Live A/B on the same IPC sequence (dashboard/music/calendar/notifications/launcher open+close,
+  warm-up pass first): whole-surface mask `draw avg=7.6-8.6 ms`, bbox mask + clear
+  `draw avg=1.9-5.8 ms`. Frame period stayed ~17-19 ms in both, i.e. the remaining unevenness is
+  not our drawing.
 - Damage is the union of this and the previous frame's horizontal extent (`damage_x()`), full rows;
   first frame / scale change / open tray menu = full width.
 
@@ -325,7 +440,7 @@ writes only when the user changes a setting.
 The gear button at the dashboard's top right opens `DView::Settings`, a scrolling list built from
 `config::ROWS`. Toggle changes apply immediately through `App::apply_config()`:
 
-- island rotation flags (`Island::set_enabled` for omni/music/timer),
+- island rotation flags (`Island::set_enabled` for omni/music/visualizer/timer),
 - 24-hour clock (`timeinfo::set_24h`, every clock reads it on draw),
 - pywal colours (`Theme::set_pywal`; off = the static Tide Island fallback palette, on =
   `~/.cache/wal/colors.json` when present, still polled by mtime for live wallpaper changes).

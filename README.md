@@ -20,6 +20,11 @@ IPC adds: expandNotification, dismissNotification, openNotifications, closeNotif
 Stage 3: MPRIS (polling thread), omni media strip, omni-expanded, music-compact/expanded
 (hover expands), album art (file:// directly, http(s) via external `curl`).
 IPC adds: toggleMusic, openMusic, closeMusic, openOmniMedia, closeOmniMedia, toggleOmniMedia.
+Visualizer pill (`Sel::Visualizer`): a visualizer only - 18 bars of the real audio spectrum, no
+artwork or text - in the swipe / nextIsland rotation while a track plays. The bars come from an
+external `cava` process (a runtime dependency) that only runs while the pill is on screen.
+Toggle it in Settings (`islands.visualizer`).
+IPC adds: toggleVisualizer, openVisualizer, closeVisualizer.
 
 Stage 4: volume/brightness OSD (pactl subscribe + wpctl, sysfs backlight), keyboard input,
 power menu (hyprlock / systemctl), app launcher (favorites in ~/.cache/quickshell_favorites.txt,
@@ -35,7 +40,7 @@ Stage 6: dashboard (click idle/omni island, or `ipc toggleDashboard`):
   Wi-Fi (nmcli), Bluetooth (bluetoothctl), brightness (brightnessctl) and volume sliders.
 Needs at runtime: nmcli, bluetoothctl, brightnessctl, wpctl.
 
-Settings (gear at the dashboard's top right): islands (omni/music/lyrics/timer), pywal colours
+Settings (gear at the dashboard's top right): islands (omni/music/visualizer/lyrics/timer), pywal colours
 (on = `~/.cache/wal/colors.json`, off = the Tide Island fallback palette), 24-hour clock, tray icons,
 wallpaper and GIF folders. Changes apply live and are saved to
 `~/.config/island-shell/config.json`; editing that file by hand reloads within 2 seconds.

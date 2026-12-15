@@ -524,6 +524,9 @@ mod tests {
     /// small. Drawing a transcript + approval card at every size on the way up must not panic.
     #[test]
     fn draws_while_the_island_morphs() {
+        // draws text: the content scale and letter spacing are process globals shared with the
+        // gfx tests, so this must not run in parallel with them
+        let _g = crate::gfx::lock_render();
         let fonts = crate::gfx::Fonts::load().expect("fonts");
         let theme = Theme::new();
         let cfg = crate::config::get();
@@ -538,6 +541,7 @@ mod tests {
         let input = crate::editor::Editor::new();
         let now = crate::timeinfo::now();
         let ws_ids: Vec<i32> = Vec::new();
+        let vis = crate::vis::Vis::new();
 
         let mut agent = crate::agent::AgentModel::new();
         agent.connected = true;
@@ -566,7 +570,9 @@ mod tests {
             music: None,
             art: None,
             pos_s: 0.0,
+            seek_preview: None,
             vis_phase: 0.0,
+            vis: &vis,
             osd_kind: crate::island::OsdKind::Volume,
             osd_value: 0.0,
             muted: false,
