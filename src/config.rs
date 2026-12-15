@@ -20,7 +20,13 @@ pub struct Islands {
 
 impl Default for Islands {
     fn default() -> Self {
-        Islands { omni: true, music: true, visualizer: true, lyrics: true, timer: true }
+        Islands {
+            omni: true,
+            music: true,
+            visualizer: true,
+            lyrics: true,
+            timer: true,
+        }
     }
 }
 
@@ -63,7 +69,8 @@ impl Default for Config {
             agent_enabled: true,
             agent_auto: false,
             agent_full_access: false,
-            agent_cmd: "python3 ~/Desktop/personal/projects/custom-agent/agent.py --serve".to_string(),
+            agent_cmd: "python3 ~/Desktop/personal/projects/custom-agent/agent.py --serve"
+                .to_string(),
         }
     }
 }

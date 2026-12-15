@@ -15,8 +15,18 @@ pub const MONTHS_SHORT: [&str; 12] = [
 ];
 pub const WEEKDAYS_SHORT: [&str; 7] = ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"];
 pub const MONTHS_FULL: [&str; 12] = [
-    "January", "February", "March", "April", "May", "June", "July", "August", "September",
-    "October", "November", "December",
+    "January",
+    "February",
+    "March",
+    "April",
+    "May",
+    "June",
+    "July",
+    "August",
+    "September",
+    "October",
+    "November",
+    "December",
 ];
 
 pub fn now() -> Now {
@@ -56,7 +66,12 @@ impl Now {
             0 => 12,
             h => h,
         };
-        format!("{}:{:02} {}", h12, self.min, if self.hour >= 12 { "pm" } else { "am" })
+        format!(
+            "{}:{:02} {}",
+            h12,
+            self.min,
+            if self.hour >= 12 { "pm" } else { "am" }
+        )
     }
 
     pub fn time_string(&self) -> String {
@@ -102,7 +117,15 @@ pub fn first_weekday_monday_first(year: i32, mon: u32) -> u32 {
     ((sunday_first + 6) % 7) as u32
 }
 
-pub const WEEKDAYS_FULL: [&str; 7] = ["Sunday", "Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday"];
+pub const WEEKDAYS_FULL: [&str; 7] = [
+    "Sunday",
+    "Monday",
+    "Tuesday",
+    "Wednesday",
+    "Thursday",
+    "Friday",
+    "Saturday",
+];
 
 /// Days since 1970-01-01 (proleptic Gregorian). `m` is 1..=12.
 pub fn days_from_civil(y: i32, m: u32, d: u32) -> i64 {
@@ -122,7 +145,11 @@ pub fn weekday_sun0(y: i32, m0: u32, d: u32) -> u32 {
 
 fn weeks_in_year(y: i32) -> i64 {
     let p = |y: i32| (y + y / 4 - y / 100 + y / 400).rem_euclid(7);
-    if p(y) == 4 || p(y - 1) == 3 { 53 } else { 52 }
+    if p(y) == 4 || p(y - 1) == 3 {
+        53
+    } else {
+        52
+    }
 }
 
 pub fn iso_week(y: i32, m0: u32, d: u32) -> u32 {
@@ -152,6 +179,9 @@ mod date_tests {
         // ISO week 1 of 2021 starts on Mon 4 Jan; 3 Jan is still week 53 of 2020
         assert_eq!(iso_week(2021, 0, 3), 53);
         assert_eq!(days_from_civil(1970, 1, 1), 0);
-        assert_eq!(days_from_civil(2000, 3, 1) - days_from_civil(2000, 2, 28), 2);
+        assert_eq!(
+            days_from_civil(2000, 3, 1) - days_from_civil(2000, 2, 28),
+            2
+        );
     }
 }

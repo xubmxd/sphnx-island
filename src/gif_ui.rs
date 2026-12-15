@@ -40,7 +40,9 @@ fn elide_middle(cx: &Ctx, st: &TextStyle, s: &str, max_w: f32) -> String {
         keep -= 1;
         let head = (keep + 1) / 2;
         let tail = keep - head;
-        let cand: String = chars[..head].iter().collect::<String>() + "…" + &chars[chars.len() - tail..].iter().collect::<String>();
+        let cand: String = chars[..head].iter().collect::<String>()
+            + "…"
+            + &chars[chars.len() - tail..].iter().collect::<String>();
         if ui::width(cx.fonts, st, &cand) <= max_w {
             return cand;
         }
@@ -49,15 +51,39 @@ fn elide_middle(cx: &Ctx, st: &TextStyle, s: &str, max_w: f32) -> String {
 }
 
 #[allow(clippy::too_many_arguments)]
-pub fn draw(pm: &mut Pixmap, cx: &Ctx, ix: f32, iy: f32, iw: f32, ih: f32, a: f32, cur_scale: f32, hover_a: f32, hits: &mut Vec<Hit>) {
+pub fn draw(
+    pm: &mut Pixmap,
+    cx: &Ctx,
+    ix: f32,
+    iy: f32,
+    iw: f32,
+    ih: f32,
+    a: f32,
+    cur_scale: f32,
+    hover_a: f32,
+    hits: &mut Vec<Hit>,
+) {
     let th = cx.theme;
     let g = cx.gif;
     let count = g.count();
     let center_y = iy + 40.0 + (H - 40.0 - 14.0) / 2.0 - 15.0; // carousel path y
 
     if count == 0 {
-        let msg = if g.open && g.query.is_empty() { "No GIFs found" } else { "No GIFs found" };
-        text_centered(pm, &cx.fonts.regular, 14.0, ix + iw / 2.0, center_y, th.c[8], a, msg);
+        let msg = if g.open && g.query.is_empty() {
+            "No GIFs found"
+        } else {
+            "No GIFs found"
+        };
+        text_centered(
+            pm,
+            &cx.fonts.regular,
+            14.0,
+            ix + iw / 2.0,
+            center_y,
+            th.c[8],
+            a,
+            msg,
+        );
     } else {
         let pos = g.pos();
         let base = pos.floor() as i64;
@@ -71,7 +97,11 @@ pub fn draw(pm: &mut Pixmap, cx: &Ctx, ix: f32, iy: f32, iw: f32, ih: f32, a: f3
                 items.push((d, k, idx));
             }
         }
-        items.sort_by(|x, y| y.0.abs().partial_cmp(&x.0.abs()).unwrap_or(std::cmp::Ordering::Equal));
+        items.sort_by(|x, y| {
+            y.0.abs()
+                .partial_cmp(&x.0.abs())
+                .unwrap_or(std::cmp::Ordering::Equal)
+        });
         let mut click: Vec<(i64, Hit)> = Vec::new();
         for (d, k, idx) in &items {
             let (xf, sc, op) = slot(*d);
@@ -100,23 +130,62 @@ pub fn draw(pm: &mut Pixmap, cx: &Ctx, ix: f32, iy: f32, iw: f32, ih: f32, a: f3
                 pm.fill_path(&path, &paint, FillRule::Winding, tf(), None);
             }
             if is_cur && hover_a > 0.001 {
-                fill_rrect(pm, x, y, cw, ch, r, rgba([255, 255, 255], 0.1 * hover_a * al));
+                fill_rrect(
+                    pm,
+                    x,
+                    y,
+                    cw,
+                    ch,
+                    r,
+                    rgba([255, 255, 255], 0.1 * hover_a * al),
+                );
             }
             if is_cur {
-                stroke_rrect(pm, x + 1.0, y + 1.0, cw - 2.0, ch - 2.0, r, 2.0, rgba([255, 255, 255], 0.1 * al));
+                stroke_rrect(
+                    pm,
+                    x + 1.0,
+                    y + 1.0,
+                    cw - 2.0,
+                    ch - 2.0,
+                    r,
+                    2.0,
+                    rgba([255, 255, 255], 0.1 * al),
+                );
             }
             // file name, scaled with the item
             let st = TextStyle {
                 size: 13.0 * sc,
-                weight: if is_cur { Weight::Semi } else { Weight::Regular },
+                weight: if is_cur {
+                    Weight::Semi
+                } else {
+                    Weight::Regular
+                },
                 tracking: 0.0,
             };
             let name = elide_middle(cx, &st, &g.name(*idx), 190.0 * sc);
             let ty = center_y + 73.5 * sc;
-            ui::centered(pm, cx.fonts, &st, ccx, ty, if is_cur { th.c[15] } else { th.c[8] }, al, &name);
+            ui::centered(
+                pm,
+                cx.fonts,
+                &st,
+                ccx,
+                ty,
+                if is_cur { th.c[15] } else { th.c[8] },
+                al,
+                &name,
+            );
             if op > 0.3 {
                 let off = k - g.target_k();
-                click.push((off, Hit { x, y, w: cw, h: ch, act: Act::GifCard(off.clamp(-2, 2) as i8) }));
+                click.push((
+                    off,
+                    Hit {
+                        x,
+                        y,
+                        w: cw,
+                        h: ch,
+                        act: Act::GifCard(off.clamp(-2, 2) as i8),
+                    },
+                ));
             }
         }
         click.sort_by_key(|(o, _)| o.abs());
@@ -127,10 +196,42 @@ pub fn draw(pm: &mut Pixmap, cx: &Ctx, ix: f32, iy: f32, iw: f32, ih: f32, a: f3
 
     // ---- search button + field ----
     let (bx, by) = (ix + iw - 12.0 - 32.0, iy + 12.0);
-    fill_circle(pm, bx + 16.0, by + 16.0, 16.0, rgba([255, 255, 255], if g.search_active { 0.14 } else { 0.07 } * a));
-    stroke_rrect(pm, bx + 16.0 - 5.5, by + 16.0 - 5.5, 9.0, 9.0, 4.5, 1.4, rgba(th.c[15], a));
-    line(pm, bx + 16.0 + 2.0, by + 16.0 + 2.0, bx + 16.0 + 5.5, by + 16.0 + 5.5, 1.4, rgba(th.c[15], a));
-    hits.push(Hit { x: bx, y: by, w: 32.0, h: 32.0, act: Act::GifSearch });
+    fill_circle(
+        pm,
+        bx + 16.0,
+        by + 16.0,
+        16.0,
+        rgba(
+            [255, 255, 255],
+            if g.search_active { 0.14 } else { 0.07 } * a,
+        ),
+    );
+    stroke_rrect(
+        pm,
+        bx + 16.0 - 5.5,
+        by + 16.0 - 5.5,
+        9.0,
+        9.0,
+        4.5,
+        1.4,
+        rgba(th.c[15], a),
+    );
+    line(
+        pm,
+        bx + 16.0 + 2.0,
+        by + 16.0 + 2.0,
+        bx + 16.0 + 5.5,
+        by + 16.0 + 5.5,
+        1.4,
+        rgba(th.c[15], a),
+    );
+    hits.push(Hit {
+        x: bx,
+        y: by,
+        w: 32.0,
+        h: 32.0,
+        act: Act::GifSearch,
+    });
     if g.search_active {
         let right = bx - 10.0;
         let mut shown = g.query.clone();
@@ -138,10 +239,27 @@ pub fn draw(pm: &mut Pixmap, cx: &Ctx, ix: f32, iy: f32, iw: f32, ih: f32, a: f3
             shown.remove(0);
         }
         let tw = text_width(&cx.fonts.regular, 14.0, &shown);
-        draw_text(pm, &cx.fonts.regular, 14.0, right - 160.0, by + 16.0, th.c[15], a, &shown);
+        draw_text(
+            pm,
+            &cx.fonts.regular,
+            14.0,
+            right - 160.0,
+            by + 16.0,
+            th.c[15],
+            a,
+            &shown,
+        );
         if g.search_focus {
             let cxp = right - 160.0 + tw + 1.0;
-            line(pm, cxp, by + 8.0, cxp, by + 24.0, 1.2, rgba(th.c[15], a * 0.8));
+            line(
+                pm,
+                cxp,
+                by + 8.0,
+                cxp,
+                by + 24.0,
+                1.2,
+                rgba(th.c[15], a * 0.8),
+            );
         }
     }
 
@@ -153,11 +271,47 @@ pub fn draw(pm: &mut Pixmap, cx: &Ctx, ix: f32, iy: f32, iw: f32, ih: f32, a: f3
         let fname = p.rsplit('/').next().unwrap_or(p);
         let t = "Delete GIF?";
         let tw = text_width(&cx.fonts.bold, 20.0, t);
-        draw_text(pm, &cx.fonts.bold, 20.0, mx - tw / 2.0, my - 28.0, th.c[1], a, t);
+        draw_text(
+            pm,
+            &cx.fonts.bold,
+            20.0,
+            mx - tw / 2.0,
+            my - 28.0,
+            th.c[1],
+            a,
+            t,
+        );
         if cx.fonts.fake_bold {
-            draw_text(pm, &cx.fonts.bold, 20.0, mx - tw / 2.0 + 0.4, my - 28.0, th.c[1], a, t);
+            draw_text(
+                pm,
+                &cx.fonts.bold,
+                20.0,
+                mx - tw / 2.0 + 0.4,
+                my - 28.0,
+                th.c[1],
+                a,
+                t,
+            );
         }
-        text_centered(pm, &cx.fonts.regular, 14.0, mx, my, th.c[15], a, &elide(&cx.fonts.regular, 14.0, fname, iw - 60.0));
-        text_centered(pm, &cx.fonts.regular, 13.0, mx, my + 26.0, th.c[8], a, "Press [Enter] to confirm or [Esc] to cancel");
+        text_centered(
+            pm,
+            &cx.fonts.regular,
+            14.0,
+            mx,
+            my,
+            th.c[15],
+            a,
+            &elide(&cx.fonts.regular, 14.0, fname, iw - 60.0),
+        );
+        text_centered(
+            pm,
+            &cx.fonts.regular,
+            13.0,
+            mx,
+            my + 26.0,
+            th.c[8],
+            a,
+            "Press [Enter] to confirm or [Esc] to cancel",
+        );
     }
 }

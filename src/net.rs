@@ -23,13 +23,24 @@ pub struct BtDevice {
 }
 
 pub enum NetMsg {
-    WifiStatus { enabled: bool, ssid: String },
+    WifiStatus {
+        enabled: bool,
+        ssid: String,
+    },
     WifiList(Vec<WifiNet>),
     /// result of a connect attempt
-    WifiConnect { ssid: String, ok: bool, quick: bool },
+    WifiConnect {
+        ssid: String,
+        ok: bool,
+        quick: bool,
+    },
     /// a disconnect / forget / radio command finished
     WifiCmdDone,
-    Bt { available: bool, powered: bool, devices: Vec<BtDevice> },
+    Bt {
+        available: bool,
+        powered: bool,
+        devices: Vec<BtDevice>,
+    },
     BtScanDone,
     BtCmdDone,
 }
@@ -41,7 +52,10 @@ fn run(prog: &str, args: &[&str]) -> Option<(bool, String)> {
         .stderr(Stdio::null())
         .output()
         .ok()?;
-    Some((out.status.success(), String::from_utf8_lossy(&out.stdout).into_owned()))
+    Some((
+        out.status.success(),
+        String::from_utf8_lossy(&out.stdout).into_owned(),
+    ))
 }
 
 /// Split one `nmcli -t` line on unescaped ':' and unescape `\:` and `\\`.
@@ -98,7 +112,17 @@ pub fn wifi_list(tx: Sender<NetMsg>, rescan: bool) {
             let _ = run("nmcli", &["device", "wifi", "rescan"]);
         }
         let mut nets: Vec<WifiNet> = Vec::new();
-        if let Some((_, s)) = run("nmcli", &["-t", "-f", "IN-USE,SSID,SECURITY,SIGNAL", "dev", "wifi", "list"]) {
+        if let Some((_, s)) = run(
+            "nmcli",
+            &[
+                "-t",
+                "-f",
+                "IN-USE,SSID,SECURITY,SIGNAL",
+                "dev",
+                "wifi",
+                "list",
+            ],
+        ) {
             for l in s.lines() {
                 let f = nmcli_split(l);
                 if f.len() < 4 || f[1].is_empty() {
@@ -150,14 +174,20 @@ pub fn wifi_cmd(tx: Sender<NetMsg>, args: Vec<String>) {
 fn parse_bool(info: &str, key: &str) -> bool {
     info.lines().any(|l| {
         let l = l.trim();
-        l.strip_prefix(key).map(|v| v.trim() == "yes").unwrap_or(false)
+        l.strip_prefix(key)
+            .map(|v| v.trim() == "yes")
+            .unwrap_or(false)
     })
 }
 
 pub fn bt_poll(tx: Sender<NetMsg>) {
     spawn(move || {
         let Some((ok, show)) = run("bluetoothctl", &["show"]) else {
-            let _ = tx.send(NetMsg::Bt { available: false, powered: false, devices: vec![] });
+            let _ = tx.send(NetMsg::Bt {
+                available: false,
+                powered: false,
+                devices: vec![],
+            });
             return;
         };
         let available = ok && show.contains("Controller");
@@ -170,13 +200,21 @@ pub fn bt_poll(tx: Sender<NetMsg>) {
                     if it.next() != Some("Device") {
                         continue;
                     }
-                    let (Some(mac), Some(name)) = (it.next(), it.next()) else { continue };
-                    let info = run("bluetoothctl", &["info", mac]).map(|(_, s)| s).unwrap_or_default();
+                    let (Some(mac), Some(name)) = (it.next(), it.next()) else {
+                        continue;
+                    };
+                    let info = run("bluetoothctl", &["info", mac])
+                        .map(|(_, s)| s)
+                        .unwrap_or_default();
                     let battery = info.lines().find_map(|l| {
                         let l = l.trim();
                         let rest = l.strip_prefix("Battery Percentage:")?;
                         let open = rest.find('(')?;
-                        rest[open + 1..].trim_end_matches(')').trim().parse::<u8>().ok()
+                        rest[open + 1..]
+                            .trim_end_matches(')')
+                            .trim()
+                            .parse::<u8>()
+                            .ok()
                     });
                     devices.push(BtDevice {
                         mac: mac.to_string(),
@@ -189,7 +227,11 @@ pub fn bt_poll(tx: Sender<NetMsg>) {
                 }
             }
         }
-        let _ = tx.send(NetMsg::Bt { available, powered, devices });
+        let _ = tx.send(NetMsg::Bt {
+            available,
+            powered,
+            devices,
+        });
     });
 }
 

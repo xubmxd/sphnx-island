@@ -34,7 +34,9 @@ pub fn volume_step(delta_percent: i32) {
     } else {
         format!("{}%-", -delta_percent)
     };
-    run_detached(&format!("wpctl set-volume -l 1.0 @DEFAULT_AUDIO_SINK@ {arg}"));
+    run_detached(&format!(
+        "wpctl set-volume -l 1.0 @DEFAULT_AUDIO_SINK@ {arg}"
+    ));
 }
 
 /// `pactl subscribe` as an event source. Returns the child and its (nonblocking) stdout.
@@ -85,8 +87,16 @@ pub fn read_brightness() -> Option<f32> {
     let rd = std::fs::read_dir("/sys/class/backlight").ok()?;
     for e in rd.flatten() {
         let p = e.path();
-        let cur: f32 = std::fs::read_to_string(p.join("brightness")).ok()?.trim().parse().ok()?;
-        let max: f32 = std::fs::read_to_string(p.join("max_brightness")).ok()?.trim().parse().ok()?;
+        let cur: f32 = std::fs::read_to_string(p.join("brightness"))
+            .ok()?
+            .trim()
+            .parse()
+            .ok()?;
+        let max: f32 = std::fs::read_to_string(p.join("max_brightness"))
+            .ok()?
+            .trim()
+            .parse()
+            .ok()?;
         if max > 0.0 {
             return Some((cur / max).clamp(0.0, 1.0));
         }

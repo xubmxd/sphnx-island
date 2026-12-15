@@ -23,7 +23,12 @@ fn fav_path() -> PathBuf {
 
 pub fn load_favs() -> Vec<String> {
     std::fs::read_to_string(fav_path())
-        .map(|t| t.lines().map(|l| l.trim().to_string()).filter(|l| !l.is_empty()).collect())
+        .map(|t| {
+            t.lines()
+                .map(|l| l.trim().to_string())
+                .filter(|l| !l.is_empty())
+                .collect()
+        })
         .unwrap_or_default()
 }
 
@@ -87,7 +92,12 @@ fn parse_desktop(text: &str) -> Option<AppEntry> {
     if name.is_empty() || exec.is_empty() {
         return None;
     }
-    Some(AppEntry { name, exec, icon, terminal })
+    Some(AppEntry {
+        name,
+        exec,
+        icon,
+        terminal,
+    })
 }
 
 /// favs = Some(list): keep only those names. None: everything.
@@ -95,14 +105,20 @@ fn scan(favs: Option<&[String]>) -> Vec<AppEntry> {
     let mut seen: HashMap<String, ()> = HashMap::new();
     let mut out = Vec::new();
     for d in app_dirs() {
-        let Ok(rd) = std::fs::read_dir(&d) else { continue };
+        let Ok(rd) = std::fs::read_dir(&d) else {
+            continue;
+        };
         for e in rd.flatten() {
             let p = e.path();
             if p.extension().and_then(|x| x.to_str()) != Some("desktop") {
                 continue;
             }
-            let Ok(text) = std::fs::read_to_string(&p) else { continue };
-            let Some(app) = parse_desktop(&text) else { continue };
+            let Ok(text) = std::fs::read_to_string(&p) else {
+                continue;
+            };
+            let Some(app) = parse_desktop(&text) else {
+                continue;
+            };
             if let Some(f) = favs {
                 if !f.iter().any(|n| *n == app.name) {
                     continue;
@@ -165,7 +181,9 @@ fn find_icon_file(icon: &str) -> Option<PathBuf> {
         format!("{h}/.local/share/flatpak/exports/share/icons/hicolor"),
         "/var/lib/flatpak/exports/share/icons/hicolor".to_string(),
     ];
-    for size in ["128x128", "96x96", "64x64", "256x256", "48x48", "512x512", "32x32"] {
+    for size in [
+        "128x128", "96x96", "64x64", "256x256", "48x48", "512x512", "32x32",
+    ] {
         for r in &roots {
             let p = PathBuf::from(format!("{r}/{size}/apps/{icon}.png"));
             if p.exists() {
@@ -189,9 +207,15 @@ fn load_icon(icon: &str) -> Option<Pixmap> {
     }
     let path = find_icon_file(icon)?;
     let img = image::open(path).ok()?;
-    let small = img.resize_exact(ICON_PX, ICON_PX, FilterType::Triangle).to_rgba8();
+    let small = img
+        .resize_exact(ICON_PX, ICON_PX, FilterType::Triangle)
+        .to_rgba8();
     let mut pm = Pixmap::new(ICON_PX, ICON_PX)?;
-    for (d, s) in pm.data_mut().chunks_exact_mut(4).zip(small.as_raw().chunks_exact(4)) {
+    for (d, s) in pm
+        .data_mut()
+        .chunks_exact_mut(4)
+        .zip(small.as_raw().chunks_exact(4))
+    {
         let a = s[3] as u32;
         d[0] = ((s[0] as u32 * a + 127) / 255) as u8;
         d[1] = ((s[1] as u32 * a + 127) / 255) as u8;
@@ -269,7 +293,12 @@ impl Launcher {
                 }
             }
         }
-        favs.sort_by_key(|a| self.favs.iter().position(|f| *f == a.name).unwrap_or(usize::MAX));
+        favs.sort_by_key(|a| {
+            self.favs
+                .iter()
+                .position(|f| *f == a.name)
+                .unwrap_or(usize::MAX)
+        });
         favs.extend(others);
         self.results = favs;
         self.cur = 0;
@@ -294,7 +323,9 @@ impl Launcher {
     }
 
     pub fn toggle_fav_at(&mut self, idx: usize) {
-        let Some(app) = self.results.get(idx) else { return };
+        let Some(app) = self.results.get(idx) else {
+            return;
+        };
         let name = app.name.clone();
         if let Some(p) = self.favs.iter().position(|f| *f == name) {
             self.favs.remove(p);

@@ -95,8 +95,18 @@ impl Dash {
         self.bt_available = available;
         self.bt_powered = powered;
         devices.sort_by(|a, b| {
-            let rank = |d: &BtDevice| if d.connected { 0 } else if d.paired { 1 } else { 2 };
-            rank(a).cmp(&rank(b)).then(a.name.to_lowercase().cmp(&b.name.to_lowercase()))
+            let rank = |d: &BtDevice| {
+                if d.connected {
+                    0
+                } else if d.paired {
+                    1
+                } else {
+                    2
+                }
+            };
+            rank(a)
+                .cmp(&rank(b))
+                .then(a.name.to_lowercase().cmp(&b.name.to_lowercase()))
         });
         self.bt_devices = devices;
     }
@@ -105,7 +115,12 @@ impl Dash {
         let n = self.bt_devices.iter().filter(|d| d.connected).count();
         match n {
             0 => "On".to_string(),
-            1 => self.bt_devices.iter().find(|d| d.connected).map(|d| d.name.clone()).unwrap_or_default(),
+            1 => self
+                .bt_devices
+                .iter()
+                .find(|d| d.connected)
+                .map(|d| d.name.clone())
+                .unwrap_or_default(),
             n => format!("{n} Connected"),
         }
     }

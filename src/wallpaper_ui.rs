@@ -82,7 +82,16 @@ pub fn draw(
             WView::Categories => "No categories found",
             WView::Wallpapers => "No wallpapers found",
         };
-        text_centered(pm, &cx.fonts.regular, 14.0, ix + iw / 2.0, center_y, th.c[8], a, msg);
+        text_centered(
+            pm,
+            &cx.fonts.regular,
+            14.0,
+            ix + iw / 2.0,
+            center_y,
+            th.c[8],
+            a,
+            msg,
+        );
     } else {
         let pos = w.pos();
         let base = pos.floor() as i64;
@@ -97,7 +106,11 @@ pub fn draw(
             }
         }
         // far cards first so the centre card ends up on top (PathView itemZ)
-        items.sort_by(|x, y| y.0.abs().partial_cmp(&x.0.abs()).unwrap_or(std::cmp::Ordering::Equal));
+        items.sort_by(|x, y| {
+            y.0.abs()
+                .partial_cmp(&x.0.abs())
+                .unwrap_or(std::cmp::Ordering::Equal)
+        });
         let mut click: Vec<(i64, Hit)> = Vec::new();
         for (d, k, idx) in &items {
             let (xf, sc, op) = slot(*d);
@@ -108,7 +121,12 @@ pub fn draw(
             let (cw, ch) = (220.0 * csc, 135.0 * csc);
             let ccx = ix + iw * xf;
             // wallpapers have a caption below the card, so their column sits 14 px higher
-            let ccy = center_y - if w.view == WView::Wallpapers { 14.0 * sc } else { 0.0 };
+            let ccy = center_y
+                - if w.view == WView::Wallpapers {
+                    14.0 * sc
+                } else {
+                    0.0
+                };
             let (x, y) = (ccx - cw / 2.0, ccy - ch / 2.0);
             let r = 14.0 * csc;
             match w.thumb(*idx) {
@@ -134,24 +152,49 @@ pub fn draw(
                     // QML: black scrim 0.55 (0.35 while hovered) under an icon + centred name
                     let scrim = if is_cur { 0.55 - 0.2 * hover_a } else { 0.55 };
                     fill_rrect(pm, x, y, cw, ch, r, rgba([0, 0, 0], scrim * al));
-                    let st = TextStyle { size: 16.0 * sc, weight: Weight::Semi, tracking: -0.15 };
+                    let st = TextStyle {
+                        size: 16.0 * sc,
+                        weight: Weight::Semi,
+                        tracking: -0.15,
+                    };
                     let title = ui::elide_to(cx.fonts, &st, &w.item_title(*idx), cw - 16.0 * sc);
                     ui::centered(pm, cx.fonts, &st, ccx, ccy, [255, 255, 255], al, &title);
                 }
                 WView::Wallpapers => {
                     if is_cur && hover_a > 0.001 {
-                        fill_rrect(pm, x, y, cw, ch, r, rgba([255, 255, 255], 0.1 * hover_a * al));
+                        fill_rrect(
+                            pm,
+                            x,
+                            y,
+                            cw,
+                            ch,
+                            r,
+                            rgba([255, 255, 255], 0.1 * hover_a * al),
+                        );
                     }
                 }
             }
             if is_cur {
-                stroke_rrect(pm, x + 1.0, y + 1.0, cw - 2.0, ch - 2.0, r, 2.0, rgba([255, 255, 255], 0.1 * al));
+                stroke_rrect(
+                    pm,
+                    x + 1.0,
+                    y + 1.0,
+                    cw - 2.0,
+                    ch - 2.0,
+                    r,
+                    2.0,
+                    rgba([255, 255, 255], 0.1 * al),
+                );
             }
             if w.view == WView::Wallpapers {
                 // QML column: card + 12 px + file name (13 px, elided in the middle)
                 let st = TextStyle {
                     size: 13.0 * sc,
-                    weight: if is_cur { Weight::Semi } else { Weight::Regular },
+                    weight: if is_cur {
+                        Weight::Semi
+                    } else {
+                        Weight::Regular
+                    },
                     tracking: 0.0,
                 };
                 let name = elide_middle(cx, &st, &w.item_title(*idx), 190.0 * sc);
@@ -159,7 +202,16 @@ pub fn draw(
                 ui::centered(pm, cx.fonts, &st, ccx, center_y + 73.5 * sc, col, al, &name);
             }
             if op > 0.3 {
-                click.push((k - w.target_k(), Hit { x, y, w: cw, h: ch, act: Act::WallCard((k - w.target_k()).clamp(-2, 2) as i8) }));
+                click.push((
+                    k - w.target_k(),
+                    Hit {
+                        x,
+                        y,
+                        w: cw,
+                        h: ch,
+                        act: Act::WallCard((k - w.target_k()).clamp(-2, 2) as i8),
+                    },
+                ));
             }
         }
         click.sort_by_key(|(o, _)| o.abs());
@@ -172,23 +224,77 @@ pub fn draw(
     let sx = ix + (iw - 360.0) / 2.0;
     let sy = iy + 14.0;
     let cy = sy + 20.0;
-    fill_rrect(pm, sx, sy, 360.0, 40.0, 20.0, rgba([255, 255, 255], 0.08 * a));
-    stroke_rrect(pm, sx + 0.5, sy + 0.5, 359.0, 39.0, 20.0, 1.0, rgba([255, 255, 255], 0.04 * a));
-    stroke_rrect(pm, sx + 16.0, cy - 6.0, 10.0, 10.0, 5.0, 1.5, rgba(th.c[8], a));
-    line(pm, sx + 25.0, cy + 3.0, sx + 29.0, cy + 7.0, 1.5, rgba(th.c[8], a));
+    fill_rrect(
+        pm,
+        sx,
+        sy,
+        360.0,
+        40.0,
+        20.0,
+        rgba([255, 255, 255], 0.08 * a),
+    );
+    stroke_rrect(
+        pm,
+        sx + 0.5,
+        sy + 0.5,
+        359.0,
+        39.0,
+        20.0,
+        1.0,
+        rgba([255, 255, 255], 0.04 * a),
+    );
+    stroke_rrect(
+        pm,
+        sx + 16.0,
+        cy - 6.0,
+        10.0,
+        10.0,
+        5.0,
+        1.5,
+        rgba(th.c[8], a),
+    );
+    line(
+        pm,
+        sx + 25.0,
+        cy + 3.0,
+        sx + 29.0,
+        cy + 7.0,
+        1.5,
+        rgba(th.c[8], a),
+    );
     let tx = sx + 16.0 + 14.0 + 10.0;
     let max_w = 360.0 - 16.0 - 14.0 - 10.0 - 16.0;
     if w.query.is_empty() {
-        let ph = if w.view == WView::Categories { "Search categories..." } else { "Search wallpapers..." };
+        let ph = if w.view == WView::Categories {
+            "Search categories..."
+        } else {
+            "Search wallpapers..."
+        };
         draw_text(pm, &cx.fonts.regular, 14.0, tx, cy, th.c[8], a, ph);
-        line(pm, tx - 1.0, cy - 8.0, tx - 1.0, cy + 8.0, 1.2, rgba(th.c[15], a * 0.8));
+        line(
+            pm,
+            tx - 1.0,
+            cy - 8.0,
+            tx - 1.0,
+            cy + 8.0,
+            1.2,
+            rgba(th.c[15], a * 0.8),
+        );
     } else {
         let mut shown = w.query.clone();
         while text_width(&cx.fonts.regular, 14.0, &shown) > max_w && !shown.is_empty() {
             shown.remove(0);
         }
         let tw = draw_text(pm, &cx.fonts.regular, 14.0, tx, cy, th.c[15], a, &shown);
-        line(pm, tx + tw + 1.0, cy - 8.0, tx + tw + 1.0, cy + 8.0, 1.2, rgba(th.c[15], a * 0.8));
+        line(
+            pm,
+            tx + tw + 1.0,
+            cy - 8.0,
+            tx + tw + 1.0,
+            cy + 8.0,
+            1.2,
+            rgba(th.c[15], a * 0.8),
+        );
     }
 
     // ---- back label ----
@@ -197,9 +303,29 @@ pub fn draw(
         let by = iy + 22.0 + 11.0;
         line(pm, bx + 7.0, by - 5.0, bx + 2.0, by, 1.6, rgba(th.c[8], a));
         line(pm, bx + 2.0, by, bx + 7.0, by + 5.0, 1.6, rgba(th.c[8], a));
-        let name = elide(&cx.fonts.regular, 14.0, &w.cat_name, (iw - 360.0) / 2.0 - 60.0);
-        let nw = draw_text(pm, &cx.fonts.regular, 14.0, bx + 16.0, by, th.c[8], a, &name);
-        hits.push(Hit { x: bx - 4.0, y: iy + 18.0, w: nw + 16.0 + 16.0, h: 30.0, act: Act::WallBack });
+        let name = elide(
+            &cx.fonts.regular,
+            14.0,
+            &w.cat_name,
+            (iw - 360.0) / 2.0 - 60.0,
+        );
+        let nw = draw_text(
+            pm,
+            &cx.fonts.regular,
+            14.0,
+            bx + 16.0,
+            by,
+            th.c[8],
+            a,
+            &name,
+        );
+        hits.push(Hit {
+            x: bx - 4.0,
+            y: iy + 18.0,
+            w: nw + 16.0 + 16.0,
+            h: 30.0,
+            act: Act::WallBack,
+        });
     }
 
     // ---- delete confirmation overlay ----
@@ -211,7 +337,25 @@ pub fn draw(
         let t = "Delete Wallpaper?";
         let tw = text_width(&cx.fonts.bold, 20.0, t);
         bold(pm, cx, 20.0, mx - tw / 2.0, my - 28.0, th.c[1], a, t);
-        text_centered(pm, &cx.fonts.regular, 14.0, mx, my, th.c[15], a, &elide(&cx.fonts.regular, 14.0, fname, iw - 60.0));
-        text_centered(pm, &cx.fonts.regular, 13.0, mx, my + 26.0, th.c[8], a, "Press [Enter] to confirm or [Esc] to cancel");
+        text_centered(
+            pm,
+            &cx.fonts.regular,
+            14.0,
+            mx,
+            my,
+            th.c[15],
+            a,
+            &elide(&cx.fonts.regular, 14.0, fname, iw - 60.0),
+        );
+        text_centered(
+            pm,
+            &cx.fonts.regular,
+            13.0,
+            mx,
+            my + 26.0,
+            th.c[8],
+            a,
+            "Press [Enter] to confirm or [Esc] to cancel",
+        );
     }
 }

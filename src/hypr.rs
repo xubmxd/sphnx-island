@@ -33,7 +33,12 @@ pub fn open_events() -> Option<UnixStream> {
 
 impl Hypr {
     pub fn new() -> Self {
-        let mut h = Hypr { ids: vec![], active: 1, active_name: "1".into(), buf: vec![] };
+        let mut h = Hypr {
+            ids: vec![],
+            active: 1,
+            active_name: "1".into(),
+            buf: vec![],
+        };
         h.refresh();
         h
     }

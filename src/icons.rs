@@ -26,7 +26,11 @@ fn search(dir: &Path, name: &str, depth: u32, best: &mut Option<(i32, PathBuf)>)
                 .filter_map(|c| c.as_os_str().to_str().and_then(dir_size))
                 .last()
                 .unwrap_or(48) as i32;
-            let score = if ext == "svg" { 1000 } else { 500 - (size - 48).abs() };
+            let score = if ext == "svg" {
+                1000
+            } else {
+                500 - (size - 48).abs()
+            };
             if best.as_ref().map(|(s, _)| score > *s).unwrap_or(true) {
                 *best = Some((score, p));
             }
@@ -35,7 +39,9 @@ fn search(dir: &Path, name: &str, depth: u32, best: &mut Option<(i32, PathBuf)>)
     if depth == 0 {
         return;
     }
-    let Ok(rd) = std::fs::read_dir(dir) else { return };
+    let Ok(rd) = std::fs::read_dir(dir) else {
+        return;
+    };
     for e in rd.flatten() {
         let Ok(ft) = e.file_type() else { continue };
         let skip = e.file_name().to_string_lossy() == "cursors";
@@ -99,14 +105,20 @@ fn render_svg(path: &Path, px: u32) -> Option<Vec<u8>> {
     }
     let s = px as f32 / w.max(h);
     let mut pm = tiny_skia::Pixmap::new(px, px)?;
-    let t = tiny_skia::Transform::from_translate((px as f32 - w * s) / 2.0, (px as f32 - h * s) / 2.0).pre_scale(s, s);
+    let t =
+        tiny_skia::Transform::from_translate((px as f32 - w * s) / 2.0, (px as f32 - h * s) / 2.0)
+            .pre_scale(s, s);
     resvg::render(&tree, t, &mut pm.as_mut());
     Some(demultiply(&pm))
 }
 
 /// Straight-alpha RGBA, `px` x `px`.
 pub fn load_icon_file(path: &Path, px: u32) -> Option<Vec<u8>> {
-    let is_svg = path.extension().and_then(|e| e.to_str()).map(|e| e.eq_ignore_ascii_case("svg")).unwrap_or(false);
+    let is_svg = path
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(|e| e.eq_ignore_ascii_case("svg"))
+        .unwrap_or(false);
     if is_svg {
         render_svg(path, px)
     } else {
@@ -122,7 +134,11 @@ pub fn from_argb_pixmap(entries: &[(i32, i32, Vec<u8>)], px: u32) -> Option<Vec<
         .filter(|(w, h, d)| *w > 0 && *h > 0 && d.len() >= (*w * *h * 4) as usize)
         .min_by_key(|(w, _, _)| {
             let d = *w - px as i32;
-            if d >= 0 { d } else { 10_000 - d }
+            if d >= 0 {
+                d
+            } else {
+                10_000 - d
+            }
         })?;
     let (w, h, data) = (best.0 as u32, best.1 as u32, &best.2);
     let mut rgba = Vec::with_capacity((w * h * 4) as usize);
@@ -169,8 +185,16 @@ pub fn accent(rgba: &[u8]) -> [u8; 4] {
     let mut best_mono: Option<(f32, [u8; 3])> = None;
     for b in order {
         let n = count[b] as f32;
-        let c = [(sum[b][0] as f32 / n) as u8, (sum[b][1] as f32 / n) as u8, (sum[b][2] as f32 / n) as u8];
-        let (s, v) = hsv(c[0] as f32 / 255.0, c[1] as f32 / 255.0, c[2] as f32 / 255.0);
+        let c = [
+            (sum[b][0] as f32 / n) as u8,
+            (sum[b][1] as f32 / n) as u8,
+            (sum[b][2] as f32 / n) as u8,
+        ];
+        let (s, v) = hsv(
+            c[0] as f32 / 255.0,
+            c[1] as f32 / 255.0,
+            c[2] as f32 / 255.0,
+        );
         if s >= 0.25 && v >= 0.15 {
             let score = s * 0.7 + v * 0.3;
             if best_chroma.map(|(sc, _)| score > sc).unwrap_or(true) {

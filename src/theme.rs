@@ -81,14 +81,22 @@ impl Theme {
     }
 
     fn reload(&mut self) {
-        self.mtime = std::fs::metadata(&self.path).and_then(|m| m.modified()).ok();
+        self.mtime = std::fs::metadata(&self.path)
+            .and_then(|m| m.modified())
+            .ok();
         self.set_defaults();
         if !self.pywal {
             return;
         }
-        let Ok(text) = std::fs::read_to_string(&self.path) else { return };
-        let Ok(v) = serde_json::from_str::<serde_json::Value>(&text) else { return };
-        let Some(colors) = v.get("colors") else { return };
+        let Ok(text) = std::fs::read_to_string(&self.path) else {
+            return;
+        };
+        let Ok(v) = serde_json::from_str::<serde_json::Value>(&text) else {
+            return;
+        };
+        let Some(colors) = v.get("colors") else {
+            return;
+        };
         for i in 0..16 {
             if let Some(rgb) = colors
                 .get(format!("color{i}"))
@@ -102,7 +110,9 @@ impl Theme {
 
     /// Returns true when the file changed and colors were reloaded.
     pub fn poll(&mut self) -> bool {
-        let m = std::fs::metadata(&self.path).and_then(|m| m.modified()).ok();
+        let m = std::fs::metadata(&self.path)
+            .and_then(|m| m.modified())
+            .ok();
         if m != self.mtime {
             if self.pywal {
                 self.reload();

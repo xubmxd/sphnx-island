@@ -168,6 +168,14 @@ QML source of truth: `LyricsService.qml`, `LyricsPill.qml`, island order / evict
   y 260 ms OutCubic, opacity 220 ms OutCubic (`lyr_y`, `lyr_a`). The visualizer is never hidden: when paused
   it shows the balanced paused pattern (`vis_mix`), like the omni strip.
 - `z_rank(St::Lyrics) = 7`, `base_scale` default 0.45.
+- **Row layout: `[24 px art] 16 gap [line] gap [32 px bars]`, the line left-aligned at
+  `14 + 24 + 16` and elided at the room's right edge.** The line used to be *centred* in that
+  room, so a row whose text nearly filled it pushed the first glyphs under the album art
+  (reported as "the lyrics is on top of the album art") and a short line drifted with every width
+  change. Never centre it again; a new line still slides vertically.
+- The lyric row is vertically centred in the *content* box (`iy + ih / 2`), not at a fixed
+  `iy + 20`, so a lyric line inside the taller Notch pill (Notch pads the content) does not sit
+  against the top edge. `draw_lyrics` takes the content `h` like every other row.
 - Lyrics text is not assumed to be Latin: the pill goes through the same shaped/fallback path as
   the rest of the UI (see "Non-Latin text" below), so Hindi/Japanese/Urdu lines render normally.
 
@@ -198,6 +206,15 @@ actually playing on the default sink, like cava. Bar heights are the real spectr
   taller or wider than the pill at that frame would survive. The draw skips the whole row of bars
   while `ih - 16 < 4` or the pill is narrower than the bars; `visualizer_bars_stay_inside_the_pill`
   covers the whole morph range.
+- **It is drawn in the panel rect, not in the padded content rect.** `appearance::metrics` inflates
+  an `own_surface` state by `PAD` (24) on each side, and the visualizer pill is only 44 px tall, so
+  its content box was `142 x 0`: the bars were skipped and the pill came out empty ("the
+  visualizer is not working"). `draw_state` therefore receives both the panel rect `(ax, ay, aw,
+  ah)` and the content box `(x, y, w, h)`; a pill that is not a padded card draws across the
+  panel. `the_visualizer_bars_are_drawn_in_both_presets` renders both presets and counts painted
+  rows, so this cannot regress silently. The same hollow-pill bug
+  would come back for any other non-`own_surface` state that starts using the content box
+  (`draw_osd` does: it is 60 px, its box is 252 x 12, so it centres the row in it).
 - It exists only while a track plays and `config::islands.visualizer` is on (`T_VISUAL` settings
   row); click opens `MusicExpanded` and it does not hover-expand like `MusicCompact`. There is no
   tween of its own: the bars are live data. IPC: `toggleVisualizer`, `openVisualizer`,
@@ -244,6 +261,20 @@ cross-fade/scale): do not adopt the spec's 280 ms timings.
   (120 ms) and paused (260 ms).
 - Omni strip: groups 16 px apart, 14 px padding, 220 px minimum, track name capped at 180 px,
   no divider lines. Idle clock is 140 px wide.
+
+## Volume / brightness OSD
+
+`St::Osd` (`draw_osd`, 300 x 60, radius 30) is a transient pill, not a panel with a title:
+
+- One row, vertically centred in the content box: `[glyph] 18 gap [fill bar] [value]`, 20 px side
+  padding. The glyph is the plain speaker / sun (no level-scaled wave marks: they read as noise at
+  20 px); the **bar** carries the level, filled with the tweened `osd` value (150 ms OutQuad,
+  motion-contract table) so a key repeat slides instead of jumping.
+- The label reserves the width of `100%`, so the bar never shifts while the digits change, and
+  the fill is `th.c[5]` normally and `th.c[1]` while the sink is muted (the level is still shown).
+- `App::show_osd` only fires from the resting states (idle/omni/music-compact/visualizer/osd/ws
+  osd), skips the first second and any hover, and re-arms a 2 s `St::Osd` deadline on every
+  change, so holding volume keys keeps it up.
 
 ## Timeline seek (expanded player)
 

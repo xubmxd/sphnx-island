@@ -5,7 +5,7 @@
 //! stay in `island.rs`. Adding a preset means adding a variant here (and its arm in `metrics` /
 //! `style` / `draw_surface` / `clip_path`).
 
-use crate::gfx::{rrect_path, rgba, tf};
+use crate::gfx::{rgba, rrect_path, tf};
 use serde::{Deserialize, Serialize};
 use tiny_skia::{Color, FillRule, Paint, Path, PathBuilder, Pixmap, Stroke};
 
@@ -107,7 +107,11 @@ pub fn to_screen_pt(preset: Appearance, x: f32, y: f32, surf_w: f32) -> (f32, f3
 }
 
 /// Project a logical rect to screen (logical surface) coordinates.
-pub fn to_screen_rect(preset: Appearance, r: (f32, f32, f32, f32), surf_w: f32) -> (f32, f32, f32, f32) {
+pub fn to_screen_rect(
+    preset: Appearance,
+    r: (f32, f32, f32, f32),
+    surf_w: f32,
+) -> (f32, f32, f32, f32) {
     let (x, y, w, h) = r;
     let (sx, sy) = to_screen_pt(preset, x, y, surf_w);
     let s = scale(preset);
@@ -136,10 +140,7 @@ pub fn content_width(preset: Appearance, panel_w: f32) -> f32 {
 /// Top-left of the resting status ring in the logical notch rect: inset from its top-right
 /// corner and vertically centred, so the ring lines up with the time beside it.
 pub fn status_pos(x: f32, y: f32, w: f32, h: f32, size: f32) -> (f32, f32) {
-    (
-        x + w - STATUS_INSET - size,
-        y + ((h - size) / 2.0).max(0.0),
-    )
+    (x + w - STATUS_INSET - size, y + ((h - size) / 2.0).max(0.0))
 }
 
 /// Top-left of the full-size bubble embedded in an expanded panel's right edge (vertically
@@ -199,7 +200,14 @@ pub fn metrics(preset: Appearance, w: f32, h: f32, r: f32, own_surface: bool) ->
 /// Content rect inside the animating panel rect. Classic is `anchors.fill`. Notch insets an
 /// expanded panel by `PAD` on every side; compact states keep the notch box and centre their rows
 /// inside it, so nothing jumps between the two appearances.
-pub fn content_rect(preset: Appearance, ax: f32, ay: f32, aw: f32, ah: f32, expanded: bool) -> (f32, f32, f32, f32) {
+pub fn content_rect(
+    preset: Appearance,
+    ax: f32,
+    ay: f32,
+    aw: f32,
+    ah: f32,
+    expanded: bool,
+) -> (f32, f32, f32, f32) {
     match preset {
         Appearance::Classic => (ax, ay, aw, ah),
         Appearance::Notch if expanded => (
@@ -274,7 +282,16 @@ pub fn clip_path(preset: Appearance, x: f32, y: f32, w: f32, h: f32, r: f32) -> 
 }
 
 /// Draw the island's container background and border for the active preset.
-pub fn draw_surface(preset: Appearance, pm: &mut Pixmap, x: f32, y: f32, w: f32, h: f32, r: f32, base: [u8; 3]) {
+pub fn draw_surface(
+    preset: Appearance,
+    pm: &mut Pixmap,
+    x: f32,
+    y: f32,
+    w: f32,
+    h: f32,
+    r: f32,
+    base: [u8; 3],
+) {
     let st = style(preset, base);
     let fill: Color = rgba(st.bg, st.bg_alpha);
     let path = clip_path(preset, x, y, w, h, r);
@@ -303,7 +320,10 @@ fn stroke_rrect(pm: &mut Pixmap, x: f32, y: f32, w: f32, h: f32, r: f32, lw: f32
         let mut paint = Paint::default();
         paint.set_color(color);
         paint.anti_alias = true;
-        let stroke = Stroke { width: lw, ..Stroke::default() };
+        let stroke = Stroke {
+            width: lw,
+            ..Stroke::default()
+        };
         pm.stroke_path(&p, &paint, &stroke, tf(), None);
     }
 }
@@ -317,21 +337,39 @@ mod tests {
     fn the_notch_rests_at_classics_geometry() {
         // The time fits the 140 px cap (14 px pad + ~46 px text), so the resting notch is exactly
         // Classic's clock pill: same height, same full-radius ends, same width.
-        assert_eq!(metrics(Appearance::Notch, 140.0, 40.0, 20.0, false), (NOTCH_W, NOTCH_H, NOTCH_RADIUS));
+        assert_eq!(
+            metrics(Appearance::Notch, 140.0, 40.0, 20.0, false),
+            (NOTCH_W, NOTCH_H, NOTCH_RADIUS)
+        );
         // Even a narrow time (idle's 140 px row) never shrinks the notch below Classic's pill.
-        assert_eq!(metrics(Appearance::Notch, 104.0, 40.0, 20.0, false), (NOTCH_W, NOTCH_H, NOTCH_RADIUS));
+        assert_eq!(
+            metrics(Appearance::Notch, 104.0, 40.0, 20.0, false),
+            (NOTCH_W, NOTCH_H, NOTCH_RADIUS)
+        );
         // It is drawn at that same size, not shrunk: 140 x 40 on screen, like Classic's clock pill.
         assert_eq!(scale(Appearance::Notch), 1.0);
-        assert_eq!((NOTCH_W * NOTCH_SCALE, NOTCH_H * NOTCH_SCALE), (140.0, 40.0));
+        assert_eq!(
+            (NOTCH_W * NOTCH_SCALE, NOTCH_H * NOTCH_SCALE),
+            (140.0, 40.0)
+        );
         assert_eq!(NOTCH_ZONE, 40.0);
         // A wider row grows sideways at the notch's height.
-        assert_eq!(metrics(Appearance::Notch, 260.0, 40.0, 20.0, false), (260.0, 40.0, 20.0));
+        assert_eq!(
+            metrics(Appearance::Notch, 260.0, 40.0, 20.0, false),
+            (260.0, 40.0, 20.0)
+        );
         // A content-size row (OSD 60 px) keeps its own height.
         let (_, h, r) = metrics(Appearance::Notch, 300.0, 60.0, 30.0, false);
         assert_eq!((h, r), (60.0, 30.0));
         // Classic is untouched.
-        assert_eq!(metrics(Appearance::Classic, 380.0, 336.0, 24.0, true), (380.0, 336.0, 24.0));
-        assert_eq!(metrics(Appearance::Classic, 220.0, 40.0, 20.0, false), (220.0, 40.0, 20.0));
+        assert_eq!(
+            metrics(Appearance::Classic, 380.0, 336.0, 24.0, true),
+            (380.0, 336.0, 24.0)
+        );
+        assert_eq!(
+            metrics(Appearance::Classic, 220.0, 40.0, 20.0, false),
+            (220.0, 40.0, 20.0)
+        );
     }
 
     #[test]
@@ -340,7 +378,7 @@ mod tests {
         let (w, h, r) = metrics(Appearance::Notch, 380.0, 336.0, 24.0, true);
         assert_eq!((w, h), (428.0, 384.0));
         assert_eq!(r, 48.0_f32); // 24 + PAD
-        // Calendar: the three 312 px cards plus one padding on each side.
+                                 // Calendar: the three 312 px cards plus one padding on each side.
         let (w, h, r) = metrics(Appearance::Notch, 348.0, 312.0, 24.0, true);
         assert_eq!((w, h, r), (396.0, 360.0, 48.0));
         // Every "own surface" state is hosted, every row is not.
@@ -356,7 +394,14 @@ mod tests {
         ] {
             assert!(own_surface(st), "{st:?} carries its own surface");
         }
-        for st in [St::Idle, St::Omni, St::OmniExpanded, St::MusicExpanded, St::Visualizer, St::Power] {
+        for st in [
+            St::Idle,
+            St::Omni,
+            St::OmniExpanded,
+            St::MusicExpanded,
+            St::Visualizer,
+            St::Power,
+        ] {
             assert!(!own_surface(st), "{st:?} is a row");
         }
     }
@@ -364,9 +409,15 @@ mod tests {
     #[test]
     fn content_sits_in_the_notch_until_the_panel_expands() {
         // Compact: content keeps the notch box (centred rows do the rest).
-        assert_eq!(content_rect(Appearance::Notch, 465.0, 0.0, 140.0, 40.0, false), (465.0, 0.0, 140.0, 40.0));
+        assert_eq!(
+            content_rect(Appearance::Notch, 465.0, 0.0, 140.0, 40.0, false),
+            (465.0, 0.0, 140.0, 40.0)
+        );
         // Expanded: one padding all round, so the content is Classic-sized and centred.
-        assert_eq!(content_rect(Appearance::Notch, 481.0, 0.0, 428.0, 384.0, true), (505.0, 24.0, 380.0, 336.0));
+        assert_eq!(
+            content_rect(Appearance::Notch, 481.0, 0.0, 428.0, 384.0, true),
+            (505.0, 24.0, 380.0, 336.0)
+        );
         // Classic content still fills the animating island rect.
         assert_eq!(
             content_rect(Appearance::Classic, 10.0, 0.0, 140.0, 40.0, true),
@@ -390,17 +441,29 @@ mod tests {
         // The resting ring sits in the notch's right corner (radius NOTCH_RADIUS, half its height,
         // so the bottom is a perfect semicircle), inside its clip.
         let (bx, by) = status_pos(465.0, 0.0, NOTCH_W, NOTCH_H, STATUS);
-        assert_eq!((bx, by), (465.0 + NOTCH_W - STATUS_INSET - STATUS, (NOTCH_H - STATUS) / 2.0));
+        assert_eq!(
+            (bx, by),
+            (
+                465.0 + NOTCH_W - STATUS_INSET - STATUS,
+                (NOTCH_H - STATUS) / 2.0
+            )
+        );
         assert!(bx + STATUS <= 465.0 + NOTCH_W && by + STATUS <= NOTCH_H);
         // Vertically centred on the time, not pinned to the top edge.
         assert!((by + STATUS / 2.0 - NOTCH_H / 2.0).abs() < 1e-4);
         // The expanded star is embedded in the panel's right edge, vertically centred.
-        assert_eq!(star_pos(481.0, 0.0, 428.0, 384.0), (481.0 + 428.0 - STAR_RIGHT - STAR, 176.0));
+        assert_eq!(
+            star_pos(481.0, 0.0, 428.0, 384.0),
+            (481.0 + 428.0 - STAR_RIGHT - STAR, 176.0)
+        );
         // The time is not covered by the ring, but stays inside the notch.
         let time = 46.0; // ~ HH:MM at 17 px Bold
         let cx = 465.0 + NOTCH_W / 2.0;
         assert!(cx + time / 2.0 < bx, "the time ends before the ring starts");
-        assert!(cx - time / 2.0 >= 465.0 + STATUS_INSET - 1e-4, "the time stays off the edge");
+        assert!(
+            cx - time / 2.0 >= 465.0 + STATUS_INSET - 1e-4,
+            "the time stays off the edge"
+        );
     }
 
     #[test]
@@ -422,7 +485,16 @@ mod tests {
         assert_eq!(card_bg(Appearance::Classic, themed), themed);
 
         let mut pm = Pixmap::new(500, 240).unwrap();
-        draw_surface(Appearance::Notch, &mut pm, 50.0, 0.0, 400.0, 172.0, 28.0, base);
+        draw_surface(
+            Appearance::Notch,
+            &mut pm,
+            50.0,
+            0.0,
+            400.0,
+            172.0,
+            28.0,
+            base,
+        );
         let px = |x: u32, y: u32| {
             let i = ((y * pm.width() + x) * 4) as usize;
             let d = pm.data();
@@ -454,8 +526,14 @@ mod tests {
         assert!(dash.3 > NOTCH_ZONE);
         // Pointer mapping is the exact inverse (the identity here, but it must stay paired with
         // `to_screen_rect` if the projection ever changes).
-        assert_eq!(to_logical_point(Appearance::Notch, 500.0, 30.0, 1000.0), (500.0, 30.0));
-        assert_eq!(to_screen_rect(Appearance::Classic, (10.0, 2.0, 30.0, 40.0), 1000.0), (10.0, 2.0, 30.0, 40.0));
+        assert_eq!(
+            to_logical_point(Appearance::Notch, 500.0, 30.0, 1000.0),
+            (500.0, 30.0)
+        );
+        assert_eq!(
+            to_screen_rect(Appearance::Classic, (10.0, 2.0, 30.0, 40.0), 1000.0),
+            (10.0, 2.0, 30.0, 40.0)
+        );
     }
 
     #[test]
@@ -465,6 +543,9 @@ mod tests {
         assert_eq!(Appearance::Notch.next(), Appearance::Classic);
         let c: Appearance = serde_json::from_str("\"notch\"").unwrap();
         assert_eq!(c, Appearance::Notch);
-        assert_eq!(serde_json::to_string(&Appearance::Notch).unwrap(), "\"notch\"");
+        assert_eq!(
+            serde_json::to_string(&Appearance::Notch).unwrap(),
+            "\"notch\""
+        );
     }
 }

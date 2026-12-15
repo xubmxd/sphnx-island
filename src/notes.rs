@@ -19,7 +19,11 @@ pub struct Todo {
 
 /// `^\s*-\s*\[(\s|x|X)\]\s?(.*)$`
 fn parse_todo_line(l: &str) -> Option<(bool, String)> {
-    let t = l.trim_start().strip_prefix('-')?.trim_start().strip_prefix('[')?;
+    let t = l
+        .trim_start()
+        .strip_prefix('-')?
+        .trim_start()
+        .strip_prefix('[')?;
     let mut it = t.chars();
     let c = it.next()?;
     if !(c.is_whitespace() || c == 'x' || c == 'X') {
@@ -33,7 +37,13 @@ fn parse_todo_line(l: &str) -> Option<(bool, String)> {
 pub fn parse_todos(text: &str) -> Vec<Todo> {
     text.split('\n')
         .enumerate()
-        .filter_map(|(i, l)| parse_todo_line(l).map(|(checked, text)| Todo { line: i, checked, text }))
+        .filter_map(|(i, l)| {
+            parse_todo_line(l).map(|(checked, text)| Todo {
+                line: i,
+                checked,
+                text,
+            })
+        })
         .collect()
 }
 
@@ -101,14 +111,18 @@ impl NotesStore {
     }
 
     fn file_mtime(&self) -> Option<SystemTime> {
-        std::fs::metadata(&self.path).and_then(|m| m.modified()).ok()
+        std::fs::metadata(&self.path)
+            .and_then(|m| m.modified())
+            .ok()
     }
 
     pub fn load(&mut self) {
         self.map = BTreeMap::new();
         self.dirty = false;
         self.mtime = self.file_mtime();
-        let Ok(raw) = std::fs::read_to_string(&self.path) else { return };
+        let Ok(raw) = std::fs::read_to_string(&self.path) else {
+            return;
+        };
         if raw.trim().is_empty() {
             return;
         }
@@ -145,7 +159,9 @@ impl NotesStore {
             return;
         }
         self.dirty = false;
-        let Ok(mut s) = serde_json::to_string_pretty(&self.map) else { return };
+        let Ok(mut s) = serde_json::to_string_pretty(&self.map) else {
+            return;
+        };
         s.push('\n');
         if let Some(dir) = std::path::Path::new(&self.path).parent() {
             let _ = std::fs::create_dir_all(dir);
@@ -161,7 +177,10 @@ impl NotesStore {
     }
 
     pub fn has_note(&self, key: &str) -> bool {
-        self.map.get(key).map(|v| !v.trim().is_empty()).unwrap_or(false)
+        self.map
+            .get(key)
+            .map(|v| !v.trim().is_empty())
+            .unwrap_or(false)
     }
 
     pub fn set_note(&mut self, key: &str, text: &str) {
@@ -221,7 +240,10 @@ mod tests {
 
     #[test]
     fn snippet_strips_todo_markers() {
-        assert_eq!(plain_snippet("hey!\n- [ ] Finish Axiom", 40), "hey! · Finish Axiom");
+        assert_eq!(
+            plain_snippet("hey!\n- [ ] Finish Axiom", 40),
+            "hey! · Finish Axiom"
+        );
         assert_eq!(plain_snippet("abcdefghij", 5), "abcd…");
     }
 

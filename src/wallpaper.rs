@@ -14,7 +14,6 @@ pub const THUMB_W: u32 = 320;
 pub const THUMB_H: u32 = 196;
 pub const MOVE_SECS: f32 = 0.4; // PathView highlightMoveDuration: 400
 
-
 #[derive(Clone, Debug)]
 pub struct Cat {
     pub path: String,
@@ -56,7 +55,11 @@ fn expand(p: &str) -> String {
 
 fn is_image(name: &str) -> bool {
     let l = name.to_lowercase();
-    !name.starts_with('.') && (l.ends_with(".jpg") || l.ends_with(".jpeg") || l.ends_with(".png") || l.ends_with(".webp"))
+    !name.starts_with('.')
+        && (l.ends_with(".jpg")
+            || l.ends_with(".jpeg")
+            || l.ends_with(".png")
+            || l.ends_with(".webp"))
 }
 
 fn file_name(p: &str) -> &str {
@@ -115,11 +118,15 @@ fn display_name(raw: &str) -> String {
 
 /// find -L <dir> -maxdepth 2 -type f -not -name '.*' (jpg/jpeg/png/webp)
 fn collect_images(dir: &str, depth: u32, out: &mut Vec<String>) {
-    let Ok(rd) = std::fs::read_dir(dir) else { return };
+    let Ok(rd) = std::fs::read_dir(dir) else {
+        return;
+    };
     for e in rd.flatten() {
         let p = e.path();
         let name = e.file_name().to_string_lossy().to_string();
-        let Ok(md) = std::fs::metadata(&p) else { continue }; // follows symlinks
+        let Ok(md) = std::fs::metadata(&p) else {
+            continue;
+        }; // follows symlinks
         let ps = p.to_string_lossy().to_string();
         if md.is_file() {
             if is_image(&name) {
@@ -140,11 +147,22 @@ pub fn scan_cats(tx: Sender<WallMsg>) {
         let mut cats = Vec::new();
         for root in [crate::config::get().wallpaper_dir] {
             let root = expand(&root);
-            let Ok(rd) = std::fs::read_dir(&root) else { continue };
+            let Ok(rd) = std::fs::read_dir(&root) else {
+                continue;
+            };
             let mut dirs: Vec<(String, String)> = rd
                 .flatten()
-                .filter(|e| std::fs::metadata(e.path()).map(|m| m.is_dir()).unwrap_or(false))
-                .map(|e| (e.file_name().to_string_lossy().to_string(), e.path().to_string_lossy().to_string()))
+                .filter(|e| {
+                    std::fs::metadata(e.path())
+                        .map(|m| m.is_dir())
+                        .unwrap_or(false)
+                })
+                .map(|e| {
+                    (
+                        e.file_name().to_string_lossy().to_string(),
+                        e.path().to_string_lossy().to_string(),
+                    )
+                })
                 .collect();
             dirs.sort_by(|a, b| a.0.to_lowercase().cmp(&b.0.to_lowercase()));
             for (name, path) in dirs {
@@ -246,7 +264,9 @@ impl Wallpaper {
         self.delete_prompt = None;
         self.rebuild();
         scan_cats(tx.clone());
-        run_backend(tx.clone(), vec!["reindex_all".into()], || WallMsg::Reindexed);
+        run_backend(tx.clone(), vec!["reindex_all".into()], || {
+            WallMsg::Reindexed
+        });
     }
 
     /// Free everything (lists, thumbnails, queue).
@@ -324,7 +344,11 @@ impl Wallpaper {
             return self.target as f32;
         }
         // InOutQuad (QML PathView highlight move)
-        let e = if t < 0.5 { 2.0 * t * t } else { 1.0 - (-2.0 * t + 2.0).powi(2) / 2.0 };
+        let e = if t < 0.5 {
+            2.0 * t * t
+        } else {
+            1.0 - (-2.0 * t + 2.0).powi(2) / 2.0
+        };
         self.slide_from + (self.target as f32 - self.slide_from) * e
     }
 
@@ -349,7 +373,11 @@ impl Wallpaper {
             WView::Categories => self.cats[*self.shown.get(i)?].sample.clone(),
             WView::Wallpapers => self.walls[*self.shown.get(i)?].clone(),
         };
-        if p.is_empty() { None } else { Some(p) }
+        if p.is_empty() {
+            None
+        } else {
+            Some(p)
+        }
     }
 
     pub fn thumb(&self, i: usize) -> Option<&Pixmap> {
@@ -362,7 +390,11 @@ impl Wallpaper {
         if n == 0 {
             return;
         }
-        let new = if self.wraps() { self.target + delta } else { (self.target + delta).clamp(0, n - 1) };
+        let new = if self.wraps() {
+            self.target + delta
+        } else {
+            (self.target + delta).clamp(0, n - 1)
+        };
         if new == self.target {
             return;
         }
@@ -399,7 +431,9 @@ impl Wallpaper {
 
     fn pump(&mut self, tx: &Sender<WallMsg>) {
         while self.inflight < 2 {
-            let Some(p) = self.queue.pop_front() else { break };
+            let Some(p) = self.queue.pop_front() else {
+                break;
+            };
             self.inflight += 1;
             let tx2 = tx.clone();
             spawn(move || {
@@ -421,7 +455,9 @@ impl Wallpaper {
                     if let Some(d) = data {
                         if d.len() == (THUMB_W * THUMB_H * 4) as usize {
                             if let Some(mut pm) = Pixmap::new(THUMB_W, THUMB_H) {
-                                for (dst, s) in pm.data_mut().chunks_exact_mut(4).zip(d.chunks_exact(4)) {
+                                for (dst, s) in
+                                    pm.data_mut().chunks_exact_mut(4).zip(d.chunks_exact(4))
+                                {
                                     let a = s[3] as u32;
                                     dst[0] = ((s[0] as u32 * a + 127) / 255) as u8;
                                     dst[1] = ((s[1] as u32 * a + 127) / 255) as u8;
@@ -512,7 +548,14 @@ impl Wallpaper {
         }
     }
 
-    pub fn handle_key(&mut self, sym: Keysym, utf8: Option<&str>, shift: bool, ctrl: bool, tx: &Sender<WallMsg>) -> KeyRes {
+    pub fn handle_key(
+        &mut self,
+        sym: Keysym,
+        utf8: Option<&str>,
+        shift: bool,
+        ctrl: bool,
+        tx: &Sender<WallMsg>,
+    ) -> KeyRes {
         if let Some(path) = self.delete_prompt.clone() {
             match sym {
                 Keysym::Escape => self.delete_prompt = None,
@@ -554,7 +597,9 @@ impl Wallpaper {
                 if ctrl {
                     return KeyRes::Ignored;
                 }
-                let Some(t) = utf8 else { return KeyRes::Ignored };
+                let Some(t) = utf8 else {
+                    return KeyRes::Ignored;
+                };
                 let t: String = t.chars().filter(|c| !c.is_control()).collect();
                 if t.is_empty() {
                     return KeyRes::Ignored;
@@ -591,10 +636,16 @@ mod tests {
         let mut w = Wallpaper::new();
         w.open = true;
         w.query = "ani".into();
-        assert!(matches!(w.handle_key(Keysym::Escape, None, false, false, &tx), KeyRes::Redraw));
+        assert!(matches!(
+            w.handle_key(Keysym::Escape, None, false, false, &tx),
+            KeyRes::Redraw
+        ));
         assert!(w.query.is_empty(), "first Esc clears the search");
         assert_eq!(w.view, WView::Categories);
-        assert!(matches!(w.handle_key(Keysym::Escape, None, false, false, &tx), KeyRes::Close));
+        assert!(matches!(
+            w.handle_key(Keysym::Escape, None, false, false, &tx),
+            KeyRes::Close
+        ));
     }
 
     #[test]
@@ -603,9 +654,15 @@ mod tests {
         let mut w = Wallpaper::new();
         w.open = true;
         w.view = WView::Wallpapers;
-        assert!(matches!(w.handle_key(Keysym::Escape, None, false, false, &tx), KeyRes::Redraw));
+        assert!(matches!(
+            w.handle_key(Keysym::Escape, None, false, false, &tx),
+            KeyRes::Redraw
+        ));
         assert_eq!(w.view, WView::Categories);
-        assert!(matches!(w.handle_key(Keysym::Escape, None, false, false, &tx), KeyRes::Close));
+        assert!(matches!(
+            w.handle_key(Keysym::Escape, None, false, false, &tx),
+            KeyRes::Close
+        ));
     }
 
     #[test]
@@ -617,6 +674,10 @@ mod tests {
             assert_eq!(w.picker_width(), 420.0 + 380.0 * (n as f32 - 1.0) / 4.0);
         }
         w.shown = (0..9).collect();
-        assert_eq!(w.picker_width(), 800.0, "five visible cards already fill the max");
+        assert_eq!(
+            w.picker_width(),
+            800.0,
+            "five visible cards already fill the max"
+        );
     }
 }

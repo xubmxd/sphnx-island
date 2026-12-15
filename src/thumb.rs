@@ -16,7 +16,9 @@ enum Kind {
 fn sniff(path: &str) -> Kind {
     use std::io::Read;
     let mut b = [0u8; 8];
-    let Ok(mut f) = std::fs::File::open(path) else { return Kind::Other };
+    let Ok(mut f) = std::fs::File::open(path) else {
+        return Kind::Other;
+    };
     if f.read_exact(&mut b).is_err() {
         return Kind::Other;
     }
@@ -31,7 +33,9 @@ fn sniff(path: &str) -> Kind {
 
 fn finish_thumb(img: image::DynamicImage, tw: u32, th: u32) -> Vec<u8> {
     use image::imageops::FilterType;
-    img.resize_to_fill(tw, th, FilterType::Triangle).to_rgba8().into_raw()
+    img.resize_to_fill(tw, th, FilterType::Triangle)
+        .to_rgba8()
+        .into_raw()
 }
 
 fn decode_jpeg_scaled(path: &str, tw: u32, th: u32) -> Option<Vec<u8>> {
@@ -39,7 +43,9 @@ fn decode_jpeg_scaled(path: &str, tw: u32, th: u32) -> Option<Vec<u8>> {
     let f = std::fs::File::open(path).ok()?;
     let mut dec = jpeg_decoder::Decoder::new(BufReader::new(f));
     // Ask for 2x the thumbnail so the final resize has real detail to work with.
-    let (w, h) = dec.scale((tw * 2).min(65535) as u16, (th * 2).min(65535) as u16).ok()?;
+    let (w, h) = dec
+        .scale((tw * 2).min(65535) as u16, (th * 2).min(65535) as u16)
+        .ok()?;
     let fmt = dec.info()?.pixel_format;
     let px = dec.decode().ok()?;
     let (w, h) = (w as u32, h as u32);
@@ -121,7 +127,12 @@ fn decode_png_stream(path: &str, tw: u32, th: u32) -> Option<Vec<u8>> {
 }
 
 fn decode_generic(path: &str, tw: u32, th: u32) -> Option<Vec<u8>> {
-    let img = image::ImageReader::open(path).ok()?.with_guessed_format().ok()?.decode().ok()?;
+    let img = image::ImageReader::open(path)
+        .ok()?
+        .with_guessed_format()
+        .ok()?
+        .decode()
+        .ok()?;
     Some(finish_thumb(img, tw, th))
 }
 
@@ -138,4 +149,3 @@ pub fn decode_cover(path: &str, tw: u32, th: u32) -> Option<Vec<u8>> {
     crate::sys::malloc_trim();
     out
 }
-

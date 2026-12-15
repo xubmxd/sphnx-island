@@ -28,9 +28,21 @@ pub struct TrayOut {
     pub bottom: f32,
 }
 
-const TIP_TITLE: TextStyle = TextStyle { size: 11.0, weight: Weight::Bold, tracking: 0.0 };
-const TIP_DESC: TextStyle = TextStyle { size: 10.0, weight: Weight::Regular, tracking: 0.0 };
-const MENU_TEXT: TextStyle = TextStyle { size: 12.0, weight: Weight::Regular, tracking: 0.0 };
+const TIP_TITLE: TextStyle = TextStyle {
+    size: 11.0,
+    weight: Weight::Bold,
+    tracking: 0.0,
+};
+const TIP_DESC: TextStyle = TextStyle {
+    size: 10.0,
+    weight: Weight::Regular,
+    tracking: 0.0,
+};
+const MENU_TEXT: TextStyle = TextStyle {
+    size: 12.0,
+    weight: Weight::Regular,
+    tracking: 0.0,
+};
 
 pub fn bubble_x(p: &TrayParams, i: usize) -> f32 {
     p.right - BUBBLE - i as f32 * (BUBBLE + SPACING)
@@ -61,9 +73,24 @@ pub fn draw(pm: &mut Pixmap, cx: &Ctx, p: &TrayParams, hits: &mut Vec<Hit>) -> T
         let (ring, rw) = if attention {
             (rgba(th.c[1], a), 3.0)
         } else {
-            (rgba([e.accent[0], e.accent[1], e.accent[2]], a * e.accent[3] as f32 / 255.0), 2.5)
+            (
+                rgba(
+                    [e.accent[0], e.accent[1], e.accent[2]],
+                    a * e.accent[3] as f32 / 255.0,
+                ),
+                2.5,
+            )
         };
-        stroke_rrect(pm, bx + rw / 2.0, by + rw / 2.0, BUBBLE - rw, BUBBLE - rw, 16.0 - rw / 2.0, rw, ring);
+        stroke_rrect(
+            pm,
+            bx + rw / 2.0,
+            by + rw / 2.0,
+            BUBBLE - rw,
+            BUBBLE - rw,
+            16.0 - rw / 2.0,
+            rw,
+            ring,
+        );
         match &e.pix {
             Some(px) => {
                 if let Some(path) = rrect_path(mx - 9.0, my - 9.0, 18.0, 18.0, 0.0) {
@@ -83,8 +110,25 @@ pub fn draw(pm: &mut Pixmap, cx: &Ctx, p: &TrayParams, hits: &mut Vec<Hit>) -> T
             None => {
                 // fallback glyph while the icon is missing
                 let name = if !e.title.is_empty() { &e.title } else { &e.id };
-                let letter: String = name.chars().next().map(|c| c.to_uppercase().to_string()).unwrap_or("?".into());
-                ui::centered(pm, cx.fonts, &TextStyle { size: 13.0, weight: Weight::Bold, tracking: 0.0 }, mx, my, th.c[15], a, &letter);
+                let letter: String = name
+                    .chars()
+                    .next()
+                    .map(|c| c.to_uppercase().to_string())
+                    .unwrap_or("?".into());
+                ui::centered(
+                    pm,
+                    cx.fonts,
+                    &TextStyle {
+                        size: 13.0,
+                        weight: Weight::Bold,
+                        tracking: 0.0,
+                    },
+                    mx,
+                    my,
+                    th.c[15],
+                    a,
+                    &letter,
+                );
             }
         }
         if attention {
@@ -93,7 +137,13 @@ pub fn draw(pm: &mut Pixmap, cx: &Ctx, p: &TrayParams, hits: &mut Vec<Hit>) -> T
         }
         reset_local_transform();
         if t > 0.2 {
-            hits.push(Hit { x: bx, y: by, w: BUBBLE, h: BUBBLE, act: Act::TrayItem(i as u8) });
+            hits.push(Hit {
+                x: bx,
+                y: by,
+                w: BUBBLE,
+                h: BUBBLE,
+                act: Act::TrayItem(i as u8),
+            });
         }
     }
 
@@ -126,16 +176,43 @@ pub fn draw(pm: &mut Pixmap, cx: &Ctx, p: &TrayParams, hits: &mut Vec<Hit>) -> T
             let ty = by + BUBBLE + 6.0;
             let a = p.tip_a.clamp(0.0, 1.0);
             fill_rrect(pm, bx, ty, w, h, 8.0, rgba(th.c[0], a));
-            stroke_rrect(pm, bx + 0.5, ty + 0.5, w - 1.0, h - 1.0, 8.0, 1.0, rgba([255, 255, 255], 0.12 * a));
+            stroke_rrect(
+                pm,
+                bx + 0.5,
+                ty + 0.5,
+                w - 1.0,
+                h - 1.0,
+                8.0,
+                1.0,
+                rgba([255, 255, 255], 0.12 * a),
+            );
             let mut y = ty + 6.0;
             if !title.is_empty() {
                 let t = ui::elide_to(cx.fonts, &TIP_TITLE, &title, w - 20.0);
-                ui::centered(pm, cx.fonts, &TIP_TITLE, bx + w / 2.0, y + 7.0, th.c[15], a, &t);
+                ui::centered(
+                    pm,
+                    cx.fonts,
+                    &TIP_TITLE,
+                    bx + w / 2.0,
+                    y + 7.0,
+                    th.c[15],
+                    a,
+                    &t,
+                );
                 y += 16.0;
             }
             if !desc.is_empty() {
                 let d = ui::elide_to(cx.fonts, &TIP_DESC, &desc, w - 20.0);
-                ui::centered(pm, cx.fonts, &TIP_DESC, bx + w / 2.0, y + 6.0, th.c[8], a, &d);
+                ui::centered(
+                    pm,
+                    cx.fonts,
+                    &TIP_DESC,
+                    bx + w / 2.0,
+                    y + 6.0,
+                    th.c[8],
+                    a,
+                    &d,
+                );
             }
             out.bottom = out.bottom.max(ty + h);
         }
@@ -150,15 +227,35 @@ pub fn draw(pm: &mut Pixmap, cx: &Ctx, p: &TrayParams, hits: &mut Vec<Hit>) -> T
     out
 }
 
-fn draw_menu(pm: &mut Pixmap, cx: &Ctx, p: &TrayParams, mi: usize, by: f32, hits: &mut Vec<Hit>, out: &mut TrayOut) {
+fn draw_menu(
+    pm: &mut Pixmap,
+    cx: &Ctx,
+    p: &TrayParams,
+    mi: usize,
+    by: f32,
+    hits: &mut Vec<Hit>,
+    out: &mut TrayOut,
+) {
     let th = cx.theme;
     let t = p.menu_a.clamp(0.0, 1.0);
     let rows = cx.tray.rows();
     let heights: Vec<f32> = rows
         .iter()
-        .map(|r| if r.item.separator { 9.0 } else if r.depth > 0 { 30.0 } else { 32.0 })
+        .map(|r| {
+            if r.item.separator {
+                9.0
+            } else if r.depth > 0 {
+                30.0
+            } else {
+                32.0
+            }
+        })
         .collect();
-    let col_h = if rows.is_empty() { 20.0 } else { heights.iter().sum::<f32>() + 2.0 * (rows.len() as f32 - 1.0) };
+    let col_h = if rows.is_empty() {
+        20.0
+    } else {
+        heights.iter().sum::<f32>() + 2.0 * (rows.len() as f32 - 1.0)
+    };
     let h = col_h + 16.0;
     let bcx = bubble_x(p, mi) + BUBBLE / 2.0;
     let mx = (bcx - MENU_W / 2.0).clamp(8.0, SURF_W as f32 - MENU_W - 8.0);
@@ -167,11 +264,33 @@ fn draw_menu(pm: &mut Pixmap, cx: &Ctx, p: &TrayParams, mi: usize, by: f32, hits
     // entrance / exit: fade + settle from 0.95, origin top (180 ms OutQuint)
     set_local_transform(0.95 + 0.05 * t, mx + MENU_W / 2.0, my, 0.0);
     fill_rrect(pm, mx, my, MENU_W, h, 12.0, rgba(th.c[0], t));
-    stroke_rrect(pm, mx + 0.5, my + 0.5, MENU_W - 1.0, h - 1.0, 12.0, 1.0, rgba([255, 255, 255], 0.12 * t));
+    stroke_rrect(
+        pm,
+        mx + 0.5,
+        my + 0.5,
+        MENU_W - 1.0,
+        h - 1.0,
+        12.0,
+        1.0,
+        rgba([255, 255, 255], 0.12 * t),
+    );
 
     if rows.is_empty() {
-        let msg = if cx.tray.menu_loading { "Loading…" } else { "No actions" };
-        ui::centered(pm, cx.fonts, &MENU_TEXT, mx + MENU_W / 2.0, my + 8.0 + 10.0, th.c[8], t, msg);
+        let msg = if cx.tray.menu_loading {
+            "Loading…"
+        } else {
+            "No actions"
+        };
+        ui::centered(
+            pm,
+            cx.fonts,
+            &MENU_TEXT,
+            mx + MENU_W / 2.0,
+            my + 8.0 + 10.0,
+            th.c[8],
+            t,
+            msg,
+        );
     }
     let mut y = my + 8.0;
     for (ri, (row, rh)) in rows.iter().zip(heights.iter()).enumerate() {
@@ -220,12 +339,24 @@ fn draw_menu(pm: &mut Pixmap, cx: &Ctx, p: &TrayParams, mi: usize, by: f32, hits
                 }
             }
             if it.enabled && ri < 250 {
-                hits.push(Hit { x: rx, y, w: rw, h: *rh, act: Act::TrayMenuItem(ri as u8) });
+                hits.push(Hit {
+                    x: rx,
+                    y,
+                    w: rw,
+                    h: *rh,
+                    act: Act::TrayMenuItem(ri as u8),
+                });
             }
         }
         y += rh + 2.0;
     }
     reset_local_transform();
-    hits.push(Hit { x: mx, y: my, w: MENU_W, h, act: Act::TrayMenuBg });
+    hits.push(Hit {
+        x: mx,
+        y: my,
+        w: MENU_W,
+        h,
+        act: Act::TrayMenuBg,
+    });
     out.bottom = out.bottom.max(my + h);
 }

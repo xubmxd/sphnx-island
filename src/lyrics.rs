@@ -26,7 +26,13 @@ pub struct Changed {
 
 impl Lyrics {
     pub fn new() -> Self {
-        Lyrics { has: false, loading: false, line: String::new(), prev: String::new(), last_change: Instant::now() }
+        Lyrics {
+            has: false,
+            loading: false,
+            line: String::new(),
+            prev: String::new(),
+            last_change: Instant::now(),
+        }
     }
 
     pub fn available(&self) -> bool {
@@ -39,11 +45,16 @@ impl Lyrics {
         self.loading = false;
         self.line.clear();
         self.prev.clear();
-        Changed { avail: before.0 != self.available(), line: before.1 != self.line }
+        Changed {
+            avail: before.0 != self.available(),
+            line: before.1 != self.line,
+        }
     }
 
     pub fn handle(&mut self, v: &serde_json::Value) -> Changed {
-        let Some(t) = v.get("type").and_then(|x| x.as_str()) else { return Changed::default() };
+        let Some(t) = v.get("type").and_then(|x| x.as_str()) else {
+            return Changed::default();
+        };
         let before = (self.available(), self.line.clone());
         match t {
             "status" => match v.get("status").and_then(|x| x.as_str()) {
@@ -73,12 +84,18 @@ impl Lyrics {
             }
             _ => {}
         }
-        Changed { avail: before.0 != self.available(), line: before.1 != self.line }
+        Changed {
+            avail: before.0 != self.available(),
+            line: before.1 != self.line,
+        }
     }
 }
 
 pub fn backend_path() -> String {
-    format!("{}/.local/bin/lyricsmpris", std::env::var("HOME").unwrap_or_default())
+    format!(
+        "{}/.local/bin/lyricsmpris",
+        std::env::var("HOME").unwrap_or_default()
+    )
 }
 
 /// Start the backend; None when it is not installed.

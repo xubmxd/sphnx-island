@@ -1,10 +1,10 @@
 //! tiny-skia + ab_glyph helpers.
 
 use ab_glyph::{point, Font, FontVec, GlyphId, OutlinedGlyph, PxScale, ScaleFont};
-use unicode_script::{Script, UnicodeScript};
 use std::path::Path as FsPath;
 use std::sync::{Arc, Mutex, OnceLock};
 use tiny_skia::*;
+use unicode_script::{Script, UnicodeScript};
 
 static SCALE_BITS: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0x3f80_0000);
 
@@ -131,7 +131,10 @@ fn content_center() -> (f32, f32) {
 
 /// Text coverage exponent: lower = heavier/brighter text. ISLAND_TEXT_GAMMA overrides.
 pub fn set_text_gamma(g: f32) {
-    GAMMA_BITS.store(g.clamp(0.3, 1.2).to_bits(), std::sync::atomic::Ordering::Relaxed);
+    GAMMA_BITS.store(
+        g.clamp(0.3, 1.2).to_bits(),
+        std::sync::atomic::Ordering::Relaxed,
+    );
 }
 
 fn text_gamma() -> f32 {
@@ -165,7 +168,11 @@ pub fn tf() -> Transform {
         return base;
     }
     let (r, ox, oy, tx) = local_transform();
-    base.pre_concat(Transform::from_translate(ox + tx, oy).pre_scale(r, r).pre_translate(-ox, -oy))
+    base.pre_concat(
+        Transform::from_translate(ox + tx, oy)
+            .pre_scale(r, r)
+            .pre_translate(-ox, -oy),
+    )
 }
 
 pub struct Fonts {
@@ -200,7 +207,6 @@ impl Fonts {
     }
 }
 
-
 static TRACK_BITS: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
 
 /// Letter spacing in logical px applied by `text_width` / `draw_text` until reset to 0.
@@ -216,7 +222,9 @@ fn walk(dir: &FsPath, depth: u32, f: &mut dyn FnMut(&FsPath)) {
     if depth == 0 {
         return;
     }
-    let Ok(rd) = std::fs::read_dir(dir) else { return };
+    let Ok(rd) = std::fs::read_dir(dir) else {
+        return;
+    };
     for e in rd.flatten() {
         let p = e.path();
         if p.is_dir() {
@@ -346,7 +354,9 @@ impl FbCache {
         let path = self.lookup(name)?;
         let bytes = std::fs::read(path).ok()?;
         let font = FontVec::try_from_vec(bytes).ok()?;
-        self.faces.push(FbFace { font: Arc::new(font) });
+        self.faces.push(FbFace {
+            font: Arc::new(font),
+        });
         Some(self.faces.len() - 1)
     }
 
@@ -363,13 +373,17 @@ impl FbCache {
             for d in &dirs {
                 walk(FsPath::new(d), 6, &mut |p| {
                     if let Some(n) = p.file_name().and_then(|n| n.to_str()) {
-                        map.entry(n.to_ascii_lowercase()).or_insert_with(|| p.to_path_buf());
+                        map.entry(n.to_ascii_lowercase())
+                            .or_insert_with(|| p.to_path_buf());
                     }
                 });
             }
             self.index = Some(map);
         }
-        self.index.as_ref()?.get(&name.to_ascii_lowercase()).cloned()
+        self.index
+            .as_ref()?
+            .get(&name.to_ascii_lowercase())
+            .cloned()
     }
 
     /// Load fallback faces until one covers the char; returns its index.
@@ -488,12 +502,18 @@ struct SRun {
 }
 
 fn shape_into(font: &FontVec, text: &str, px: f32, rtl: bool, out: &mut Vec<SGlyph>) {
-    let Some(face) = rustybuzz::Face::from_slice(font.as_slice(), 0) else { return };
+    let Some(face) = rustybuzz::Face::from_slice(font.as_slice(), 0) else {
+        return;
+    };
     let upem = face.units_per_em().max(1) as f32;
     let units = px / upem;
     let mut buf = rustybuzz::UnicodeBuffer::new();
     buf.push_str(text);
-    buf.set_direction(if rtl { rustybuzz::Direction::RightToLeft } else { rustybuzz::Direction::LeftToRight });
+    buf.set_direction(if rtl {
+        rustybuzz::Direction::RightToLeft
+    } else {
+        rustybuzz::Direction::LeftToRight
+    });
     buf.guess_segment_properties();
     let shaped = rustybuzz::shape(&face, &[], buf);
     // one scale lookup per run, not per glyph
@@ -506,7 +526,11 @@ fn shape_into(font: &FontVec, text: &str, px: f32, rtl: bool, out: &mut Vec<SGly
             gid: i.glyph_id as u16,
             x: p.x_offset as f32 * units,
             y: p.y_offset as f32 * units,
-            adv: if i.glyph_id == 0 { 0.0 } else { sf.h_advance(GlyphId(i.glyph_id as u16)) },
+            adv: if i.glyph_id == 0 {
+                0.0
+            } else {
+                sf.h_advance(GlyphId(i.glyph_id as u16))
+            },
         });
     out.extend(glyphs);
 }
@@ -515,7 +539,9 @@ fn shape_into(font: &FontVec, text: &str, px: f32, rtl: bool, out: &mut Vec<SGly
 /// (RTL runs are split in logical order and drawn right-to-left).
 fn shaped_runs(primary: &FontVec, s: &str, px: f32) -> Vec<SRun> {
     let bidi = unicode_bidi::BidiInfo::new(s, None);
-    let Some(para) = bidi.paragraphs.first() else { return Vec::new() };
+    let Some(para) = bidi.paragraphs.first() else {
+        return Vec::new();
+    };
     let (levels, runs) = bidi.visual_runs(para, para.range.clone());
     let mut out: Vec<SRun> = Vec::new();
     for range in runs {
@@ -536,7 +562,12 @@ fn shaped_runs(primary: &FontVec, s: &str, px: f32) -> Vec<SRun> {
         for (id, r) in subs {
             let font = match id {
                 FaceId::Primary => None,
-                FaceId::Fb(i) => fb_cache().lock().unwrap().faces.get(i).map(|f| f.font.clone()),
+                FaceId::Fb(i) => fb_cache()
+                    .lock()
+                    .unwrap()
+                    .faces
+                    .get(i)
+                    .map(|f| f.font.clone()),
             };
             let face: &FontVec = font.as_deref().unwrap_or(primary);
             let mut glyphs = Vec::new();
@@ -548,7 +579,15 @@ fn shaped_runs(primary: &FontVec, s: &str, px: f32) -> Vec<SRun> {
 }
 
 /// Alpha-blend one rasterized glyph into the buffer (coverage gamma + opacity).
-fn blit_glyph(og: &OutlinedGlyph, data: &mut [u8], pw: i32, ph: i32, color: [u8; 3], alpha: f32, gamma: f32) {
+fn blit_glyph(
+    og: &OutlinedGlyph,
+    data: &mut [u8],
+    pw: i32,
+    ph: i32,
+    color: [u8; 3],
+    alpha: f32,
+    gamma: f32,
+) {
     let b = og.px_bounds();
     let (bx, by) = (b.min.x as i32, b.min.y as i32);
     og.draw(|gx, gy, cov| {
@@ -574,7 +613,11 @@ fn blit_glyph(og: &OutlinedGlyph, data: &mut [u8], pw: i32, ph: i32, color: [u8;
 impl Fonts {
     /// Resolution order (Tide): Inter Display -> Inter -> variable Inter -> DejaVu/Liberation/Noto.
     pub fn load() -> Result<Fonts, String> {
-        let variable = find_font(&["InterVariable.ttf", "Inter-Variable.ttf", "InterDisplay-Variable.ttf"]);
+        let variable = find_font(&[
+            "InterVariable.ttf",
+            "Inter-Variable.ttf",
+            "InterDisplay-Variable.ttf",
+        ]);
 
         let regular = static_font(&[
             "InterDisplay-Regular.ttf",
@@ -584,7 +627,12 @@ impl Fonts {
         ])
         .or_else(|| variable.as_ref().and_then(|v| variable_instance(v, 400.0)))
         .or_else(|| {
-            static_font(&["Inter.ttf", "DejaVuSans.ttf", "LiberationSans-Regular.ttf", "NotoSans-Regular.ttf"])
+            static_font(&[
+                "Inter.ttf",
+                "DejaVuSans.ttf",
+                "LiberationSans-Regular.ttf",
+                "NotoSans-Regular.ttf",
+            ])
         })
         .ok_or("no usable font found (install Inter or DejaVu)")?;
 
@@ -595,12 +643,19 @@ impl Fonts {
             "Inter-Bold.otf",
         ])
         .or_else(|| variable.as_ref().and_then(|v| variable_instance(v, 700.0)))
-        .or_else(|| static_font(&["DejaVuSans-Bold.ttf", "LiberationSans-Bold.ttf", "NotoSans-Bold.ttf"]));
+        .or_else(|| {
+            static_font(&[
+                "DejaVuSans-Bold.ttf",
+                "LiberationSans-Bold.ttf",
+                "NotoSans-Bold.ttf",
+            ])
+        });
         let (bold, fake_bold) = match real_bold {
             Some(b) => (b, false),
             None => {
-                let again = static_font(&["Inter-Regular.ttf", "InterVariable.ttf", "DejaVuSans.ttf"])
-                    .ok_or("font reload failed")?;
+                let again =
+                    static_font(&["Inter-Regular.ttf", "InterVariable.ttf", "DejaVuSans.ttf"])
+                        .ok_or("font reload failed")?;
                 (again, true)
             }
         };
@@ -620,7 +675,13 @@ impl Fonts {
         ])
         .or_else(|| variable.as_ref().and_then(|v| variable_instance(v, 600.0)));
 
-        Ok(Fonts { regular, bold, fake_bold, medium, semibold })
+        Ok(Fonts {
+            regular,
+            bold,
+            fake_bold,
+            medium,
+            semibold,
+        })
     }
 }
 
@@ -700,7 +761,11 @@ pub fn draw_text(
     // local card transform (scale about a point + x shift), applied before the content scale
     let (lr, lox, loy, ltx) = local_transform();
     let local_on = local_active();
-    let x = if local_on { lox + lr * (x - lox) + ltx } else { x };
+    let x = if local_on {
+        lox + lr * (x - lox) + ltx
+    } else {
+        x
+    };
     let cy = if local_on { loy + lr * (cy - loy) } else { cy };
     let gs = gscale();
     let cs = content_scale();
@@ -720,14 +785,22 @@ pub fn draw_text(
     let baseline0 = cy * gs + (base.ascent() + base.descent()) / 2.0;
     let (ccx, ccy) = content_center();
     let (ccx, ccy) = (ccx * gs, ccy * gs);
-    let baseline_f = if scaled { ccy + (baseline0 - ccy) * cs } else { baseline0 };
+    let baseline_f = if scaled {
+        ccy + (baseline0 - ccy) * cs
+    } else {
+        baseline0
+    };
     // scene transform is applied in logical surface space, then mapped to device pixels
     let scene_origin = spy * gs;
     let baseline_f = scene_origin + sc * (baseline_f - scene_origin);
     let baseline = if snap { baseline_f.round() } else { baseline_f };
     let (pw, ph) = (pm.width() as i32, pm.height() as i32);
     let data = pm.data_mut();
-    let x0 = if scaled { ccx + (x * gs - ccx) * cs } else { x * gs };
+    let x0 = if scaled {
+        ccx + (x * gs - ccx) * cs
+    } else {
+        x * gs
+    };
     let scene_x = spx * gs;
     let x0 = scene_x + sc * (x0 - scene_x);
     if needs_shaping(font, s) {
@@ -763,7 +836,8 @@ pub fn draw_text(
         }
         // snap glyph origin to a whole pixel: vertical stems stay crisp
         let gx = if snap { cx.round() } else { cx };
-        let glyph = id.with_scale_and_position(PxScale::from(px * gs * cs * sc), point(gx, baseline));
+        let glyph =
+            id.with_scale_and_position(PxScale::from(px * gs * cs * sc), point(gx, baseline));
         if let Some(og) = font.outline_glyph(glyph) {
             blit_glyph(&og, data, pw, ph, color, alpha, gamma);
         }
@@ -771,7 +845,11 @@ pub fn draw_text(
         prev = Some(id);
     }
     let adv = (cx - x0) / (gs * cs * sc);
-    if local_on { adv / lr } else { adv }
+    if local_on {
+        adv / lr
+    } else {
+        adv
+    }
 }
 
 pub fn text_centered(
@@ -817,12 +895,24 @@ pub fn fill_rrect(pm: &mut Pixmap, x: f32, y: f32, w: f32, h: f32, r: f32, color
     }
 }
 
-pub fn stroke_rrect(pm: &mut Pixmap, x: f32, y: f32, w: f32, h: f32, r: f32, lw: f32, color: Color) {
+pub fn stroke_rrect(
+    pm: &mut Pixmap,
+    x: f32,
+    y: f32,
+    w: f32,
+    h: f32,
+    r: f32,
+    lw: f32,
+    color: Color,
+) {
     if let Some(p) = rrect_path(x, y, w, h, r) {
         let mut paint = Paint::default();
         paint.set_color(color);
         paint.anti_alias = true;
-        let stroke = Stroke { width: lw, ..Stroke::default() };
+        let stroke = Stroke {
+            width: lw,
+            ..Stroke::default()
+        };
         pm.stroke_path(&p, &paint, &stroke, tf(), None);
     }
 }
@@ -839,7 +929,11 @@ pub fn line(pm: &mut Pixmap, x1: f32, y1: f32, x2: f32, y2: f32, lw: f32, color:
         let mut paint = Paint::default();
         paint.set_color(color);
         paint.anti_alias = true;
-        let stroke = Stroke { width: lw, line_cap: LineCap::Round, ..Stroke::default() };
+        let stroke = Stroke {
+            width: lw,
+            line_cap: LineCap::Round,
+            ..Stroke::default()
+        };
         pm.stroke_path(&p, &paint, &stroke, tf(), None);
     }
 }
@@ -869,7 +963,11 @@ pub fn wrap(font: &FontVec, px: f32, s: &str, max_w: f32, max_lines: usize) -> V
             pieces.push(word.to_string());
         }
         for piece in pieces {
-            let cand = if cur.is_empty() { piece.clone() } else { format!("{cur} {piece}") };
+            let cand = if cur.is_empty() {
+                piece.clone()
+            } else {
+                format!("{cur} {piece}")
+            };
             if text_width(font, px, &cand) <= max_w {
                 cur = cand;
             } else {
@@ -988,8 +1086,24 @@ pub fn apply_mask_rect(pm: &mut Pixmap, mask: &Mask, x0: f32, y0: f32, x1: f32, 
 
 /// Simple bell glyph built from shapes. `s` = scale (1.0 ~ 14px tall).
 pub fn bell(pm: &mut Pixmap, cx: f32, cy: f32, s: f32, color: Color) {
-    fill_rrect(pm, cx - 4.5 * s, cy - 6.0 * s, 9.0 * s, 9.0 * s, 4.5 * s, color);
-    fill_rrect(pm, cx - 6.5 * s, cy + 1.0 * s, 13.0 * s, 3.0 * s, 1.5 * s, color);
+    fill_rrect(
+        pm,
+        cx - 4.5 * s,
+        cy - 6.0 * s,
+        9.0 * s,
+        9.0 * s,
+        4.5 * s,
+        color,
+    );
+    fill_rrect(
+        pm,
+        cx - 6.5 * s,
+        cy + 1.0 * s,
+        13.0 * s,
+        3.0 * s,
+        1.5 * s,
+        color,
+    );
     fill_circle(pm, cx, cy + 6.5 * s, 1.8 * s, color);
 }
 
@@ -1047,7 +1161,11 @@ mod tests {
                         assert!((a - b).abs() <= 1, "{x},{y}[{k}]: {a} vs {b}");
                     }
                 } else {
-                    assert_eq!(&rect.data()[i..i + 4], &base.data()[i..i + 4], "{x},{y} changed");
+                    assert_eq!(
+                        &rect.data()[i..i + 4],
+                        &base.data()[i..i + 4],
+                        "{x},{y} changed"
+                    );
                 }
             }
         }
@@ -1098,7 +1216,10 @@ mod tests {
         assert_eq!(n, 1, "conjunct not shaped: {n} glyphs");
         let mut pm = Pixmap::new(200, 40).unwrap();
         let drawn = draw_text(&mut pm, &f, 16.0, 8.0, 20.0, [255, 255, 255], 1.0, "नमस्ते");
-        assert!((drawn - w).abs() < 1.0, "measure/draw disagree: {w} vs {drawn}");
+        assert!(
+            (drawn - w).abs() < 1.0,
+            "measure/draw disagree: {w} vs {drawn}"
+        );
         assert!(ink(&pm) > 40, "almost no ink drawn");
     }
 
@@ -1106,7 +1227,11 @@ mod tests {
     fn other_scripts_render() {
         let _g = lock_render();
         let Some(f) = primary() else { return };
-        for (text, probe) in [("こんにちは世界", 'こ'), ("تم کیسے ہو", 'ت'), ("שלום עולם", 'ש')] {
+        for (text, probe) in [
+            ("こんにちは世界", 'こ'),
+            ("تم کیسے ہو", 'ت'),
+            ("שלום עולם", 'ש'),
+        ] {
             if fb_cache().lock().unwrap().find(probe).is_none() {
                 continue; // font not installed
             }

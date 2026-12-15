@@ -44,10 +44,14 @@ fn spawn<F: FnOnce() + Send + 'static>(f: F) {
 }
 
 fn collect_gifs(dir: &str, out: &mut Vec<String>) {
-    let Ok(rd) = std::fs::read_dir(dir) else { return };
+    let Ok(rd) = std::fs::read_dir(dir) else {
+        return;
+    };
     for e in rd.flatten() {
         let p = e.path();
-        let Ok(md) = std::fs::metadata(&p) else { continue };
+        let Ok(md) = std::fs::metadata(&p) else {
+            continue;
+        };
         let ps = p.to_string_lossy().to_string();
         if md.is_dir() {
             collect_gifs(&ps, out);
@@ -62,26 +66,39 @@ fn collect_gifs(dir: &str, out: &mut Vec<String>) {
 fn reindex() {
     let dir = root();
     let _ = std::fs::create_dir_all(&dir);
-    let Ok(rd) = std::fs::read_dir(&dir) else { return };
+    let Ok(rd) = std::fs::read_dir(&dir) else {
+        return;
+    };
     let mut files: Vec<(std::time::SystemTime, std::path::PathBuf)> = rd
         .flatten()
         .filter(|e| {
             let n = e.file_name().to_string_lossy().to_lowercase();
             e.path().is_file() && n.ends_with(".gif")
         })
-        .map(|e| (e.metadata().and_then(|m| m.modified()).unwrap_or(std::time::UNIX_EPOCH), e.path()))
+        .map(|e| {
+            (
+                e.metadata()
+                    .and_then(|m| m.modified())
+                    .unwrap_or(std::time::UNIX_EPOCH),
+                e.path(),
+            )
+        })
         .collect();
     files.sort();
     let pid = std::process::id();
     let mut tmps = Vec::new();
     for (i, (_, p)) in files.iter().enumerate() {
-        let tmp = std::path::Path::new(&dir).join(format!(".gif_reindex_tmp_{pid}_{:04}.gif", i + 1));
+        let tmp =
+            std::path::Path::new(&dir).join(format!(".gif_reindex_tmp_{pid}_{:04}.gif", i + 1));
         if std::fs::rename(p, &tmp).is_ok() {
             tmps.push(tmp);
         }
     }
     for (i, tmp) in tmps.iter().enumerate() {
-        let _ = std::fs::rename(tmp, std::path::Path::new(&dir).join(format!("gif{:02}.gif", i + 1)));
+        let _ = std::fs::rename(
+            tmp,
+            std::path::Path::new(&dir).join(format!("gif{:02}.gif", i + 1)),
+        );
     }
 }
 
@@ -299,7 +316,9 @@ impl GifPicker {
     }
 
     pub fn name(&self, i: usize) -> String {
-        self.path(i).map(|p| file_name(p).to_string()).unwrap_or_default()
+        self.path(i)
+            .map(|p| file_name(p).to_string())
+            .unwrap_or_default()
     }
 
     pub fn pos(&self) -> f32 {
@@ -307,7 +326,11 @@ impl GifPicker {
         if t >= 1.0 {
             return self.target as f32;
         }
-        let e = if t < 0.5 { 2.0 * t * t } else { 1.0 - (-2.0 * t + 2.0).powi(2) / 2.0 };
+        let e = if t < 0.5 {
+            2.0 * t * t
+        } else {
+            1.0 - (-2.0 * t + 2.0).powi(2) / 2.0
+        };
         self.slide_from + (self.target as f32 - self.slide_from) * e
     }
 
@@ -333,7 +356,11 @@ impl GifPicker {
         if n == 0 {
             return;
         }
-        let new = if self.wraps() { self.target + delta } else { (self.target + delta).clamp(0, n - 1) };
+        let new = if self.wraps() {
+            self.target + delta
+        } else {
+            (self.target + delta).clamp(0, n - 1)
+        };
         if new == self.target {
             return;
         }
@@ -345,7 +372,8 @@ impl GifPicker {
 
     pub fn click_offset(&mut self, d: i64, tx: &Sender<GifMsg>) -> Option<String> {
         if d == 0 {
-            self.current().and_then(|i| self.path(i).map(|s| s.to_string()))
+            self.current()
+                .and_then(|i| self.path(i).map(|s| s.to_string()))
         } else {
             self.step(d, tx);
             None
@@ -358,7 +386,10 @@ impl GifPicker {
     }
 
     fn want_player(&mut self) {
-        let cur = self.current().and_then(|i| self.path(i).map(|s| s.to_string())).unwrap_or_default();
+        let cur = self
+            .current()
+            .and_then(|i| self.path(i).map(|s| s.to_string()))
+            .unwrap_or_default();
         if cur == self.played {
             return;
         }
@@ -398,7 +429,9 @@ impl GifPicker {
 
     fn pump(&mut self, tx: &Sender<GifMsg>) {
         while self.inflight < 2 {
-            let Some(p) = self.queue.pop_front() else { break };
+            let Some(p) = self.queue.pop_front() else {
+                break;
+            };
             self.inflight += 1;
             let t = tx.clone();
             spawn(move || {
@@ -485,7 +518,14 @@ impl GifPicker {
         }
     }
 
-    pub fn handle_key(&mut self, sym: Keysym, utf8: Option<&str>, shift: bool, ctrl: bool, tx: &Sender<GifMsg>) -> KeyRes {
+    pub fn handle_key(
+        &mut self,
+        sym: Keysym,
+        utf8: Option<&str>,
+        shift: bool,
+        ctrl: bool,
+        tx: &Sender<GifMsg>,
+    ) -> KeyRes {
         if let Some(path) = self.delete_prompt.clone() {
             match sym {
                 Keysym::Escape => self.delete_prompt = None,
@@ -498,7 +538,10 @@ impl GifPicker {
             return KeyRes::Redraw;
         }
         if sym == Keysym::Delete && shift {
-            if let Some(p) = self.current().and_then(|i| self.path(i).map(|s| s.to_string())) {
+            if let Some(p) = self
+                .current()
+                .and_then(|i| self.path(i).map(|s| s.to_string()))
+            {
                 self.delete_prompt = Some(p);
             }
             return KeyRes::Redraw;
@@ -522,7 +565,9 @@ impl GifPicker {
                     if ctrl {
                         return KeyRes::Ignored;
                     }
-                    let Some(t) = utf8 else { return KeyRes::Ignored };
+                    let Some(t) = utf8 else {
+                        return KeyRes::Ignored;
+                    };
                     let t: String = t.chars().filter(|c| !c.is_control()).collect();
                     if t.is_empty() {
                         return KeyRes::Ignored;
@@ -538,7 +583,10 @@ impl GifPicker {
             Keysym::Left => self.step(-1, tx),
             Keysym::Right => self.step(1, tx),
             Keysym::Return | Keysym::KP_Enter => {
-                if let Some(p) = self.current().and_then(|i| self.path(i).map(|s| s.to_string())) {
+                if let Some(p) = self
+                    .current()
+                    .and_then(|i| self.path(i).map(|s| s.to_string()))
+                {
                     Self::apply(&p);
                 }
             }

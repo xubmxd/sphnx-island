@@ -191,7 +191,11 @@ impl AgentModel {
     }
 
     fn push(&mut self, role: Role, text: impl Into<String>, detail: impl Into<String>) {
-        self.entries.push(Entry { role, text: text.into(), detail: detail.into() });
+        self.entries.push(Entry {
+            role,
+            text: text.into(),
+            detail: detail.into(),
+        });
         if self.entries.len() > MAX_ENTRIES {
             let drop = self.entries.len() - MAX_ENTRIES;
             self.entries.drain(..drop);
@@ -212,7 +216,13 @@ impl AgentModel {
                 self.status = Status::Offline;
                 self.approval = None;
             }
-            AgentMsg::Snapshot { entries, status, auto, full, approval } => {
+            AgentMsg::Snapshot {
+                entries,
+                status,
+                auto,
+                full,
+                approval,
+            } => {
                 self.entries = entries;
                 self.status = status;
                 self.auto = auto;
@@ -268,7 +278,10 @@ impl AgentModel {
 // ---------------------------------------------------------------- wire parsing
 
 fn str_field(v: &Value, key: &str) -> String {
-    v.get(key).and_then(|x| x.as_str()).unwrap_or_default().to_string()
+    v.get(key)
+        .and_then(|x| x.as_str())
+        .unwrap_or_default()
+        .to_string()
 }
 
 fn parse_entry(v: &Value) -> Option<Entry> {
@@ -308,7 +321,10 @@ pub fn parse_wire(line: &str) -> Option<AgentMsg> {
                 entries,
                 status: Status::parse(&str_field(&v, "status")),
                 auto: v.get("auto").and_then(|x| x.as_bool()).unwrap_or(false),
-                full: v.get("full_access").and_then(|x| x.as_bool()).unwrap_or(false),
+                full: v
+                    .get("full_access")
+                    .and_then(|x| x.as_bool())
+                    .unwrap_or(false),
                 approval: v.get("approval").and_then(parse_approval),
             })
         }
@@ -376,7 +392,9 @@ fn connect(sock: &str, cmd: &str, last_spawn: &mut Option<Instant>) -> Option<Un
         if let Ok(s) = UnixStream::connect(sock) {
             return Some(s);
         }
-        let may_spawn = last_spawn.map(|t| t.elapsed() > Duration::from_secs(5)).unwrap_or(true);
+        let may_spawn = last_spawn
+            .map(|t| t.elapsed() > Duration::from_secs(5))
+            .unwrap_or(true);
         if attempt == 0 && may_spawn {
             spawn_daemon(cmd);
             *last_spawn = Some(Instant::now());
@@ -396,9 +414,7 @@ fn write_cmd(w: &mut UnixStream, cmd: AgentCmd) -> bool {
     match cmd {
         AgentCmd::SetEnabled(_) | AgentCmd::SetCmd(_) => true,
         AgentCmd::SetAuto(on) => send_obj(w, json!({"v":1,"type":"set_auto","on":on})),
-        AgentCmd::SetFullAccess(on) => {
-            send_obj(w, json!({"v":1,"type":"set_full_access","on":on}))
-        }
+        AgentCmd::SetFullAccess(on) => send_obj(w, json!({"v":1,"type":"set_full_access","on":on})),
         AgentCmd::Send(text) => send_obj(w, json!({"v":1,"type":"task","text":text})),
         AgentCmd::Approve { id, decision } => send_obj(
             w,
@@ -411,7 +427,9 @@ fn write_cmd(w: &mut UnixStream, cmd: AgentCmd) -> bool {
 
 /// Start the client thread. `enabled` / `agent_cmd` come from the config.
 pub fn spawn(tx: Sender<AgentMsg>, rx: Receiver<AgentCmd>, enabled: bool, agent_cmd: String) {
-    let _ = thread::Builder::new().name("agent".into()).spawn(move || manager(tx, rx, enabled, agent_cmd));
+    let _ = thread::Builder::new()
+        .name("agent".into())
+        .spawn(move || manager(tx, rx, enabled, agent_cmd));
 }
 
 fn manager(tx: Sender<AgentMsg>, rx: Receiver<AgentCmd>, mut enabled: bool, mut cmd: String) {
@@ -433,9 +451,7 @@ fn manager(tx: Sender<AgentMsg>, rx: Receiver<AgentCmd>, mut enabled: bool, mut 
                 Ok(AgentCmd::SetFullAccess(on)) => full = on,
                 Ok(AgentCmd::SetCmd(c)) => cmd = c,
                 Ok(AgentCmd::Send(t)) => queued_send = Some(t),
-                Ok(AgentCmd::Approve { .. })
-                | Ok(AgentCmd::Cancel)
-                | Ok(AgentCmd::Clear) => {}
+                Ok(AgentCmd::Approve { .. }) | Ok(AgentCmd::Cancel) | Ok(AgentCmd::Clear) => {}
                 Ok(AgentCmd::SetEnabled(false)) => {}
                 Err(_) => return,
             }
@@ -459,9 +475,7 @@ fn manager(tx: Sender<AgentMsg>, rx: Receiver<AgentCmd>, mut enabled: bool, mut 
                     Ok(AgentCmd::SetFullAccess(on)) => full = on,
                     Ok(AgentCmd::SetCmd(c)) => cmd = c,
                     Ok(AgentCmd::Send(t)) => queued_send = Some(t),
-                    Ok(AgentCmd::Approve { .. })
-                    | Ok(AgentCmd::Cancel)
-                    | Ok(AgentCmd::Clear) => {}
+                    Ok(AgentCmd::Approve { .. }) | Ok(AgentCmd::Cancel) | Ok(AgentCmd::Clear) => {}
                     Err(RecvTimeoutError::Timeout) => {}
                     Err(RecvTimeoutError::Disconnected) => return,
                 }
@@ -575,7 +589,13 @@ mod tests {
         let line = r#"{"v":1,"type":"snapshot","connected":true,"status":"approval","auto":true,"approval":{"id":7,"action":"run_cmd","payload":"rm -rf /tmp/x","prompt":"Execute command?"},"entries":[{"role":"user","text":"hi","detail":""},{"role":"agent","text":"ok","detail":""}]}"#;
         let msg = parse_wire(line).unwrap();
         match msg {
-            AgentMsg::Snapshot { entries, status, auto, full, approval } => {
+            AgentMsg::Snapshot {
+                entries,
+                status,
+                auto,
+                full,
+                approval,
+            } => {
                 assert_eq!(entries.len(), 2);
                 assert_eq!(entries[0].role, Role::User);
                 assert_eq!(status, Status::Approval);
@@ -597,8 +617,12 @@ mod tests {
             }
             _ => panic!("wrong message"),
         }
-        let msg = parse_wire(r#"{"v":1,"type":"event","kind":"status","status":"running"}"#).unwrap();
-        assert!(matches!(msg, AgentMsg::Event(AgentEvent::Status(Status::Running))));
+        let msg =
+            parse_wire(r#"{"v":1,"type":"event","kind":"status","status":"running"}"#).unwrap();
+        assert!(matches!(
+            msg,
+            AgentMsg::Event(AgentEvent::Status(Status::Running))
+        ));
         let msg = parse_wire(r#"{"v":1,"type":"event","kind":"approval","id":3,"action":"edit_file","payload":{"path":"/x"},"prompt":"?"}"#).unwrap();
         match msg {
             AgentMsg::Event(AgentEvent::Approval(a)) => {
@@ -620,7 +644,10 @@ mod tests {
             })));
         }
         assert_eq!(m.entries.len(), MAX_ENTRIES);
-        assert_eq!(m.entries.last().unwrap().text, (MAX_ENTRIES + 19).to_string());
+        assert_eq!(
+            m.entries.last().unwrap().text,
+            (MAX_ENTRIES + 19).to_string()
+        );
     }
 
     #[test]
@@ -652,10 +679,9 @@ mod tests {
     fn full_access_round_trips() {
         let mut m = AgentModel::new();
         assert!(!m.full);
-        let snap = parse_wire(
-            r#"{"v":1,"type":"snapshot","auto":false,"full_access":true,"entries":[]}"#,
-        )
-        .unwrap();
+        let snap =
+            parse_wire(r#"{"v":1,"type":"snapshot","auto":false,"full_access":true,"entries":[]}"#)
+                .unwrap();
         m.apply(snap);
         assert!(m.full && !m.auto);
         // `always` on an approval card only turns on auto, never full access.

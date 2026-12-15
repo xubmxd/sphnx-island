@@ -119,13 +119,21 @@ impl Server {
     }
 
     fn get_server_information(&self) -> (String, String, String, String) {
-        ("island-shell".into(), "island".into(), "0.2".into(), "1.2".into())
+        (
+            "island-shell".into(),
+            "island".into(),
+            "0.2".into(),
+            "1.2".into(),
+        )
     }
 }
 
 /// Keep the returned connection alive for as long as the server should run.
 pub fn start_server(tx: Sender<Msg>) -> Result<zbus::blocking::Connection, zbus::Error> {
-    let server = Server { tx, next: Arc::new(AtomicU32::new(1)) };
+    let server = Server {
+        tx,
+        next: Arc::new(AtomicU32::new(1)),
+    };
     zbus::blocking::connection::Builder::session()?
         .name("org.freedesktop.Notifications")?
         .serve_at("/org/freedesktop/Notifications", server)?

@@ -15,7 +15,11 @@ pub struct TextStyle {
 }
 
 const fn st(size: f32, weight: Weight, tracking: f32) -> TextStyle {
-    TextStyle { size, weight, tracking }
+    TextStyle {
+        size,
+        weight,
+        tracking,
+    }
 }
 
 pub const BODY: f32 = 16.0;
@@ -51,7 +55,16 @@ pub fn elide_to(f: &Fonts, s: &TextStyle, text: &str, max_w: f32) -> String {
 
 /// Left edge at `x`, vertically centered on `cy`. Returns the advance width.
 #[allow(clippy::too_many_arguments)]
-pub fn draw(pm: &mut Pixmap, f: &Fonts, s: &TextStyle, x: f32, cy: f32, col: [u8; 3], a: f32, text: &str) -> f32 {
+pub fn draw(
+    pm: &mut Pixmap,
+    f: &Fonts,
+    s: &TextStyle,
+    x: f32,
+    cy: f32,
+    col: [u8; 3],
+    a: f32,
+    text: &str,
+) -> f32 {
     set_tracking(s.tracking);
     let (font, fake) = f.weight(s.weight);
     let w = draw_text(pm, font, s.size, x, cy, col, a, text);
@@ -63,7 +76,16 @@ pub fn draw(pm: &mut Pixmap, f: &Fonts, s: &TextStyle, x: f32, cy: f32, col: [u8
 }
 
 #[allow(clippy::too_many_arguments)]
-pub fn centered(pm: &mut Pixmap, f: &Fonts, s: &TextStyle, cx: f32, cy: f32, col: [u8; 3], a: f32, text: &str) {
+pub fn centered(
+    pm: &mut Pixmap,
+    f: &Fonts,
+    s: &TextStyle,
+    cx: f32,
+    cy: f32,
+    col: [u8; 3],
+    a: f32,
+    text: &str,
+) {
     let w = width(f, s, text);
     draw(pm, f, s, cx - w / 2.0, cy, col, a, text);
 }

@@ -131,7 +131,11 @@ impl Editor {
                         Some(b) if b > ls => b,
                         _ => j,
                     };
-                    lines.push(Line { start: ls, end: brk, hard: false });
+                    lines.push(Line {
+                        start: ls,
+                        end: brk,
+                        hard: false,
+                    });
                     ls = brk;
                     w = self.chars[ls..j].iter().map(|c| Self::adv(font, *c)).sum();
                     last_space = None;
@@ -143,7 +147,11 @@ impl Editor {
                 }
                 j += 1;
             }
-            lines.push(Line { start: ls, end: p_end, hard: true });
+            lines.push(Line {
+                start: ls,
+                end: p_end,
+                hard: true,
+            });
             if p_end >= n {
                 break;
             }
@@ -174,14 +182,21 @@ impl Editor {
     pub fn caret_pos(&self, font: &FontVec, lines: &[Line]) -> (f32, usize) {
         let k = self.line_of(lines, self.caret);
         let l = lines[k];
-        (self.prefix_w(font, l.start, self.caret.clamp(l.start, l.end)), k)
+        (
+            self.prefix_w(font, l.start, self.caret.clamp(l.start, l.end)),
+            k,
+        )
     }
 
     /// Char index for a point in content coordinates (y already includes scroll).
     pub fn index_at(&self, font: &FontVec, lines: &[Line], x: f32, y: f32) -> usize {
         let k = ((y / LINE_H).floor().max(0.0) as usize).min(lines.len().saturating_sub(1));
         let l = lines[k];
-        let max_j = if l.hard { l.end } else { l.end.saturating_sub(1).max(l.start) };
+        let max_j = if l.hard {
+            l.end
+        } else {
+            l.end.saturating_sub(1).max(l.start)
+        };
         let mut best = l.start;
         let mut best_d = f32::MAX;
         for j in l.start..=max_j {
@@ -223,7 +238,8 @@ impl Editor {
             self.last_t = Instant::now();
             return;
         }
-        self.undo.push((self.chars.clone(), self.caret, self.anchor));
+        self.undo
+            .push((self.chars.clone(), self.caret, self.anchor));
         if self.undo.len() > 100 {
             self.undo.remove(0);
         }
@@ -233,8 +249,11 @@ impl Editor {
     }
 
     pub fn do_undo(&mut self) -> bool {
-        let Some((c, a, b)) = self.undo.pop() else { return false };
-        self.redo.push((self.chars.clone(), self.caret, self.anchor));
+        let Some((c, a, b)) = self.undo.pop() else {
+            return false;
+        };
+        self.redo
+            .push((self.chars.clone(), self.caret, self.anchor));
         self.chars = c;
         self.caret = a;
         self.anchor = b;
@@ -244,8 +263,11 @@ impl Editor {
     }
 
     pub fn do_redo(&mut self) -> bool {
-        let Some((c, a, b)) = self.redo.pop() else { return false };
-        self.undo.push((self.chars.clone(), self.caret, self.anchor));
+        let Some((c, a, b)) = self.redo.pop() else {
+            return false;
+        };
+        self.undo
+            .push((self.chars.clone(), self.caret, self.anchor));
         self.chars = c;
         self.caret = a;
         self.anchor = b;
@@ -298,7 +320,11 @@ impl Editor {
             return false;
         }
         self.snap(2);
-        let target = if word { self.word_left(self.caret) } else { self.caret - 1 };
+        let target = if word {
+            self.word_left(self.caret)
+        } else {
+            self.caret - 1
+        };
         self.chars.drain(target..self.caret);
         self.caret = target;
         self.anchor = target;
@@ -316,7 +342,11 @@ impl Editor {
             return false;
         }
         self.snap(2);
-        let target = if word { self.word_right(self.caret) } else { self.caret + 1 };
+        let target = if word {
+            self.word_right(self.caret)
+        } else {
+            self.caret + 1
+        };
         self.chars.drain(self.caret..target);
         self.anchor = self.caret;
         self.goal_x = None;
@@ -372,7 +402,11 @@ impl Editor {
             self.move_to(a, false);
             return;
         }
-        let t = if word { self.word_left(self.caret) } else { self.caret.saturating_sub(1) };
+        let t = if word {
+            self.word_left(self.caret)
+        } else {
+            self.caret.saturating_sub(1)
+        };
         self.move_to(t, extend);
     }
 
@@ -383,7 +417,11 @@ impl Editor {
             self.move_to(b, false);
             return;
         }
-        let t = if word { self.word_right(self.caret) } else { (self.caret + 1).min(self.chars.len()) };
+        let t = if word {
+            self.word_right(self.caret)
+        } else {
+            (self.caret + 1).min(self.chars.len())
+        };
         self.move_to(t, extend);
     }
 
@@ -406,7 +444,11 @@ impl Editor {
         let lines = self.layout(font, width);
         let k = self.line_of(&lines, self.caret);
         let l = lines[k];
-        let t = if l.hard { l.end } else { l.end.saturating_sub(1).max(l.start) };
+        let t = if l.hard {
+            l.end
+        } else {
+            l.end.saturating_sub(1).max(l.start)
+        };
         self.move_to(t, extend);
     }
 
@@ -498,7 +540,16 @@ impl Editor {
         placeholder: &str,
     ) {
         if self.chars.is_empty() {
-            draw_text(pm, font, FONT_PX, x, y + LINE_H / 2.0, subtle, a, placeholder);
+            draw_text(
+                pm,
+                font,
+                FONT_PX,
+                x,
+                y + LINE_H / 2.0,
+                subtle,
+                a,
+                placeholder,
+            );
         }
         let lines = self.layout(font, w);
         let (sa, sb) = self.sel_range();
@@ -510,7 +561,11 @@ impl Editor {
             }
             let cy = ly + LINE_H / 2.0;
             let seg = |from: usize, to: usize| -> String { self.chars[from..to].iter().collect() };
-            if self.has_selection() && sb > l.start && sa < l.end.max(l.start + 1) && !(sa >= l.end && l.end > l.start) {
+            if self.has_selection()
+                && sb > l.start
+                && sa < l.end.max(l.start + 1)
+                && !(sa >= l.end && l.end > l.start)
+            {
                 let a0 = sa.clamp(l.start, l.end);
                 let b0 = sb.clamp(l.start, l.end);
                 let before = seg(l.start, a0);
@@ -521,7 +576,15 @@ impl Editor {
                 let nl = l.hard && sb > l.end && sa <= l.end;
                 let ext = if nl { 4.0 } else { 0.0 };
                 if wm + ext > 0.0 {
-                    fill_rrect(pm, x + wb, ly, wm + ext, LINE_H, 2.0, rgba([0xd7, 0xe3, 0xf1], a));
+                    fill_rrect(
+                        pm,
+                        x + wb,
+                        ly,
+                        wm + ext,
+                        LINE_H,
+                        2.0,
+                        rgba([0xd7, 0xe3, 0xf1], a),
+                    );
                 }
                 draw_text(pm, font, FONT_PX, x, cy, text_col, a, &before);
                 draw_text(pm, font, FONT_PX, x + wb, cy, [0x1b, 0x1c, 0x20], a, &mid);
@@ -534,7 +597,15 @@ impl Editor {
             let (cx, k) = self.caret_pos(font, &lines);
             let ly = y + k as f32 * LINE_H - scroll;
             if ly >= y - 1.0 && ly + LINE_H <= y + h + 1.0 {
-                line(pm, x + cx, ly + 1.0, x + cx, ly + LINE_H - 1.0, 1.2, rgba(text_col, a));
+                line(
+                    pm,
+                    x + cx,
+                    ly + 1.0,
+                    x + cx,
+                    ly + LINE_H - 1.0,
+                    1.2,
+                    rgba(text_col, a),
+                );
             }
         }
     }

@@ -53,7 +53,13 @@ pub fn out_back_045(t: f32) -> f32 {
 impl Tween {
     /// Starts settled at `v`.
     pub fn new(v: f32, dur: f32, ease: Ease) -> Self {
-        Tween { from: v, to: v, t: dur, dur, ease }
+        Tween {
+            from: v,
+            to: v,
+            t: dur,
+            dur,
+            ease,
+        }
     }
 
     pub fn value(&self) -> f32 {
@@ -107,7 +113,9 @@ mod tests {
     fn out_back_overshoots_then_settles() {
         assert!(out_back_045(0.0).abs() < 1e-6);
         assert!((out_back_045(1.0) - 1.0).abs() < 1e-6);
-        let peak = (0..=100).map(|i| out_back_045(i as f32 / 100.0)).fold(0.0f32, f32::max);
+        let peak = (0..=100)
+            .map(|i| out_back_045(i as f32 / 100.0))
+            .fold(0.0f32, f32::max);
         assert!(peak > 1.0 && peak < 1.2);
         assert!((in_cubic(1.0) - 1.0).abs() < 1e-6);
     }

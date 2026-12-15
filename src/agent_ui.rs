@@ -29,11 +29,31 @@ const CODE_LINE_H: f32 = 16.0;
 const ROW_GAP: f32 = 8.0;
 const CARD_H: f32 = 108.0;
 
-const TITLE: TextStyle = TextStyle { size: 13.0, weight: Weight::Semi, tracking: 0.6 };
-const BODY: TextStyle = TextStyle { size: 13.0, weight: Weight::Regular, tracking: 0.0 };
-const SMALL: TextStyle = TextStyle { size: 11.0, weight: Weight::Regular, tracking: 0.0 };
-const BTN: TextStyle = TextStyle { size: 12.0, weight: Weight::Medium, tracking: 0.1 };
-const CODE: TextStyle = TextStyle { size: 12.0, weight: Weight::Regular, tracking: 0.0 };
+const TITLE: TextStyle = TextStyle {
+    size: 13.0,
+    weight: Weight::Semi,
+    tracking: 0.6,
+};
+const BODY: TextStyle = TextStyle {
+    size: 13.0,
+    weight: Weight::Regular,
+    tracking: 0.0,
+};
+const SMALL: TextStyle = TextStyle {
+    size: 11.0,
+    weight: Weight::Regular,
+    tracking: 0.0,
+};
+const BTN: TextStyle = TextStyle {
+    size: 12.0,
+    weight: Weight::Medium,
+    tracking: 0.1,
+};
+const CODE: TextStyle = TextStyle {
+    size: 12.0,
+    weight: Weight::Regular,
+    tracking: 0.0,
+};
 
 pub struct AgentUiOut {
     pub max_scroll: f32,
@@ -79,7 +99,11 @@ fn arc(pm: &mut Pixmap, cx: f32, cy: f32, r: f32, a0: f32, sweep: f32, w: f32, c
     let mut paint = Paint::default();
     paint.set_color(color);
     paint.anti_alias = true;
-    let stroke = Stroke { width: w, line_cap: LineCap::Round, ..Stroke::default() };
+    let stroke = Stroke {
+        width: w,
+        line_cap: LineCap::Round,
+        ..Stroke::default()
+    };
     pm.stroke_path(&p, &paint, &stroke, tf(), None);
 }
 
@@ -118,14 +142,28 @@ pub fn draw_bubble(pm: &mut Pixmap, cx: &Ctx, x: f32, y: f32, t: f32, hits: &mut
     draw_badge(pm, cx, x + BUBBLE - 4.0, y + 4.0, a);
     reset_local_transform();
     if t > 0.2 {
-        hits.push(Hit { x, y, w: BUBBLE, h: BUBBLE, act: Act::AgentBubble });
+        hits.push(Hit {
+            x,
+            y,
+            w: BUBBLE,
+            h: BUBBLE,
+            act: Act::AgentBubble,
+        });
     }
 }
 
 /// The status indicator resting in the notch's corner: a `size` wide ring on the panel's own
 /// surface (the notch is already black, so there is no extra disc), plus the shared badge. Sized
 /// by its box instead of the 32 px bubble, which is too large for the half-height notch.
-pub fn draw_status(pm: &mut Pixmap, cx: &Ctx, x: f32, y: f32, size: f32, t: f32, hits: &mut Vec<Hit>) {
+pub fn draw_status(
+    pm: &mut Pixmap,
+    cx: &Ctx,
+    x: f32,
+    y: f32,
+    size: f32,
+    t: f32,
+    hits: &mut Vec<Hit>,
+) {
     let th = cx.theme;
     let a = t.clamp(0.0, 1.0);
     let k = size / BUBBLE;
@@ -136,7 +174,13 @@ pub fn draw_status(pm: &mut Pixmap, cx: &Ctx, x: f32, y: f32, size: f32, t: f32,
     draw_badge(pm, cx, x + size - 4.0 * k, y + 4.0 * k, a);
     reset_local_transform();
     if t > 0.2 {
-        hits.push(Hit { x, y, w: size, h: size, act: Act::AgentBubble });
+        hits.push(Hit {
+            x,
+            y,
+            w: size,
+            h: size,
+            act: Act::AgentBubble,
+        });
     }
 }
 
@@ -145,7 +189,16 @@ fn draw_ring(pm: &mut Pixmap, cx: &Ctx, mx: f32, my: f32, r: f32, lw: f32, a: f3
     let th = cx.theme;
     let m = cx.agent;
     let col = status_color(m.status, th);
-    arc(pm, mx, my, r, 0.0, 360.0, lw * 0.4, rgba([255, 255, 255], 0.08 * a));
+    arc(
+        pm,
+        mx,
+        my,
+        r,
+        0.0,
+        360.0,
+        lw * 0.4,
+        rgba([255, 255, 255], 0.08 * a),
+    );
     if m.status.busy() {
         // rotating accent arc while the agent works
         let start = (cx.vis_phase * 220.0) % 360.0;
@@ -160,13 +213,32 @@ fn draw_badge(pm: &mut Pixmap, cx: &Ctx, x: f32, y: f32, a: f32) {
     let th = cx.theme;
     let m = cx.agent;
     if m.approval.is_some() || (m.unread && !m.status.busy()) {
-        fill_circle(pm, x, y, 3.5, rgba(if m.approval.is_some() { th.c[1] } else { th.c[6] }, a));
+        fill_circle(
+            pm,
+            x,
+            y,
+            3.5,
+            rgba(
+                if m.approval.is_some() {
+                    th.c[1]
+                } else {
+                    th.c[6]
+                },
+                a,
+            ),
+        );
     }
 }
 
 /// Wrap one code block line by line: `\n` and indentation are preserved (diffs, command
 /// output), unlike `wrap()` which reflows whitespace.
-fn code_lines(font: &ab_glyph::FontVec, px: f32, s: &str, max_w: f32, max_lines: usize) -> Vec<String> {
+fn code_lines(
+    font: &ab_glyph::FontVec,
+    px: f32,
+    s: &str,
+    max_w: f32,
+    max_lines: usize,
+) -> Vec<String> {
     let text = s.trim_end_matches('\n').replace('\t', "    ");
     let mut out: Vec<String> = Vec::new();
     for logical in text.split('\n') {
@@ -199,7 +271,11 @@ fn code_lines(font: &ab_glyph::FontVec, px: f32, s: &str, max_w: f32, max_lines:
         }
         let mut cur = String::new();
         for piece in words {
-            let cand = if cur.is_empty() { piece.clone() } else { format!("{cur} {piece}") };
+            let cand = if cur.is_empty() {
+                piece.clone()
+            } else {
+                format!("{cur} {piece}")
+            };
             if text_width(font, px, &cand) <= max_w {
                 cur = cand;
             } else {
@@ -245,32 +321,66 @@ fn blocks_for(fonts: &Fonts, e: &Entry, tw: f32) -> Vec<Block> {
             let n = chunks.len().max(1);
             let mut out = Vec::with_capacity(n);
             for (i, c) in chunks.iter().enumerate() {
-                let lines = if c.is_empty() { vec![String::new()] } else { c.to_vec() };
+                let lines = if c.is_empty() {
+                    vec![String::new()]
+                } else {
+                    c.to_vec()
+                };
                 let h = lines.len() as f32 * LINE_H + 14.0;
-                out.push(Block { lines, h, gap: if i + 1 == n { MSG_GAP } else { CHUNK_GAP } });
+                out.push(Block {
+                    lines,
+                    h,
+                    gap: if i + 1 == n { MSG_GAP } else { CHUNK_GAP },
+                });
             }
             out
         }
         Role::Action => {
-            let d = if e.detail.is_empty() { e.text.clone() } else { e.detail.clone() };
+            let d = if e.detail.is_empty() {
+                e.text.clone()
+            } else {
+                e.detail.clone()
+            };
             let lines = code_lines(&fonts.regular, CODE.size, &d, (tw - 26.0).max(40.0), 8);
             let h = 22.0 + lines.len() as f32 * CODE_LINE_H + 10.0;
-            vec![Block { lines, h, gap: MSG_GAP }]
+            vec![Block {
+                lines,
+                h,
+                gap: MSG_GAP,
+            }]
         }
         Role::Output => {
-            let lines = code_lines(&fonts.regular, CODE.size, &e.text, (tw - 26.0).max(40.0), 10);
+            let lines = code_lines(
+                &fonts.regular,
+                CODE.size,
+                &e.text,
+                (tw - 26.0).max(40.0),
+                10,
+            );
             let h = 12.0 + lines.len() as f32 * CODE_LINE_H + 6.0;
-            vec![Block { lines, h, gap: MSG_GAP }]
+            vec![Block {
+                lines,
+                h,
+                gap: MSG_GAP,
+            }]
         }
         Role::Note => {
             let lines = wrap(&fonts.regular, SMALL.size, &e.text, tw.max(40.0), 3);
             let h = lines.len() as f32 * 15.0 + 4.0;
-            vec![Block { lines, h, gap: MSG_GAP }]
+            vec![Block {
+                lines,
+                h,
+                gap: MSG_GAP,
+            }]
         }
         Role::Error => {
             let lines = wrap(&fonts.regular, BODY.size, &e.text, (tw - 26.0).max(40.0), 8);
             let h = lines.len() as f32 * LINE_H + 14.0;
-            vec![Block { lines, h, gap: MSG_GAP }]
+            vec![Block {
+                lines,
+                h,
+                gap: MSG_GAP,
+            }]
         }
     }
 }
@@ -288,22 +398,57 @@ fn draw_block(pm: &mut Pixmap, cx: &Ctx, e: &Entry, b: &Block, tx: f32, y: f32, 
             // narrower than the resting minimum, and `clamp` panics when min > max
             let maxw = (tw * 0.72).max(1.0);
             let bw = (text_w + 24.0).clamp(36.0f32.min(maxw), maxw);
-            let bx = if e.role == Role::User { tx + tw - bw } else { tx };
-            let bg = if e.role == Role::User { rgba(th.c[4], 0.24 * a) } else { rgba([255, 255, 255], 0.06 * a) };
+            let bx = if e.role == Role::User {
+                tx + tw - bw
+            } else {
+                tx
+            };
+            let bg = if e.role == Role::User {
+                rgba(th.c[4], 0.24 * a)
+            } else {
+                rgba([255, 255, 255], 0.06 * a)
+            };
             fill_rrect(pm, bx, y, bw, b.h, 12.0, bg);
             let mut ly = y + 7.0;
             for l in &b.lines {
-                ui::draw(pm, cx.fonts, &BODY, bx + 12.0, ly + LINE_H / 2.0, th.c[15], a, l);
+                ui::draw(
+                    pm,
+                    cx.fonts,
+                    &BODY,
+                    bx + 12.0,
+                    ly + LINE_H / 2.0,
+                    th.c[15],
+                    a,
+                    l,
+                );
                 ly += LINE_H;
             }
         }
         Role::Action => {
             fill_rrect(pm, tx, y, tw, b.h, 10.0, rgba([255, 255, 255], 0.04 * a));
             fill_rrect(pm, tx, y + 4.0, 3.0, b.h - 8.0, 1.5, rgba(th.c[6], a));
-            ui::draw(pm, cx.fonts, &SMALL, tx + 14.0, y + 11.0, th.c[6], a, &e.text.to_uppercase());
+            ui::draw(
+                pm,
+                cx.fonts,
+                &SMALL,
+                tx + 14.0,
+                y + 11.0,
+                th.c[6],
+                a,
+                &e.text.to_uppercase(),
+            );
             let mut ly = y + 22.0;
             for l in &b.lines {
-                ui::draw(pm, cx.fonts, &CODE, tx + 14.0, ly + CODE_LINE_H / 2.0, th.c[8], a, l);
+                ui::draw(
+                    pm,
+                    cx.fonts,
+                    &CODE,
+                    tx + 14.0,
+                    ly + CODE_LINE_H / 2.0,
+                    th.c[8],
+                    a,
+                    l,
+                );
                 ly += CODE_LINE_H;
             }
         }
@@ -311,7 +456,16 @@ fn draw_block(pm: &mut Pixmap, cx: &Ctx, e: &Entry, b: &Block, tx: f32, y: f32, 
             fill_rrect(pm, tx, y, tw, b.h, 10.0, rgba([0, 0, 0], 0.28 * a));
             let mut ly = y + 6.0;
             for l in &b.lines {
-                ui::draw(pm, cx.fonts, &CODE, tx + 14.0, ly + CODE_LINE_H / 2.0, th.c[8], a, l);
+                ui::draw(
+                    pm,
+                    cx.fonts,
+                    &CODE,
+                    tx + 14.0,
+                    ly + CODE_LINE_H / 2.0,
+                    th.c[8],
+                    a,
+                    l,
+                );
                 ly += CODE_LINE_H;
             }
         }
@@ -326,7 +480,16 @@ fn draw_block(pm: &mut Pixmap, cx: &Ctx, e: &Entry, b: &Block, tx: f32, y: f32, 
             fill_rrect(pm, tx, y, tw, b.h, 10.0, rgba(th.c[1], 0.14 * a));
             let mut ly = y + 7.0;
             for l in &b.lines {
-                ui::draw(pm, cx.fonts, &BODY, tx + 14.0, ly + LINE_H / 2.0, th.c[9], a, l);
+                ui::draw(
+                    pm,
+                    cx.fonts,
+                    &BODY,
+                    tx + 14.0,
+                    ly + LINE_H / 2.0,
+                    th.c[9],
+                    a,
+                    l,
+                );
                 ly += LINE_H;
             }
         }
@@ -379,32 +542,115 @@ pub fn draw_chat(
     let sc = status_color(m.status, th);
     fill_circle(pm, sx + 3.0, cy, 3.0, rgba(sc, a));
     sx += 11.0;
-    let label = if m.connected { m.status.label() } else { "Offline" };
+    let label = if m.connected {
+        m.status.label()
+    } else {
+        "Offline"
+    };
     ui::draw(pm, fonts, &SMALL, sx, cy, th.c[8], a, label);
     let badge_x = sx + ui::width(fonts, &SMALL, label) + 10.0;
     if m.full || m.auto {
         // Full access is the dangerous mode: red, and it wins over the auto badge.
-        let (txt, col) = if m.full { ("FULL", th.c[1]) } else { ("AUTO", th.c[3]) };
+        let (txt, col) = if m.full {
+            ("FULL", th.c[1])
+        } else {
+            ("AUTO", th.c[3])
+        };
         let bw = ui::width(fonts, &SMALL, txt) + 12.0;
         fill_rrect(pm, badge_x, cy - 8.0, bw, 16.0, 8.0, rgba(col, 0.18 * a));
         ui::centered(pm, fonts, &SMALL, badge_x + bw / 2.0, cy, col, a, txt);
     }
-    let close = (ix + iw - PAD - 28.0, iy + (HEADER_H - 28.0) / 2.0, 28.0, 28.0);
-    let clear = (close.0 - 8.0 - 46.0, iy + (HEADER_H - 24.0) / 2.0, 46.0, 24.0);
-    small_button(pm, cx, clear.0, clear.1, clear.2, clear.3, "Clear", rgba([255, 255, 255], if cx.hover == Some(Act::AgentClear) { 0.12 * a } else { 0.06 * a }), th.c[8], a, Act::AgentClear, hits);
+    let close = (
+        ix + iw - PAD - 28.0,
+        iy + (HEADER_H - 28.0) / 2.0,
+        28.0,
+        28.0,
+    );
+    let clear = (
+        close.0 - 8.0 - 46.0,
+        iy + (HEADER_H - 24.0) / 2.0,
+        46.0,
+        24.0,
+    );
+    small_button(
+        pm,
+        cx,
+        clear.0,
+        clear.1,
+        clear.2,
+        clear.3,
+        "Clear",
+        rgba(
+            [255, 255, 255],
+            if cx.hover == Some(Act::AgentClear) {
+                0.12 * a
+            } else {
+                0.06 * a
+            },
+        ),
+        th.c[8],
+        a,
+        Act::AgentClear,
+        hits,
+    );
     let ch = cx.hover == Some(Act::AgentClose);
-    fill_rrect(pm, close.0, close.1, close.2, close.3, 14.0, rgba([255, 255, 255], if ch { 0.12 * a } else { 0.05 * a }));
+    fill_rrect(
+        pm,
+        close.0,
+        close.1,
+        close.2,
+        close.3,
+        14.0,
+        rgba([255, 255, 255], if ch { 0.12 * a } else { 0.05 * a }),
+    );
     let (cxx, cyy) = (close.0 + 14.0, close.1 + 14.0);
-    line(pm, cxx - 4.5, cyy - 4.5, cxx + 4.5, cyy + 4.5, 1.6, rgba(th.c[15], a));
-    line(pm, cxx + 4.5, cyy - 4.5, cxx - 4.5, cyy + 4.5, 1.6, rgba(th.c[15], a));
-    hits.push(Hit { x: close.0, y: close.1, w: close.2, h: close.3, act: Act::AgentClose });
+    line(
+        pm,
+        cxx - 4.5,
+        cyy - 4.5,
+        cxx + 4.5,
+        cyy + 4.5,
+        1.6,
+        rgba(th.c[15], a),
+    );
+    line(
+        pm,
+        cxx + 4.5,
+        cyy - 4.5,
+        cxx - 4.5,
+        cyy + 4.5,
+        1.6,
+        rgba(th.c[15], a),
+    );
+    hits.push(Hit {
+        x: close.0,
+        y: close.1,
+        w: close.2,
+        h: close.3,
+        act: Act::AgentClose,
+    });
 
-    fill_rect(pm, ix + PAD, iy + HEADER_H, iw - 2.0 * PAD, 1.0, rgba([255, 255, 255], 0.08 * a));
+    fill_rect(
+        pm,
+        ix + PAD,
+        iy + HEADER_H,
+        iw - 2.0 * PAD,
+        1.0,
+        rgba([255, 255, 255], 0.08 * a),
+    );
 
     // ---- bottom: input (and approval card above it) ----
     let input_y = iy + ih - PAD - INPUT_H;
     let input = (ix + PAD, input_y, iw - 2.0 * PAD, INPUT_H);
-    fill_rrect(pm, input.0, input.1, input.2, input.3, 12.0, rgba([255, 255, 255], 0.06 * a));
+    fill_rrect(
+        pm,
+        input.0,
+        input.1,
+        input.2,
+        input.3,
+        12.0,
+        rgba([255, 255, 255], 0.06 * a),
+    );
     stroke_rrect(
         pm,
         input.0 + 0.5,
@@ -438,33 +684,133 @@ pub fn draw_chat(
     if busy {
         let cancel = (send_x - 8.0 - 28.0, send_y, 28.0, 32.0);
         let hov = cx.hover == Some(Act::AgentCancel);
-        fill_rrect(pm, cancel.0, cancel.1, cancel.2, cancel.3, 8.0, rgba([255, 255, 255], if hov { 0.14 * a } else { 0.07 * a }));
-        fill_rrect(pm, cancel.0 + 9.0, cancel.1 + 11.0, 10.0, 10.0, 2.5, rgba(th.c[9], a));
-        hits.push(Hit { x: cancel.0, y: cancel.1, w: cancel.2, h: cancel.3, act: Act::AgentCancel });
+        fill_rrect(
+            pm,
+            cancel.0,
+            cancel.1,
+            cancel.2,
+            cancel.3,
+            8.0,
+            rgba([255, 255, 255], if hov { 0.14 * a } else { 0.07 * a }),
+        );
+        fill_rrect(
+            pm,
+            cancel.0 + 9.0,
+            cancel.1 + 11.0,
+            10.0,
+            10.0,
+            2.5,
+            rgba(th.c[9], a),
+        );
+        hits.push(Hit {
+            x: cancel.0,
+            y: cancel.1,
+            w: cancel.2,
+            h: cancel.3,
+            act: Act::AgentCancel,
+        });
     }
 
     let send_hov = cx.hover == Some(Act::AgentSend);
     let has_text = !p.input.is_empty();
     let send_col = if has_text { th.c[4] } else { th.c[8] };
-    fill_rrect(pm, send_x, send_y, 32.0, 32.0, 8.0, rgba(send_col, if send_hov { 0.32 * a } else { 0.20 * a }));
+    fill_rrect(
+        pm,
+        send_x,
+        send_y,
+        32.0,
+        32.0,
+        8.0,
+        rgba(send_col, if send_hov { 0.32 * a } else { 0.20 * a }),
+    );
     // up arrow (send)
     let (ax, ay) = (send_x + 16.0, send_y + 16.0);
-    line(pm, ax, ay + 6.0, ax, ay - 6.0, 1.8, rgba(if has_text { th.c[15] } else { th.c[8] }, a));
-    line(pm, ax - 5.0, ay - 1.0, ax, ay - 6.0, 1.8, rgba(if has_text { th.c[15] } else { th.c[8] }, a));
-    line(pm, ax + 5.0, ay - 1.0, ax, ay - 6.0, 1.8, rgba(if has_text { th.c[15] } else { th.c[8] }, a));
-    hits.push(Hit { x: send_x, y: send_y, w: 32.0, h: 32.0, act: Act::AgentSend });
-    hits.push(Hit { x: input.0, y: input.1, w: editor_w + 20.0, h: INPUT_H, act: Act::AgentInput });
+    line(
+        pm,
+        ax,
+        ay + 6.0,
+        ax,
+        ay - 6.0,
+        1.8,
+        rgba(if has_text { th.c[15] } else { th.c[8] }, a),
+    );
+    line(
+        pm,
+        ax - 5.0,
+        ay - 1.0,
+        ax,
+        ay - 6.0,
+        1.8,
+        rgba(if has_text { th.c[15] } else { th.c[8] }, a),
+    );
+    line(
+        pm,
+        ax + 5.0,
+        ay - 1.0,
+        ax,
+        ay - 6.0,
+        1.8,
+        rgba(if has_text { th.c[15] } else { th.c[8] }, a),
+    );
+    hits.push(Hit {
+        x: send_x,
+        y: send_y,
+        w: 32.0,
+        h: 32.0,
+        act: Act::AgentSend,
+    });
+    hits.push(Hit {
+        x: input.0,
+        y: input.1,
+        w: editor_w + 20.0,
+        h: INPUT_H,
+        act: Act::AgentInput,
+    });
 
     let mut transcript_bottom = input_y - ROW_GAP;
     if let Some(ap) = &m.approval {
         let card_y = input_y - ROW_GAP - CARD_H;
-        fill_rrect(pm, ix + PAD, card_y, iw - 2.0 * PAD, CARD_H, 12.0, rgba(th.c[1], 0.10 * a));
-        stroke_rrect(pm, ix + PAD + 0.5, card_y + 0.5, iw - 2.0 * PAD - 1.0, CARD_H - 1.0, 12.0, 1.0, rgba(th.c[1], 0.35 * a));
+        fill_rrect(
+            pm,
+            ix + PAD,
+            card_y,
+            iw - 2.0 * PAD,
+            CARD_H,
+            12.0,
+            rgba(th.c[1], 0.10 * a),
+        );
+        stroke_rrect(
+            pm,
+            ix + PAD + 0.5,
+            card_y + 0.5,
+            iw - 2.0 * PAD - 1.0,
+            CARD_H - 1.0,
+            12.0,
+            1.0,
+            rgba(th.c[1], 0.35 * a),
+        );
         let cx0 = ix + PAD + 14.0;
-        ui::draw(pm, fonts, &SMALL, cx0, card_y + 16.0, th.c[3], a, "APPROVAL NEEDED");
-        let prompt = if ap.prompt.is_empty() { &ap.action } else { &ap.prompt };
+        ui::draw(
+            pm,
+            fonts,
+            &SMALL,
+            cx0,
+            card_y + 16.0,
+            th.c[3],
+            a,
+            "APPROVAL NEEDED",
+        );
+        let prompt = if ap.prompt.is_empty() {
+            &ap.action
+        } else {
+            &ap.prompt
+        };
         ui::draw(pm, fonts, &BODY, cx0, card_y + 34.0, th.c[15], a, prompt);
-        let payload = if ap.payload.is_empty() { "" } else { ap.payload.as_str() };
+        let payload = if ap.payload.is_empty() {
+            ""
+        } else {
+            ap.payload.as_str()
+        };
         let lines = wrap(&fonts.regular, CODE.size, payload, iw - 2.0 * PAD - 28.0, 2);
         let mut ly = card_y + 42.0;
         for l in &lines {
@@ -472,9 +818,48 @@ pub fn draw_chat(
             ly += CODE_LINE_H;
         }
         let by = card_y + CARD_H - 12.0 - 28.0;
-        small_button(pm, cx, cx0, by, 84.0, 28.0, "Approve", rgba(th.c[2], 0.3 * a), [255, 255, 255], a, Act::AgentApprove, hits);
-        small_button(pm, cx, cx0 + 92.0, by, 76.0, 28.0, "Reject", rgba([255, 255, 255], 0.1 * a), th.c[15], a, Act::AgentReject, hits);
-        small_button(pm, cx, cx0 + 176.0, by, 76.0, 28.0, "Always", rgba([255, 255, 255], 0.1 * a), th.c[15], a, Act::AgentAuto, hits);
+        small_button(
+            pm,
+            cx,
+            cx0,
+            by,
+            84.0,
+            28.0,
+            "Approve",
+            rgba(th.c[2], 0.3 * a),
+            [255, 255, 255],
+            a,
+            Act::AgentApprove,
+            hits,
+        );
+        small_button(
+            pm,
+            cx,
+            cx0 + 92.0,
+            by,
+            76.0,
+            28.0,
+            "Reject",
+            rgba([255, 255, 255], 0.1 * a),
+            th.c[15],
+            a,
+            Act::AgentReject,
+            hits,
+        );
+        small_button(
+            pm,
+            cx,
+            cx0 + 176.0,
+            by,
+            76.0,
+            28.0,
+            "Always",
+            rgba([255, 255, 255], 0.1 * a),
+            th.c[15],
+            a,
+            Act::AgentAuto,
+            hits,
+        );
         transcript_bottom = card_y - ROW_GAP;
     }
 
@@ -502,11 +887,20 @@ pub fn draw_chat(
     let last_start = starts.last().copied().unwrap_or(0.0);
     let (scroll, pos) = if p.follow {
         // show the window that contains the newest block
-        let s = starts.iter().copied().find(|s| *s >= max_scroll - 0.5).unwrap_or(last_start);
+        let s = starts
+            .iter()
+            .copied()
+            .find(|s| *s >= max_scroll - 0.5)
+            .unwrap_or(last_start);
         (s, max_scroll)
     } else {
         let desired = p.scroll.clamp(0.0, last_start.max(max_scroll));
-        let s = starts.iter().rev().find(|s| **s <= desired + 0.5).copied().unwrap_or(0.0);
+        let s = starts
+            .iter()
+            .rev()
+            .find(|s| **s <= desired + 0.5)
+            .copied()
+            .unwrap_or(0.0);
         (s, desired)
     };
 
@@ -532,10 +926,26 @@ pub fn draw_chat(
     if max_scroll > 0.0 && view_h > 0.0 {
         let bar_x = ix + iw - PAD + 4.0;
         let frac = (scroll / max_scroll).clamp(0.0, 1.0);
-        fill_rrect(pm, bar_x, ty, 3.0, view_h, 1.5, rgba([255, 255, 255], 0.05 * a));
+        fill_rrect(
+            pm,
+            bar_x,
+            ty,
+            3.0,
+            view_h,
+            1.5,
+            rgba([255, 255, 255], 0.05 * a),
+        );
         let thumb_h = (view_h / content_h * view_h).clamp(24.0f32.min(view_h), view_h);
         let thumb_y = ty + frac * (view_h - thumb_h);
-        fill_rrect(pm, bar_x, thumb_y, 3.0, thumb_h, 1.5, rgba([255, 255, 255], 0.2 * a));
+        fill_rrect(
+            pm,
+            bar_x,
+            thumb_y,
+            3.0,
+            thumb_h,
+            1.5,
+            rgba([255, 255, 255], 0.2 * a),
+        );
     }
 
     AgentUiOut {
@@ -577,8 +987,16 @@ mod tests {
         let mut agent = crate::agent::AgentModel::new();
         agent.connected = true;
         agent.status = Status::Approval;
-        agent.entries.push(Entry { role: Role::User, text: "pwd; ls -la".into(), detail: String::new() });
-        agent.entries.push(Entry { role: Role::Action, text: "run_cmd".into(), detail: "pwd; ls -la".into() });
+        agent.entries.push(Entry {
+            role: Role::User,
+            text: "pwd; ls -la".into(),
+            detail: String::new(),
+        });
+        agent.entries.push(Entry {
+            role: Role::Action,
+            text: "run_cmd".into(),
+            detail: "pwd; ls -la".into(),
+        });
         agent.approval = Some(Approval {
             id: 1,
             action: "run_cmd".into(),
@@ -626,7 +1044,12 @@ mod tests {
             agent_caret: false,
             hover: None,
         };
-        let params = ChatParams { scroll: 0.0, follow: true, caret: false, input: &input };
+        let params = ChatParams {
+            scroll: 0.0,
+            follow: true,
+            caret: false,
+            input: &input,
+        };
         for iw in [40.0, 55.0, 80.0, 120.0, 180.0, 260.0, 380.0, 560.0] {
             for ih in [40.0, 55.0, 80.0, 120.0, 200.0, 300.0, 430.0] {
                 let mut hits = Vec::new();

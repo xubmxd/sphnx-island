@@ -8,7 +8,7 @@ use std::collections::HashMap;
 use std::sync::mpsc::{Receiver, RecvTimeoutError};
 use std::time::Duration;
 use zbus::blocking::{Connection, MessageIterator};
-use zbus::{MatchRule, zvariant::OwnedValue};
+use zbus::{zvariant::OwnedValue, MatchRule};
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct PlayerState {
@@ -43,7 +43,11 @@ pub enum Cmd {
     /// The absolute call is what makes a click on the timeline land on the requested timestamp:
     /// Chromium/Electron players clamp a relative `Seek` to +/-5 s and ignore the offset, so a
     /// drag across a 2 h video only nudged the playhead by five seconds.
-    SeekTo { track: String, pos_us: i64, rel: i64 },
+    SeekTo {
+        track: String,
+        pos_us: i64,
+        rel: i64,
+    },
     /// a player property changed: re-poll now instead of waiting for the next tick
     Refresh,
 }
@@ -54,15 +58,21 @@ const PLAYER_PATH: &str = "/org/mpris/MediaPlayer2";
 /// Wake the poll thread on a match rule, so state changes are picked up immediately.
 fn watch(rule: Option<MatchRule<'static>>, tx: std::sync::mpsc::Sender<Cmd>) {
     let Some(rule) = rule else { return };
-    let _ = std::thread::Builder::new().name("mpris-signal".into()).spawn(move || {
-        let Ok(conn) = Connection::session() else { return };
-        let Ok(mut iter) = MessageIterator::for_match_rule(rule, &conn, Some(8)) else { return };
-        while let Some(Ok(_)) = iter.next() {
-            if tx.send(Cmd::Refresh).is_err() {
+    let _ = std::thread::Builder::new()
+        .name("mpris-signal".into())
+        .spawn(move || {
+            let Ok(conn) = Connection::session() else {
                 return;
+            };
+            let Ok(mut iter) = MessageIterator::for_match_rule(rule, &conn, Some(8)) else {
+                return;
+            };
+            while let Some(Ok(_)) = iter.next() {
+                if tx.send(Cmd::Refresh).is_err() {
+                    return;
+                }
             }
-        }
-    });
+        });
 }
 
 /// `org.freedesktop.DBus.Properties.PropertiesChanged` on any MPRIS player.
@@ -124,7 +134,9 @@ fn get_all(conn: &Connection, bus: &str) -> Option<HashMap<String, OwnedValue>> 
 }
 
 fn parse(bus: &str, mut p: HashMap<String, OwnedValue>) -> Option<PlayerState> {
-    let status = p.remove("PlaybackStatus").and_then(|v| String::try_from(v).ok())?;
+    let status = p
+        .remove("PlaybackStatus")
+        .and_then(|v| String::try_from(v).ok())?;
     let playing = match status.as_str() {
         "Playing" => true,
         "Paused" => false,
@@ -189,8 +201,13 @@ fn poll(conn: &Connection) -> Option<PlayerState> {
         .deserialize()
         .ok()?;
     let mut paused: Option<PlayerState> = None;
-    for n in names.iter().filter(|n| n.starts_with("org.mpris.MediaPlayer2.")) {
-        let Some(props) = get_all(conn, n) else { continue };
+    for n in names
+        .iter()
+        .filter(|n| n.starts_with("org.mpris.MediaPlayer2."))
+    {
+        let Some(props) = get_all(conn, n) else {
+            continue;
+        };
         if let Some(st) = parse(n, props) {
             if st.playing {
                 return Some(st);
@@ -204,7 +221,8 @@ fn poll(conn: &Connection) -> Option<PlayerState> {
 }
 
 fn send_cmd(conn: &Connection, bus: &str, cmd: &Cmd) {
-    let call = |method: &str| conn.call_method(Some(bus), PLAYER_PATH, Some(PLAYER_IFACE), method, &());
+    let call =
+        |method: &str| conn.call_method(Some(bus), PLAYER_PATH, Some(PLAYER_IFACE), method, &());
     match cmd {
         Cmd::PlayPause => {
             let _ = call("PlayPause");
@@ -219,14 +237,28 @@ fn send_cmd(conn: &Connection, bus: &str, cmd: &Cmd) {
             // absolute first: relative offsets are clamped (Chromium: +/-5 s, offset ignored)
             let abs = zbus::zvariant::ObjectPath::try_from(track.as_str())
                 .ok()
-                .map(|p| conn.call_method(Some(bus), PLAYER_PATH, Some(PLAYER_IFACE), "SetPosition", &(p, *pos_us)));
+                .map(|p| {
+                    conn.call_method(
+                        Some(bus),
+                        PLAYER_PATH,
+                        Some(PLAYER_IFACE),
+                        "SetPosition",
+                        &(p, *pos_us),
+                    )
+                });
             match abs {
                 Some(Ok(_)) => {}
                 abs => {
                     if let Some(Err(e)) = abs {
                         crate::ipc_log(&format!("seek: SetPosition rejected ({e}), using Seek"));
                     }
-                    let r = conn.call_method(Some(bus), PLAYER_PATH, Some(PLAYER_IFACE), "Seek", &(*rel,));
+                    let r = conn.call_method(
+                        Some(bus),
+                        PLAYER_PATH,
+                        Some(PLAYER_IFACE),
+                        "Seek",
+                        &(*rel,),
+                    );
                     if let Err(e) = r {
                         crate::ipc_log(&format!("seek: player refused the seek: {e}"));
                     }
@@ -243,36 +275,45 @@ pub fn spawn(tx: Sender<MprisMsg>, rx: Receiver<Cmd>, cmd_tx: std::sync::mpsc::S
     watch(props_rule(), cmd_tx.clone());
     watch(names_rule(), cmd_tx);
 
-    let _ = std::thread::Builder::new().name("mpris".into()).spawn(move || {
-        let Ok(conn) = Connection::session() else { return };
-        let mut last: Option<PlayerState> = None;
-        let mut first = true;
-        let mut target: Option<String> = None;
-        let mut interval = Duration::from_millis(1000);
-        loop {
-            match rx.recv_timeout(interval) {
-                Ok(Cmd::Refresh) => {}
-                Ok(cmd) => {
-                    if let Some(t) = &target {
-                        send_cmd(&conn, t, &cmd);
-                        std::thread::sleep(Duration::from_millis(80));
+    let _ = std::thread::Builder::new()
+        .name("mpris".into())
+        .spawn(move || {
+            let Ok(conn) = Connection::session() else {
+                return;
+            };
+            let mut last: Option<PlayerState> = None;
+            let mut first = true;
+            let mut target: Option<String> = None;
+            let mut interval = Duration::from_millis(1000);
+            loop {
+                match rx.recv_timeout(interval) {
+                    Ok(Cmd::Refresh) => {}
+                    Ok(cmd) => {
+                        if let Some(t) = &target {
+                            send_cmd(&conn, t, &cmd);
+                            std::thread::sleep(Duration::from_millis(80));
+                        }
                     }
+                    Err(RecvTimeoutError::Timeout) => {}
+                    Err(RecvTimeoutError::Disconnected) => return,
                 }
-                Err(RecvTimeoutError::Timeout) => {}
-                Err(RecvTimeoutError::Disconnected) => return,
-            }
-            let cur = poll(&conn);
-            target = cur.as_ref().map(|c| c.bus.clone());
-            interval = Duration::from_millis(if cur.as_ref().map(|c| c.playing).unwrap_or(false) { 1000 } else { 2000 });
-            if first || cur != last {
-                first = false;
-                if tx.send(MprisMsg::Music(cur.clone())).is_err() {
-                    return;
+                let cur = poll(&conn);
+                target = cur.as_ref().map(|c| c.bus.clone());
+                interval =
+                    Duration::from_millis(if cur.as_ref().map(|c| c.playing).unwrap_or(false) {
+                        1000
+                    } else {
+                        2000
+                    });
+                if first || cur != last {
+                    first = false;
+                    if tx.send(MprisMsg::Music(cur.clone())).is_err() {
+                        return;
+                    }
+                    last = cur;
                 }
-                last = cur;
             }
-        }
-    });
+        });
 }
 
 // ---------------- album art ----------------
@@ -301,7 +342,16 @@ pub const ART_PX: u32 = 128;
 fn fetch(url: &str, dest: &str) -> bool {
     // external curl / wget: no TLS stack inside this process
     let curl = std::process::Command::new("curl")
-        .args(["-sfL", "-m", "8", "--max-filesize", "12000000", "-o", dest, url])
+        .args([
+            "-sfL",
+            "-m",
+            "8",
+            "--max-filesize",
+            "12000000",
+            "-o",
+            dest,
+            url,
+        ])
         .stdin(std::process::Stdio::null())
         .status()
         .map(|s| s.success())
@@ -321,7 +371,10 @@ fn load_art(url: &str) -> Option<Vec<u8>> {
     use std::hash::{Hash, Hasher};
 
     let (path, temp) = if let Some(p) = url.strip_prefix("file://") {
-        (percent_decode(p.strip_prefix("localhost").unwrap_or(p)), false)
+        (
+            percent_decode(p.strip_prefix("localhost").unwrap_or(p)),
+            false,
+        )
     } else if url.starts_with('/') {
         (url.to_string(), false)
     } else if url.starts_with("http://") || url.starts_with("https://") {
@@ -357,9 +410,11 @@ pub fn spawn_art(url: String, tx: Sender<MprisMsg>) {
     if url.is_empty() {
         return;
     }
-    let _ = std::thread::Builder::new().name("art".into()).spawn(move || {
-        if let Some(data) = load_art(&url) {
-            let _ = tx.send(MprisMsg::Art(url, data));
-        }
-    });
+    let _ = std::thread::Builder::new()
+        .name("art".into())
+        .spawn(move || {
+            if let Some(data) = load_art(&url) {
+                let _ = tx.send(MprisMsg::Art(url, data));
+            }
+        });
 }

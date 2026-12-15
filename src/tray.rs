@@ -16,7 +16,6 @@ use tiny_skia::Pixmap;
 use zbus::blocking::Connection;
 use zbus::zvariant::{OwnedValue, Value};
 
-
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Status {
     Passive,
@@ -52,7 +51,10 @@ pub struct MenuItem {
 
 pub enum TrayMsg {
     Items(Vec<ItemMsg>),
-    Menu { service: String, items: Vec<MenuItem> },
+    Menu {
+        service: String,
+        items: Vec<MenuItem>,
+    },
 }
 
 pub enum TrayCmd {
@@ -74,7 +76,11 @@ struct Watcher {
 
 #[zbus::interface(name = "org.kde.StatusNotifierWatcher")]
 impl Watcher {
-    fn register_status_notifier_item(&mut self, service: String, #[zbus(header)] hdr: zbus::message::Header<'_>) {
+    fn register_status_notifier_item(
+        &mut self,
+        service: String,
+        #[zbus(header)] hdr: zbus::message::Header<'_>,
+    ) {
         let sender = hdr.sender().map(|s| s.to_string()).unwrap_or_default();
         let full = if service.starts_with('/') {
             format!("{sender}{service}")
@@ -176,18 +182,32 @@ fn get_prop(conn: &Connection, bus: &str, path: &str, name: &str) -> Option<Owne
 /// a(iiay) -> [(w, h, bytes)]
 fn parse_pixmaps(v: &Value) -> Vec<(i32, i32, Vec<u8>)> {
     let mut out = Vec::new();
-    let Value::Array(arr) = unvar(v) else { return out };
+    let Value::Array(arr) = unvar(v) else {
+        return out;
+    };
     for e in arr.iter() {
-        let Value::Structure(st) = unvar(e) else { continue };
+        let Value::Structure(st) = unvar(e) else {
+            continue;
+        };
         let f = st.fields();
         if f.len() < 3 {
             continue;
         }
-        let (Some(w), Some(h)) = (val_i32(&f[0]), val_i32(&f[1])) else { continue };
-        let Value::Array(bytes) = unvar(&f[2]) else { continue };
+        let (Some(w), Some(h)) = (val_i32(&f[0]), val_i32(&f[1])) else {
+            continue;
+        };
+        let Value::Array(bytes) = unvar(&f[2]) else {
+            continue;
+        };
         let data: Vec<u8> = bytes
             .iter()
-            .filter_map(|b| if let Value::U8(x) = unvar(b) { Some(*x) } else { None })
+            .filter_map(|b| {
+                if let Value::U8(x) = unvar(b) {
+                    Some(*x)
+                } else {
+                    None
+                }
+            })
             .collect();
         out.push((w, h, data));
     }
@@ -214,13 +234,19 @@ fn clean_label(s: &str) -> String {
 }
 
 fn parse_child(v: &Value) -> Option<MenuItem> {
-    let Value::Structure(st) = unvar(v) else { return None };
+    let Value::Structure(st) = unvar(v) else {
+        return None;
+    };
     let f = st.fields();
     if f.len() < 3 {
         return None;
     }
     let id = val_i32(&f[0])?;
-    let mut item = MenuItem { id, enabled: true, ..Default::default() };
+    let mut item = MenuItem {
+        id,
+        enabled: true,
+        ..Default::default()
+    };
     let mut visible = true;
     if let Value::Dict(d) = unvar(&f[1]) {
         for (k, val) in d.iter() {
@@ -252,7 +278,13 @@ fn parse_child(v: &Value) -> Option<MenuItem> {
 }
 
 fn fetch_menu(conn: &Connection, bus: &str, path: &str) -> Vec<MenuItem> {
-    let _ = conn.call_method(Some(bus), path, Some("com.canonical.dbusmenu"), "AboutToShow", &(0i32,));
+    let _ = conn.call_method(
+        Some(bus),
+        path,
+        Some("com.canonical.dbusmenu"),
+        "AboutToShow",
+        &(0i32,),
+    );
     let Ok(msg) = conn.call_method(
         Some(bus),
         path,
@@ -262,8 +294,9 @@ fn fetch_menu(conn: &Connection, bus: &str, path: &str) -> Vec<MenuItem> {
     ) else {
         return Vec::new();
     };
-    let Ok((_rev, (_id, _props, children))) =
-        msg.body().deserialize::<(u32, (i32, HashMap<String, OwnedValue>, Vec<OwnedValue>))>()
+    let Ok((_rev, (_id, _props, children))) = msg
+        .body()
+        .deserialize::<(u32, (i32, HashMap<String, OwnedValue>, Vec<OwnedValue>))>()
     else {
         return Vec::new();
     };
@@ -272,13 +305,27 @@ fn fetch_menu(conn: &Connection, bus: &str, path: &str) -> Vec<MenuItem> {
 
 // ---------------------------------------------------------------- worker thread
 
-type Sig = (String, String, String, Status, String, String, Option<String>, bool, String);
+type Sig = (
+    String,
+    String,
+    String,
+    Status,
+    String,
+    String,
+    Option<String>,
+    bool,
+    String,
+);
 
 struct Resolved {
     msg: ItemMsg,
 }
 
-fn resolve_item(conn: &Connection, service: &str, sent: &mut HashMap<String, String>) -> Option<Resolved> {
+fn resolve_item(
+    conn: &Connection,
+    service: &str,
+    sent: &mut HashMap<String, String>,
+) -> Option<Resolved> {
     let (bus, path) = split_service(service);
     let props = get_all(conn, &bus, &path)?;
     let s = |k: &str| props.get(k).and_then(|v| val_str(v)).unwrap_or_default();
@@ -291,13 +338,20 @@ fn resolve_item(conn: &Connection, service: &str, sent: &mut HashMap<String, Str
         _ => Status::Active,
     };
     let attention = status == Status::Attention;
-    let icon_name = if attention && !s("AttentionIconName").is_empty() { s("AttentionIconName") } else { s("IconName") };
+    let icon_name = if attention && !s("AttentionIconName").is_empty() {
+        s("AttentionIconName")
+    } else {
+        s("IconName")
+    };
     let theme_path = s("IconThemePath");
     let menu_path = props
         .get("Menu")
         .and_then(|v| val_str(v))
         .filter(|p| !p.is_empty() && p != "/NO_DMENU");
-    let only_menu = props.get("ItemIsMenu").and_then(|v| val_bool(v)).unwrap_or(false);
+    let only_menu = props
+        .get("ItemIsMenu")
+        .and_then(|v| val_bool(v))
+        .unwrap_or(false);
 
     // tooltip: (icon name, icon data, title, description)
     let (mut tip_title, mut tip_desc) = (String::new(), String::new());
@@ -315,7 +369,11 @@ fn resolve_item(conn: &Connection, service: &str, sent: &mut HashMap<String, Str
     let mut pix_entries: Vec<(i32, i32, Vec<u8>)> = Vec::new();
     let mut pix_hash = 0u64;
     if icon_name.is_empty() {
-        let key = if attention { "AttentionIconPixmap" } else { "IconPixmap" };
+        let key = if attention {
+            "AttentionIconPixmap"
+        } else {
+            "IconPixmap"
+        };
         if let Some(v) = get_prop(conn, &bus, &path, key) {
             pix_entries = parse_pixmaps(&v);
         }
@@ -336,7 +394,8 @@ fn resolve_item(conn: &Connection, service: &str, sent: &mut HashMap<String, Str
     let icon_key = format!("{status:?}|{icon_name}|{theme_path}|{pix_hash:x}");
     let icon = if sent.get(service) != Some(&icon_key) {
         let rgba = if !icon_name.is_empty() {
-            icons::find_icon(&icon_name, &theme_path).and_then(|p| icons::load_icon_file(&p, icons::ICON_PX))
+            icons::find_icon(&icon_name, &theme_path)
+                .and_then(|p| icons::load_icon_file(&p, icons::ICON_PX))
         } else {
             icons::from_argb_pixmap(&pix_entries, icons::ICON_PX)
         };
@@ -353,7 +412,18 @@ fn resolve_item(conn: &Connection, service: &str, sent: &mut HashMap<String, Str
     };
 
     Some(Resolved {
-        msg: ItemMsg { service: service.to_string(), id, title, status, tip_title, tip_desc, menu_path, only_menu, icon_key, icon },
+        msg: ItemMsg {
+            service: service.to_string(),
+            id,
+            title,
+            status,
+            tip_title,
+            tip_desc,
+            menu_path,
+            only_menu,
+            icon_key,
+            icon,
+        },
     })
 }
 
@@ -363,113 +433,145 @@ fn bus_conn(c: &Connection) -> Connection {
 
 fn item_call(conn: &Connection, service: &str, method: &str, args: &(i32, i32)) {
     let (bus, path) = split_service(service);
-    let _ = conn.call_method(Some(bus.as_str()), path.as_str(), Some("org.kde.StatusNotifierItem"), method, args);
+    let _ = conn.call_method(
+        Some(bus.as_str()),
+        path.as_str(),
+        Some("org.kde.StatusNotifierItem"),
+        method,
+        args,
+    );
 }
 
 pub fn spawn(tx: Sender<TrayMsg>, rx: Receiver<TrayCmd>) {
-    let _ = std::thread::Builder::new().name("tray".into()).spawn(move || {
-        let shared: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
-        // own the watcher if nobody does
-        let owned = zbus::blocking::connection::Builder::session()
-            .and_then(|b| b.name("org.kde.StatusNotifierWatcher"))
-            .and_then(|b| b.serve_at("/StatusNotifierWatcher", Watcher { items: shared.clone() }))
-            .and_then(|b| b.build())
-            .ok();
-        let is_owner = owned.is_some();
-        let Some(conn) = owned.or_else(|| Connection::session().ok()) else { return };
-        let _ = conn.request_name(format!("org.kde.StatusNotifierHost-{}-1", std::process::id()).as_str());
-
-        let mut sent: HashMap<String, String> = HashMap::new();
-        let mut prev: Vec<Sig> = Vec::new();
-        let mut fails: HashMap<String, u32> = HashMap::new();
-        let mut first = true;
-        let mut active = true;
-
-        loop {
-            // another watcher owns the name: mirror its registered list
-            if !is_owner {
-                if let Ok(m) = conn.call_method(
-                    Some("org.kde.StatusNotifierWatcher"),
-                    "/StatusNotifierWatcher",
-                    Some("org.freedesktop.DBus.Properties"),
-                    "Get",
-                    &("org.kde.StatusNotifierWatcher", "RegisteredStatusNotifierItems"),
-                ) {
-                    if let Ok(v) = m.body().deserialize::<OwnedValue>() {
-                        if let Value::Array(a) = unvar(&v) {
-                            let list: Vec<String> = a.iter().filter_map(val_str).collect();
-                            *shared.lock().unwrap() = list;
-                        }
-                    }
-                }
-            }
-
-            // settings can switch the tray off: no polling, no items
-            let services = if active { shared.lock().unwrap().clone() } else { Vec::new() };
-            let mut msgs: Vec<ItemMsg> = Vec::new();
-            let mut dead: Vec<String> = Vec::new();
-            for svc in &services {
-                match resolve_item(&conn, svc, &mut sent) {
-                    Some(r) => {
-                        fails.remove(svc);
-                        msgs.push(r.msg);
-                    }
-                    None => {
-                        let n = fails.entry(svc.clone()).or_insert(0);
-                        *n += 1;
-                        if *n >= 2 {
-                            dead.push(svc.clone());
-                        }
-                    }
-                }
-            }
-            if !dead.is_empty() {
-                shared.lock().unwrap().retain(|s| !dead.contains(s));
-                for d in &dead {
-                    sent.remove(d);
-                    fails.remove(d);
-                }
-            }
-            let sig: Vec<Sig> = msgs
-                .iter()
-                .map(|m| {
-                    (
-                        m.service.clone(),
-                        m.id.clone(),
-                        m.title.clone(),
-                        m.status,
-                        m.tip_title.clone(),
-                        m.tip_desc.clone(),
-                        m.menu_path.clone(),
-                        m.only_menu,
-                        m.icon_key.clone(),
+    let _ = std::thread::Builder::new()
+        .name("tray".into())
+        .spawn(move || {
+            let shared: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+            // own the watcher if nobody does
+            let owned = zbus::blocking::connection::Builder::session()
+                .and_then(|b| b.name("org.kde.StatusNotifierWatcher"))
+                .and_then(|b| {
+                    b.serve_at(
+                        "/StatusNotifierWatcher",
+                        Watcher {
+                            items: shared.clone(),
+                        },
                     )
                 })
-                .collect();
-            if first || sig != prev || msgs.iter().any(|m| m.icon.is_some()) {
-                first = false;
-                prev = sig;
-                if tx.send(TrayMsg::Items(msgs)).is_err() {
-                    return;
-                }
-            }
+                .and_then(|b| b.build())
+                .ok();
+            let is_owner = owned.is_some();
+            let Some(conn) = owned.or_else(|| Connection::session().ok()) else {
+                return;
+            };
+            let _ = conn.request_name(
+                format!("org.kde.StatusNotifierHost-{}-1", std::process::id()).as_str(),
+            );
 
-            // sleep until the next poll, but react to commands immediately
-            match rx.recv_timeout(Duration::from_millis(1500)) {
-                Ok(cmd) => {
-                    dispatch(&conn, &tx, cmd, &mut active, &mut first);
-                    while let Ok(c) = rx.try_recv() {
-                        dispatch(&conn, &tx, c, &mut active, &mut first);
+            let mut sent: HashMap<String, String> = HashMap::new();
+            let mut prev: Vec<Sig> = Vec::new();
+            let mut fails: HashMap<String, u32> = HashMap::new();
+            let mut first = true;
+            let mut active = true;
+
+            loop {
+                // another watcher owns the name: mirror its registered list
+                if !is_owner {
+                    if let Ok(m) = conn.call_method(
+                        Some("org.kde.StatusNotifierWatcher"),
+                        "/StatusNotifierWatcher",
+                        Some("org.freedesktop.DBus.Properties"),
+                        "Get",
+                        &(
+                            "org.kde.StatusNotifierWatcher",
+                            "RegisteredStatusNotifierItems",
+                        ),
+                    ) {
+                        if let Ok(v) = m.body().deserialize::<OwnedValue>() {
+                            if let Value::Array(a) = unvar(&v) {
+                                let list: Vec<String> = a.iter().filter_map(val_str).collect();
+                                *shared.lock().unwrap() = list;
+                            }
+                        }
                     }
                 }
-                Err(RecvTimeoutError::Timeout) => {}
-                Err(RecvTimeoutError::Disconnected) => return,
+
+                // settings can switch the tray off: no polling, no items
+                let services = if active {
+                    shared.lock().unwrap().clone()
+                } else {
+                    Vec::new()
+                };
+                let mut msgs: Vec<ItemMsg> = Vec::new();
+                let mut dead: Vec<String> = Vec::new();
+                for svc in &services {
+                    match resolve_item(&conn, svc, &mut sent) {
+                        Some(r) => {
+                            fails.remove(svc);
+                            msgs.push(r.msg);
+                        }
+                        None => {
+                            let n = fails.entry(svc.clone()).or_insert(0);
+                            *n += 1;
+                            if *n >= 2 {
+                                dead.push(svc.clone());
+                            }
+                        }
+                    }
+                }
+                if !dead.is_empty() {
+                    shared.lock().unwrap().retain(|s| !dead.contains(s));
+                    for d in &dead {
+                        sent.remove(d);
+                        fails.remove(d);
+                    }
+                }
+                let sig: Vec<Sig> = msgs
+                    .iter()
+                    .map(|m| {
+                        (
+                            m.service.clone(),
+                            m.id.clone(),
+                            m.title.clone(),
+                            m.status,
+                            m.tip_title.clone(),
+                            m.tip_desc.clone(),
+                            m.menu_path.clone(),
+                            m.only_menu,
+                            m.icon_key.clone(),
+                        )
+                    })
+                    .collect();
+                if first || sig != prev || msgs.iter().any(|m| m.icon.is_some()) {
+                    first = false;
+                    prev = sig;
+                    if tx.send(TrayMsg::Items(msgs)).is_err() {
+                        return;
+                    }
+                }
+
+                // sleep until the next poll, but react to commands immediately
+                match rx.recv_timeout(Duration::from_millis(1500)) {
+                    Ok(cmd) => {
+                        dispatch(&conn, &tx, cmd, &mut active, &mut first);
+                        while let Ok(c) = rx.try_recv() {
+                            dispatch(&conn, &tx, c, &mut active, &mut first);
+                        }
+                    }
+                    Err(RecvTimeoutError::Timeout) => {}
+                    Err(RecvTimeoutError::Disconnected) => return,
+                }
             }
-        }
-    });
+        });
 }
 
-fn dispatch(conn: &Connection, tx: &Sender<TrayMsg>, cmd: TrayCmd, active: &mut bool, first: &mut bool) {
+fn dispatch(
+    conn: &Connection,
+    tx: &Sender<TrayMsg>,
+    cmd: TrayCmd,
+    active: &mut bool,
+    first: &mut bool,
+) {
     match cmd {
         TrayCmd::SetActive(b) => {
             *active = b;
@@ -546,14 +648,27 @@ pub struct TrayModel {
 
 impl TrayModel {
     pub fn new() -> Self {
-        TrayModel { items: Vec::new(), menu_for: None, menu: Vec::new(), expanded: HashSet::new(), menu_loading: false }
+        TrayModel {
+            items: Vec::new(),
+            menu_for: None,
+            menu: Vec::new(),
+            expanded: HashSet::new(),
+            menu_loading: false,
+        }
     }
 
     pub fn apply(&mut self, msgs: Vec<ItemMsg>) {
-        let open_service = self.menu_for.and_then(|i| self.items.get(i)).map(|e| e.service.clone());
+        let open_service = self
+            .menu_for
+            .and_then(|i| self.items.get(i))
+            .map(|e| e.service.clone());
         // hidden tray apps come from the settings (default: nm-applet)
         let hidden = crate::config::get().tray_hidden;
-        let mut old: HashMap<String, TrayEntry> = self.items.drain(..).map(|e| (e.service.clone(), e)).collect();
+        let mut old: HashMap<String, TrayEntry> = self
+            .items
+            .drain(..)
+            .map(|e| (e.service.clone(), e))
+            .collect();
         for m in msgs {
             if hidden.iter().any(|h| *h == m.id) {
                 continue;
@@ -579,7 +694,8 @@ impl TrayModel {
             });
         }
         // keep the menu attached to the same app even if the order changed
-        self.menu_for = open_service.and_then(|svc| self.items.iter().position(|e| e.service == svc));
+        self.menu_for =
+            open_service.and_then(|svc| self.items.iter().position(|e| e.service == svc));
         if self.menu_for.is_none() {
             self.menu.clear();
             self.expanded.clear();
@@ -632,9 +748,18 @@ mod tests {
 
     #[test]
     fn service_split() {
-        assert_eq!(split_service(":1.42/StatusNotifierItem"), (":1.42".into(), "/StatusNotifierItem".into()));
-        assert_eq!(split_service("org.foo"), ("org.foo".into(), "/StatusNotifierItem".into()));
-        assert_eq!(split_service(":1.9/org/ayatana/NotificationItem/x").1, "/org/ayatana/NotificationItem/x");
+        assert_eq!(
+            split_service(":1.42/StatusNotifierItem"),
+            (":1.42".into(), "/StatusNotifierItem".into())
+        );
+        assert_eq!(
+            split_service("org.foo"),
+            ("org.foo".into(), "/StatusNotifierItem".into())
+        );
+        assert_eq!(
+            split_service(":1.9/org/ayatana/NotificationItem/x").1,
+            "/org/ayatana/NotificationItem/x"
+        );
     }
 
     #[test]

@@ -1,7 +1,7 @@
-mod apps;
-mod appearance;
 mod agent;
 mod agent_ui;
+mod appearance;
+mod apps;
 mod cal;
 mod cal_ui;
 mod config;
@@ -12,17 +12,17 @@ mod gif_ui;
 mod gifpicker;
 mod hypr;
 mod icons;
-mod lyrics;
 mod island;
+mod lyrics;
 mod motion;
 mod mpris;
 mod net;
 mod notes;
 mod notif;
-mod theme;
 mod sys;
-mod timeinfo;
+mod theme;
 mod thumb;
+mod timeinfo;
 mod timer;
 mod tray;
 mod tray_ui;
@@ -31,23 +31,38 @@ mod vis;
 mod wallpaper;
 mod wallpaper_ui;
 
-use island::*;
 use agent::{AgentCmd, AgentEvent, AgentModel, AgentMsg, Decision};
 use apps::Launcher;
-use gifpicker::{GifMsg, GifPicker};
-use lyrics::Lyrics;
-use tray::{TrayCmd, TrayModel, TrayMsg};
 use cal::CalModel;
 use dash::{DView, Dash, Flow};
-use net::NetMsg;
-use timer::TimerModel;
-use wallpaper::{KeyRes, WallMsg, Wallpaper};
+use gifpicker::{GifMsg, GifPicker};
+use island::*;
+use lyrics::Lyrics;
 use mpris::{Cmd, MprisMsg, PlayerState};
+use net::NetMsg;
 use notif::{Msg, Store};
 use std::io::{Read, Write};
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::time::{Duration, Instant};
+use timer::TimerModel;
+use tray::{TrayCmd, TrayModel, TrayMsg};
+use wallpaper::{KeyRes, WallMsg, Wallpaper};
 
+use smithay_client_toolkit::reexports::client::{
+    globals::registry_queue_init,
+    protocol::{
+        wl_buffer::{self, WlBuffer},
+        wl_keyboard, wl_output, wl_pointer, wl_seat, wl_shm, wl_surface,
+    },
+    Connection, Dispatch, Proxy, QueueHandle,
+};
+use smithay_client_toolkit::reexports::protocols::wp::fractional_scale::v1::client::{
+    wp_fractional_scale_manager_v1::WpFractionalScaleManagerV1,
+    wp_fractional_scale_v1::{self, WpFractionalScaleV1},
+};
+use smithay_client_toolkit::reexports::protocols::wp::viewporter::client::{
+    wp_viewport::WpViewport, wp_viewporter::WpViewporter,
+};
 use smithay_client_toolkit::{
     compositor::{CompositorHandler, CompositorState, Region},
     delegate_compositor, delegate_keyboard, delegate_layer, delegate_output, delegate_pointer,
@@ -64,7 +79,9 @@ use smithay_client_toolkit::{
     registry_handlers,
     seat::{
         keyboard::{KeyEvent, KeyboardHandler, Keysym, Modifiers},
-        pointer::{CursorIcon, PointerEvent, PointerEventKind, PointerHandler, ThemeSpec, ThemedPointer},
+        pointer::{
+            CursorIcon, PointerEvent, PointerEventKind, PointerHandler, ThemeSpec, ThemedPointer,
+        },
         Capability, SeatHandler, SeatState,
     },
     shell::{
@@ -75,21 +92,6 @@ use smithay_client_toolkit::{
         WaylandSurface,
     },
     shm::{slot::SlotPool, Shm, ShmHandler},
-};
-use smithay_client_toolkit::reexports::client::{
-    globals::registry_queue_init, Dispatch, Proxy,
-    protocol::{
-        wl_buffer::{self, WlBuffer},
-        wl_keyboard, wl_output, wl_pointer, wl_seat, wl_shm, wl_surface,
-    },
-    Connection, QueueHandle,
-};
-use smithay_client_toolkit::reexports::protocols::wp::fractional_scale::v1::client::{
-    wp_fractional_scale_manager_v1::WpFractionalScaleManagerV1,
-    wp_fractional_scale_v1::{self, WpFractionalScaleV1},
-};
-use smithay_client_toolkit::reexports::protocols::wp::viewporter::client::{
-    wp_viewport::WpViewport, wp_viewporter::WpViewporter,
 };
 
 const BTN_LEFT: u32 = 0x110;
@@ -117,10 +119,17 @@ fn ipc_path() -> String {
 /// Tiny diagnostic log for the IPC client (keybind launches have no visible stdout/stderr).
 fn ipc_log(line: &str) {
     let p = "/tmp/island-ipc.log";
-    if std::fs::metadata(p).map(|m| m.len() > 65536).unwrap_or(false) {
+    if std::fs::metadata(p)
+        .map(|m| m.len() > 65536)
+        .unwrap_or(false)
+    {
         let _ = std::fs::remove_file(p);
     }
-    if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(p) {
+    if let Ok(mut f) = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(p)
+    {
         let t = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .map(|d| d.as_secs())
@@ -141,7 +150,10 @@ fn read_battery() -> Option<Batt> {
         let pct: u32 = cap.trim().parse().ok()?;
         let status = std::fs::read_to_string(p.join("status")).unwrap_or_default();
         let s = status.trim();
-        return Some(Batt { pct, charging: s == "Charging" || s == "Full" });
+        return Some(Batt {
+            pct,
+            charging: s == "Charging" || s == "Full",
+        });
     }
     None
 }
@@ -194,7 +206,11 @@ impl Prof {
         }
         self.last_end = Some(Instant::now());
         if self.win.elapsed() >= Duration::from_secs(2) {
-            let period = if self.gap_n > 0 { self.gap_sum / self.gap_n as f64 } else { 0.0 };
+            let period = if self.gap_n > 0 {
+                self.gap_sum / self.gap_n as f64
+            } else {
+                0.0
+            };
             ipc_log(&format!(
                 "prof: frames={} draw avg={:.2}ms max={:.2}ms | frame period avg={:.1}ms max={:.1}ms late(>20ms)={}",
                 self.n,
@@ -204,7 +220,10 @@ impl Prof {
                 self.gap_max,
                 self.late
             ));
-            *self = Prof { on: true, ..Prof::new() };
+            *self = Prof {
+                on: true,
+                ..Prof::new()
+            };
         }
     }
 }
@@ -418,7 +437,12 @@ impl App {
     /// same period, which is what made the pacing jitter). Startup draws directly: the first
     /// callback has not been serviced yet, so there is no frame to wait for.
     fn pump_frame(&mut self) {
-        if !frame_ready(self.got_callback, self.frame_pending, self.dirty, self.busy()) {
+        if !frame_ready(
+            self.got_callback,
+            self.frame_pending,
+            self.dirty,
+            self.busy(),
+        ) {
             return;
         }
         self.draw();
@@ -534,7 +558,12 @@ impl App {
     fn repeatable(ev: &KeyEvent) -> bool {
         if matches!(
             ev.keysym,
-            Keysym::Left | Keysym::Right | Keysym::Up | Keysym::Down | Keysym::BackSpace | Keysym::Delete
+            Keysym::Left
+                | Keysym::Right
+                | Keysym::Up
+                | Keysym::Down
+                | Keysym::BackSpace
+                | Keysym::Delete
         ) {
             return true;
         }
@@ -547,7 +576,8 @@ impl App {
     fn start_repeat(&mut self, ev: KeyEvent) {
         self.rep_gen += 1;
         let editing_note = self.island.state == St::OmniCalendar && self.cal.sel_day.is_some();
-        let enter_tab = editing_note && matches!(ev.keysym, Keysym::Return | Keysym::KP_Enter | Keysym::Tab);
+        let enter_tab =
+            editing_note && matches!(ev.keysym, Keysym::Return | Keysym::KP_Enter | Keysym::Tab);
         if self.kb_exclusive && (Self::repeatable(&ev) || enter_tab) {
             self.held_key = Some(ev);
             self.schedule(450, TimerEv::KeyRepeat(self.rep_gen));
@@ -564,9 +594,13 @@ impl App {
     fn apply_kb_focus(&mut self) {
         let want = matches!(
             self.island.state,
-            St::Power | St::AppLauncher | St::Wallpaper | St::GifPicker | St::TimerSetup | St::AgentChat
-        )
-            || (self.island.state == St::OmniCalendar && self.cal.sel_day.is_some())
+            St::Power
+                | St::AppLauncher
+                | St::Wallpaper
+                | St::GifPicker
+                | St::TimerSetup
+                | St::AgentChat
+        ) || (self.island.state == St::OmniCalendar && self.cal.sel_day.is_some())
             || (self.island.state == St::Dashboard
                 && self.dash.view == DView::WifiPassword
                 && self.dash.flow == Flow::Password)
@@ -611,7 +645,12 @@ impl App {
         }
         timeinfo::set_24h(c.clock_24h);
         self.theme.set_pywal(c.pywal);
-        self.island.set_enabled(c.islands.omni, c.islands.music, c.islands.visualizer, c.islands.timer);
+        self.island.set_enabled(
+            c.islands.omni,
+            c.islands.music,
+            c.islands.visualizer,
+            c.islands.timer,
+        );
         // a now-disabled selected island falls back to the clock
         let still_ok = match self.island.sel {
             Sel::Omni => c.islands.omni,
@@ -657,7 +696,9 @@ impl App {
         // agent daemon client (detached Python process; the bubble hides when disabled)
         let _ = self.agent_tx.send(AgentCmd::SetEnabled(c.agent_enabled));
         let _ = self.agent_tx.send(AgentCmd::SetAuto(c.agent_auto));
-        let _ = self.agent_tx.send(AgentCmd::SetFullAccess(c.agent_full_access));
+        let _ = self
+            .agent_tx
+            .send(AgentCmd::SetFullAccess(c.agent_full_access));
         if c.agent_cmd != self.agent_cmd_sent {
             self.agent_cmd_sent = c.agent_cmd.clone();
             let _ = self.agent_tx.send(AgentCmd::SetCmd(c.agent_cmd.clone()));
@@ -725,7 +766,8 @@ impl App {
     }
 
     fn ensure_dash_anim(&mut self) {
-        if self.island.state == St::Dashboard && self.dash.needs_anim() && !self.dash.anim_scheduled {
+        if self.island.state == St::Dashboard && self.dash.needs_anim() && !self.dash.anim_scheduled
+        {
             self.dash.anim_scheduled = true;
             self.schedule(16, TimerEv::DashAnim);
         }
@@ -757,17 +799,29 @@ impl App {
         if let Some((k, v)) = self.slider_pending.take() {
             self.slider_last = Instant::now();
             if k == 0 {
-                sys::run_detached(&format!("brightnessctl set {}%", ((v * 100.0).round() as i32).max(1)));
+                sys::run_detached(&format!(
+                    "brightnessctl set {}%",
+                    ((v * 100.0).round() as i32).max(1)
+                ));
             } else {
-                sys::run_detached(&format!("wpctl set-volume -l 1.0 @DEFAULT_AUDIO_SINK@ {:.2}", v));
+                sys::run_detached(&format!(
+                    "wpctl set-volume -l 1.0 @DEFAULT_AUDIO_SINK@ {:.2}",
+                    v
+                ));
             }
         }
     }
 
     fn slider_frac(&self, k: u8, x: f64) -> f32 {
-        let Some((_, x0, w, _)) = self.dash.drag else { return 0.0 };
+        let Some((_, x0, w, _)) = self.dash.drag else {
+            return 0.0;
+        };
         let f = ((x as f32 - x0) / w).clamp(0.0, 1.0);
-        if k == 0 { f.max(0.01) } else { f }
+        if k == 0 {
+            f.max(0.01)
+        } else {
+            f
+        }
     }
 
     fn bt_toggle_device(&mut self, mac: String, connected: bool, paired: bool) {
@@ -786,7 +840,11 @@ impl App {
         match m {
             NetMsg::WifiStatus { enabled, ssid } => {
                 self.dash.wifi_enabled = enabled;
-                self.dash.wifi_ssid = if enabled && !ssid.is_empty() { ssid } else { "Disconnected".into() };
+                self.dash.wifi_ssid = if enabled && !ssid.is_empty() {
+                    ssid
+                } else {
+                    "Disconnected".into()
+                };
             }
             NetMsg::WifiList(list) => {
                 if !open {
@@ -821,7 +879,11 @@ impl App {
                     }
                 }
             }
-            NetMsg::Bt { available, powered, devices } => {
+            NetMsg::Bt {
+                available,
+                powered,
+                devices,
+            } => {
                 if !open {
                     return;
                 }
@@ -850,7 +912,12 @@ impl App {
         }
         let pw = std::mem::take(&mut self.dash.password);
         self.dash.flow = Flow::Connecting;
-        net::wifi_connect(self.net_tx.clone(), self.dash.target_ssid.clone(), Some(pw), false);
+        net::wifi_connect(
+            self.net_tx.clone(),
+            self.dash.target_ssid.clone(),
+            Some(pw),
+            false,
+        );
         self.apply_kb_focus();
         self.redraw();
     }
@@ -902,7 +969,9 @@ impl App {
         let key = notes::date_key(y, m0, d);
         self.cal.open_note(&key, d);
         let vh = self.cal_view_h();
-        self.cal.editor.ensure_visible(&self.fonts.regular, cal_ui::EDITOR_W, vh);
+        self.cal
+            .editor
+            .ensure_visible(&self.fonts.regular, cal_ui::EDITOR_W, vh);
         self.island.jump_note_scroll();
         self.apply_kb_focus();
         self.cal_start_blink();
@@ -936,7 +1005,9 @@ impl App {
     fn cal_caret_moved(&mut self) {
         self.cal.caret_on = true;
         let vh = self.cal_view_h();
-        self.cal.editor.ensure_visible(&self.fonts.regular, cal_ui::EDITOR_W, vh);
+        self.cal
+            .editor
+            .ensure_visible(&self.fonts.regular, cal_ui::EDITOR_W, vh);
         self.redraw();
     }
 
@@ -982,11 +1053,17 @@ impl App {
                 }
             }
             Keysym::v | Keysym::V if ctrl => {
-                let t = sys::clipboard_get().filter(|t| !t.is_empty()).unwrap_or_else(|| self.cal.editor.clip.clone());
+                let t = sys::clipboard_get()
+                    .filter(|t| !t.is_empty())
+                    .unwrap_or_else(|| self.cal.editor.clip.clone());
                 changed = self.cal.editor.paste(&t);
             }
             Keysym::z | Keysym::Z if ctrl => {
-                changed = if shift { self.cal.editor.do_redo() } else { self.cal.editor.do_undo() };
+                changed = if shift {
+                    self.cal.editor.do_redo()
+                } else {
+                    self.cal.editor.do_undo()
+                };
             }
             Keysym::y | Keysym::Y if ctrl => changed = self.cal.editor.do_redo(),
             _ => {
@@ -1018,7 +1095,9 @@ impl App {
     }
 
     fn editor_press(&mut self, pos: (f64, f64)) {
-        let Some(idx) = self.editor_index(pos) else { return };
+        let Some(idx) = self.editor_index(pos) else {
+            return;
+        };
         let near = (pos.0 - self.click_pos.0).abs() < 5.0 && (pos.1 - self.click_pos.1).abs() < 5.0;
         if near && self.click_t.elapsed() < Duration::from_millis(400) {
             self.click_n = (self.click_n + 1).min(3);
@@ -1072,7 +1151,9 @@ impl App {
     }
 
     fn agent_editor_press(&mut self, pos: (f64, f64)) {
-        let Some(idx) = self.agent_editor_index(pos) else { return };
+        let Some(idx) = self.agent_editor_index(pos) else {
+            return;
+        };
         let near = (pos.0 - self.click_pos.0).abs() < 5.0 && (pos.1 - self.click_pos.1).abs() < 5.0;
         if near && self.click_t.elapsed() < Duration::from_millis(400) {
             self.click_n = (self.click_n + 1).min(3);
@@ -1142,12 +1223,20 @@ impl App {
                 }
             }
             Keysym::Page_Up => {
-                let page = self.island.agent_transcript_rect.map(|(_, _, _, h)| h).unwrap_or(80.0);
+                let page = self
+                    .island
+                    .agent_transcript_rect
+                    .map(|(_, _, _, h)| h)
+                    .unwrap_or(80.0);
                 self.agent_scroll_by(-page.max(40.0));
                 return;
             }
             Keysym::Page_Down => {
-                let page = self.island.agent_transcript_rect.map(|(_, _, _, h)| h).unwrap_or(80.0);
+                let page = self
+                    .island
+                    .agent_transcript_rect
+                    .map(|(_, _, _, h)| h)
+                    .unwrap_or(80.0);
                 self.agent_scroll_by(page.max(40.0));
                 return;
             }
@@ -1182,7 +1271,11 @@ impl App {
                 changed = self.agent_input.paste(&t);
             }
             Keysym::z | Keysym::Z if ctrl => {
-                changed = if shift { self.agent_input.do_redo() } else { self.agent_input.do_undo() };
+                changed = if shift {
+                    self.agent_input.do_redo()
+                } else {
+                    self.agent_input.do_undo()
+                };
             }
             Keysym::y | Keysym::Y if ctrl => changed = self.agent_input.do_redo(),
             _ => {
@@ -1235,7 +1328,11 @@ impl App {
     }
 
     fn update_hover(&mut self) {
-        let under = self.hits.iter().find(|h| h.contains(self.ptr.0, self.ptr.1)).map(|h| h.act);
+        let under = self
+            .hits
+            .iter()
+            .find(|h| h.contains(self.ptr.0, self.ptr.1))
+            .map(|h| h.act);
         // tray bubble under the pointer (tooltip)
         let tray_h = match under {
             Some(Act::TrayItem(i)) => Some(i as usize),
@@ -1245,7 +1342,10 @@ impl App {
             under.filter(|a| !matches!(a, Act::Noop | Act::ToggleCalendar | Act::CalEditor))
         } else if self.island.state == St::AgentChat {
             under.filter(|a| !matches!(a, Act::Noop | Act::AgentInput))
-        } else if matches!(under, Some(Act::TrayMenuItem(_) | Act::GifCard(_) | Act::WallCard(_) | Act::WallBack)) {
+        } else if matches!(
+            under,
+            Some(Act::TrayMenuItem(_) | Act::GifCard(_) | Act::WallCard(_) | Act::WallBack)
+        ) {
             under
         } else {
             None
@@ -1263,7 +1363,11 @@ impl App {
         if self.dash.drag.is_some() || self.seek_drag.is_some() {
             return CursorIcon::Grabbing;
         }
-        let Some(hit) = self.hits.iter().find(|h| h.contains(self.ptr.0, self.ptr.1)) else {
+        let Some(hit) = self
+            .hits
+            .iter()
+            .find(|h| h.contains(self.ptr.0, self.ptr.1))
+        else {
             return CursorIcon::Default;
         };
         match hit.act {
@@ -1316,7 +1420,9 @@ impl App {
             return self.redraw();
         }
         self.tray.close_menu();
-        let Some(e) = self.tray.items.get(i) else { return };
+        let Some(e) = self.tray.items.get(i) else {
+            return;
+        };
         let svc = e.service.clone();
         match e.menu_path.clone() {
             Some(path) => {
@@ -1347,7 +1453,9 @@ impl App {
         } else {
             if let Some(e) = self.tray.menu_for.and_then(|i| self.tray.items.get(i)) {
                 if let Some(path) = e.menu_path.clone() {
-                    let _ = self.tray_tx.send(TrayCmd::MenuEvent(e.service.clone(), path, id));
+                    let _ = self
+                        .tray_tx
+                        .send(TrayCmd::MenuEvent(e.service.clone(), path, id));
                 }
             }
             self.tray.close_menu();
@@ -1357,11 +1465,17 @@ impl App {
 
     /// Returns true when the press was consumed by the tray (bubble, menu or menu backdrop).
     fn tray_press(&mut self, button: u32, pos: (f64, f64)) -> bool {
-        let act = self.hits.iter().find(|h| h.contains(pos.0, pos.1)).map(|h| h.act);
+        let act = self
+            .hits
+            .iter()
+            .find(|h| h.contains(pos.0, pos.1))
+            .map(|h| h.act);
         match act {
             Some(Act::TrayItem(i)) => {
                 let i = i as usize;
-                let Some(e) = self.tray.items.get(i) else { return true };
+                let Some(e) = self.tray.items.get(i) else {
+                    return true;
+                };
                 let (svc, only_menu) = (e.service.clone(), e.only_menu);
                 match button {
                     BTN_LEFT => {
@@ -1404,7 +1518,9 @@ impl App {
     }
 
     fn tray_scroll(&mut self, i: usize, horizontal: f64, vertical: f64) {
-        let Some(e) = self.tray.items.get(i) else { return };
+        let Some(e) = self.tray.items.get(i) else {
+            return;
+        };
         let svc = e.service.clone();
         let (delta, horiz) = if horizontal.abs() > vertical.abs() {
             (if horizontal > 0.0 { 120 } else { -120 }, true)
@@ -1436,7 +1552,10 @@ impl App {
             if self.island.sel == Sel::Timer {
                 self.island.sel = Sel::Clock;
             }
-            if matches!(self.island.state, St::TimerSetup | St::TimerCompact | St::TimerExpanded) {
+            if matches!(
+                self.island.state,
+                St::TimerSetup | St::TimerCompact | St::TimerExpanded
+            ) {
                 return self.go_resting();
             }
         }
@@ -1449,7 +1568,12 @@ impl App {
             self.redraw();
             return;
         }
-        let cmd = ["hyprlock", "systemctl suspend", "systemctl reboot", "systemctl poweroff"][i.min(3)];
+        let cmd = [
+            "hyprlock",
+            "systemctl suspend",
+            "systemctl reboot",
+            "systemctl poweroff",
+        ][i.min(3)];
         sys::run_detached(cmd);
         self.power_armed = None;
         self.go_resting();
@@ -1583,17 +1707,15 @@ impl App {
                             return self.go_resting();
                         }
                     }
-                    Keysym::BackSpace => {
-                        match self.timer.focus {
-                            1 => {
-                                self.timer.h.pop();
-                            }
-                            2 => {
-                                self.timer.m.pop();
-                            }
-                            _ => {}
+                    Keysym::BackSpace => match self.timer.focus {
+                        1 => {
+                            self.timer.h.pop();
                         }
-                    }
+                        2 => {
+                            self.timer.m.pop();
+                        }
+                        _ => {}
+                    },
                     _ => {
                         if let Some(t) = &ev.utf8 {
                             for c in t.chars().filter(|c| c.is_ascii_digit()) {
@@ -1660,7 +1782,10 @@ impl App {
             St::GifPicker => {
                 let tx = self.gif_tx.clone();
                 let (shift, ctrl) = (self.mods.shift, self.mods.ctrl);
-                match self.gif.handle_key(ev.keysym, ev.utf8.as_deref(), shift, ctrl, &tx) {
+                match self
+                    .gif
+                    .handle_key(ev.keysym, ev.utf8.as_deref(), shift, ctrl, &tx)
+                {
                     KeyRes::Close => return self.go_resting(),
                     KeyRes::Redraw => self.redraw(),
                     KeyRes::Ignored => {}
@@ -1671,7 +1796,9 @@ impl App {
                 let shift = self.mods.shift;
                 let ctrl = self.mods.ctrl;
                 let before = (self.wall.view, self.wall.count());
-                let res = self.wall.handle_key(ev.keysym, ev.utf8.as_deref(), shift, ctrl, &tx);
+                let res = self
+                    .wall
+                    .handle_key(ev.keysym, ev.utf8.as_deref(), shift, ctrl, &tx);
                 if (self.wall.view, self.wall.count()) != before {
                     self.island.invalidate_target();
                 }
@@ -1813,7 +1940,10 @@ impl App {
                 }
             }
             TimerEv::CaretBlink(g) => {
-                if g == self.cal.blink_gen && self.island.state == St::OmniCalendar && self.cal.sel_day.is_some() {
+                if g == self.cal.blink_gen
+                    && self.island.state == St::OmniCalendar
+                    && self.cal.sel_day.is_some()
+                {
                     self.cal.caret_on = !self.cal.caret_on;
                     self.redraw();
                     self.schedule(530, TimerEv::CaretBlink(g));
@@ -1912,7 +2042,11 @@ impl App {
         // relative offset against our best estimate of where the player is right now; only used
         // by players that do not implement `SetPosition`
         let rel = target - self.est_pos_us();
-        let _ = self.cmd_tx.send(Cmd::SeekTo { track, pos_us: target, rel });
+        let _ = self.cmd_tx.send(Cmd::SeekTo {
+            track,
+            pos_us: target,
+            rel,
+        });
         // re-read immediately: a paused player only polls every 2 s, which would leave the bar
         // showing the old spot long after the seek landed
         let _ = self.cmd_tx.send(Cmd::Refresh);
@@ -1973,7 +2107,8 @@ impl App {
                 if had != has {
                     self.track_presence_changed(has);
                 }
-                let shows_progress = matches!(self.island.state, St::OmniExpanded | St::MusicExpanded);
+                let shows_progress =
+                    matches!(self.island.state, St::OmniExpanded | St::MusicExpanded);
                 let uses_music = matches!(
                     self.island.state,
                     St::Omni
@@ -2065,30 +2200,35 @@ impl App {
         if !config::get().islands.lyrics || self.lyrics_child.is_some() {
             return;
         }
-        let Some((child, out)) = lyrics::spawn_backend() else { return };
+        let Some((child, out)) = lyrics::spawn_backend() else {
+            return;
+        };
         self.lyrics_child = Some(child);
         let mut carry = String::new();
-        let _ = self.lh.insert_source(Generic::new(out, Interest::READ, Mode::Level), move |_, o, app| {
-            // SAFETY: the stream is owned by the source and never dropped here.
-            let (open, lines) = lyrics::read_lines(unsafe { o.get_mut() }, &mut carry);
-            for l in lines {
-                if let Ok(v) = serde_json::from_str::<serde_json::Value>(&l) {
-                    let c = app.lyrics.handle(&v);
+        let _ = self.lh.insert_source(
+            Generic::new(out, Interest::READ, Mode::Level),
+            move |_, o, app| {
+                // SAFETY: the stream is owned by the source and never dropped here.
+                let (open, lines) = lyrics::read_lines(unsafe { o.get_mut() }, &mut carry);
+                for l in lines {
+                    if let Ok(v) = serde_json::from_str::<serde_json::Value>(&l) {
+                        let c = app.lyrics.handle(&v);
+                        app.lyrics_changed(c);
+                    }
+                }
+                if !open {
+                    // backend died: clear the pill and restart it after 2 s
+                    if let Some(mut ch) = app.lyrics_child.take() {
+                        let _ = ch.wait();
+                    }
+                    let c = app.lyrics.reset();
                     app.lyrics_changed(c);
+                    app.schedule(2000, TimerEv::LyricsRestart);
+                    return Ok(PostAction::Remove);
                 }
-            }
-            if !open {
-                // backend died: clear the pill and restart it after 2 s
-                if let Some(mut ch) = app.lyrics_child.take() {
-                    let _ = ch.wait();
-                }
-                let c = app.lyrics.reset();
-                app.lyrics_changed(c);
-                app.schedule(2000, TimerEv::LyricsRestart);
-                return Ok(PostAction::Remove);
-            }
-            Ok(PostAction::Continue)
-        });
+                Ok(PostAction::Continue)
+            },
+        );
     }
 
     /// Start cava when the visualizer pill comes on screen, stop it when it leaves. Runs from
@@ -2122,29 +2262,32 @@ impl App {
         self.vis_child = Some(child);
         self.vis.bars = [0; vis::BARS];
         let mut carry: Vec<u8> = Vec::new();
-        let _ = self.lh.insert_source(Generic::new(out, Interest::READ, Mode::Level), move |_, o, app| {
-            // SAFETY: the stream is owned by the source and never dropped here.
-            let (open, frames) = vis::read_frames(unsafe { o.get_mut() }, &mut carry);
-            if app.vis_gen != gen {
-                // the pill left while this read was queued: the stream is not ours any more
-                return Ok(PostAction::Remove);
-            }
-            if let Some(f) = frames.last() {
-                app.vis.bars = *f;
-                app.redraw();
-            }
-            if !open {
-                if let Some(mut ch) = app.vis_child.take() {
-                    let _ = ch.kill();
-                    let _ = ch.wait();
+        let _ = self.lh.insert_source(
+            Generic::new(out, Interest::READ, Mode::Level),
+            move |_, o, app| {
+                // SAFETY: the stream is owned by the source and never dropped here.
+                let (open, frames) = vis::read_frames(unsafe { o.get_mut() }, &mut carry);
+                if app.vis_gen != gen {
+                    // the pill left while this read was queued: the stream is not ours any more
+                    return Ok(PostAction::Remove);
                 }
-                app.vis.bars = [0; vis::BARS];
-                app.redraw();
-                app.schedule(2000, TimerEv::VisRestart(gen));
-                return Ok(PostAction::Remove);
-            }
-            Ok(PostAction::Continue)
-        });
+                if let Some(f) = frames.last() {
+                    app.vis.bars = *f;
+                    app.redraw();
+                }
+                if !open {
+                    if let Some(mut ch) = app.vis_child.take() {
+                        let _ = ch.kill();
+                        let _ = ch.wait();
+                    }
+                    app.vis.bars = [0; vis::BARS];
+                    app.redraw();
+                    app.schedule(2000, TimerEv::VisRestart(gen));
+                    return Ok(PostAction::Remove);
+                }
+                Ok(PostAction::Continue)
+            },
+        );
     }
 
     /// Kill cava. The bars are left as they are: the pill is still fading out with its last frame.
@@ -2157,7 +2300,10 @@ impl App {
     }
 
     fn pill_active(&self) -> bool {
-        matches!(self.island.state, St::NotificationPill | St::NotificationExpanded)
+        matches!(
+            self.island.state,
+            St::NotificationPill | St::NotificationExpanded
+        )
     }
 
     fn go_nret(&mut self) {
@@ -2231,7 +2377,8 @@ impl App {
     fn full_frame_rows(&self) -> u32 {
         let preset = self.cfg.appearance;
         let (_, _, _, h) = appearance::to_screen_rect(preset, self.island.rect(), SURF_W as f32);
-        let (_, _, _, tray_bottom) = appearance::to_screen_rect(preset, self.island.tray_bottom_rect(), SURF_W as f32);
+        let (_, _, _, tray_bottom) =
+            appearance::to_screen_rect(preset, self.island.tray_bottom_rect(), SURF_W as f32);
         ((h.ceil() as u32) + 3)
             .max(tray_bottom.ceil() as u32 + 3)
             .min(SURF_H)
@@ -2338,7 +2485,8 @@ impl App {
             self.row_hist = [self.row_hist[1], self.row_hist[2], cur_rows];
             let rows = *self.row_hist.iter().max().unwrap();
             let pw = self.pixmap.width();
-            let rows_p = (((rows as f32) * gfx::gscale()).ceil() as u32 + 1).min(self.pixmap.height());
+            let rows_p =
+                (((rows as f32) * gfx::gscale()).ceil() as u32 + 1).min(self.pixmap.height());
             let n = (rows_p * pw * 4) as usize;
             self.pixmap.data_mut()[..n].fill(0);
             self.hits = self.island.render(&mut self.pixmap, &cx);
@@ -2354,24 +2502,46 @@ impl App {
         let preset = self.cfg.appearance;
         let (x, y, w, h) = appearance::to_screen_rect(preset, self.island.rect(), sw);
         if let Ok(region) = Region::new(&self.compositor) {
-            region.add(x.floor() as i32, y.floor() as i32, w.ceil() as i32 + 1, h.ceil() as i32 + 1);
+            region.add(
+                x.floor() as i32,
+                y.floor() as i32,
+                w.ceil() as i32 + 1,
+                h.ceil() as i32 + 1,
+            );
             if let Some(r) = self.island.timer_bubble {
                 let (bx, by, bw, bh) = appearance::to_screen_rect(preset, r, sw);
-                region.add(bx.floor() as i32, by.floor() as i32, bw.ceil() as i32 + 1, bh.ceil() as i32 + 1);
+                region.add(
+                    bx.floor() as i32,
+                    by.floor() as i32,
+                    bw.ceil() as i32 + 1,
+                    bh.ceil() as i32 + 1,
+                );
             }
             if let Some(r) = self.island.agent_bubble {
                 let (bx, by, bw, bh) = appearance::to_screen_rect(preset, r, sw);
-                region.add(bx.floor() as i32, by.floor() as i32, bw.ceil() as i32 + 1, bh.ceil() as i32 + 1);
+                region.add(
+                    bx.floor() as i32,
+                    by.floor() as i32,
+                    bw.ceil() as i32 + 1,
+                    bh.ceil() as i32 + 1,
+                );
             }
             if let Some(r) = self.island.tray_bar {
                 let (bx, by, bw, bh) = appearance::to_screen_rect(preset, r, sw);
-                region.add(bx.floor() as i32, by.floor() as i32, bw.ceil() as i32 + 1, bh.ceil() as i32 + 1);
+                region.add(
+                    bx.floor() as i32,
+                    by.floor() as i32,
+                    bw.ceil() as i32 + 1,
+                    bh.ceil() as i32 + 1,
+                );
             }
             if self.island.tray_menu_visible() {
                 // an open menu catches clicks everywhere (click outside closes it)
                 region.add(0, 0, SURF_W as i32, SURF_H as i32);
             }
-            self.layer.wl_surface().set_input_region(Some(region.wl_region()));
+            self.layer
+                .wl_surface()
+                .set_input_region(Some(region.wl_region()));
         }
 
         let (sw, sh) = (self.pixmap.width() as i32, self.pixmap.height() as i32);
@@ -2499,17 +2669,26 @@ impl App {
             }
             Some(Act::AgentApprove) => {
                 if let Some(a) = &self.agent.approval {
-                    let _ = self.agent_tx.send(AgentCmd::Approve { id: a.id, decision: Decision::Yes });
+                    let _ = self.agent_tx.send(AgentCmd::Approve {
+                        id: a.id,
+                        decision: Decision::Yes,
+                    });
                 }
             }
             Some(Act::AgentReject) => {
                 if let Some(a) = &self.agent.approval {
-                    let _ = self.agent_tx.send(AgentCmd::Approve { id: a.id, decision: Decision::No });
+                    let _ = self.agent_tx.send(AgentCmd::Approve {
+                        id: a.id,
+                        decision: Decision::No,
+                    });
                 }
             }
             Some(Act::AgentAuto) => {
                 if let Some(a) = &self.agent.approval {
-                    let _ = self.agent_tx.send(AgentCmd::Approve { id: a.id, decision: Decision::Auto });
+                    let _ = self.agent_tx.send(AgentCmd::Approve {
+                        id: a.id,
+                        decision: Decision::Auto,
+                    });
                 }
             }
             Some(Act::AgentClear) => {
@@ -2517,7 +2696,9 @@ impl App {
             }
             Some(Act::AgentInput) => {}
             // tray presses are handled in `tray_press` (pointer press), not as clicks
-            Some(Act::TrayItem(_) | Act::TrayMenuItem(_) | Act::TrayMenuBg | Act::TrayMenuClose) => {}
+            Some(
+                Act::TrayItem(_) | Act::TrayMenuItem(_) | Act::TrayMenuBg | Act::TrayMenuClose,
+            ) => {}
             Some(Act::NotifPill) => match self.island.state {
                 St::NotificationPill => {
                     self.deadline = None;
@@ -2622,7 +2803,10 @@ impl App {
             Some(Act::WifiToggle) => {
                 self.dash.wifi_enabled = !self.dash.wifi_enabled;
                 let on = if self.dash.wifi_enabled { "on" } else { "off" };
-                net::wifi_cmd(self.net_tx.clone(), vec!["radio".into(), "wifi".into(), on.into()]);
+                net::wifi_cmd(
+                    self.net_tx.clone(),
+                    vec!["radio".into(), "wifi".into(), on.into()],
+                );
                 self.redraw();
             }
             Some(Act::BtToggle) => {
@@ -2646,10 +2830,24 @@ impl App {
                 }
             }
             Some(Act::WifiDisconnect) => {
-                net::wifi_cmd(self.net_tx.clone(), vec!["connection".into(), "down".into(), self.dash.target_ssid.clone()]);
+                net::wifi_cmd(
+                    self.net_tx.clone(),
+                    vec![
+                        "connection".into(),
+                        "down".into(),
+                        self.dash.target_ssid.clone(),
+                    ],
+                );
             }
             Some(Act::WifiForget) => {
-                net::wifi_cmd(self.net_tx.clone(), vec!["connection".into(), "delete".into(), self.dash.target_ssid.clone()]);
+                net::wifi_cmd(
+                    self.net_tx.clone(),
+                    vec![
+                        "connection".into(),
+                        "delete".into(),
+                        self.dash.target_ssid.clone(),
+                    ],
+                );
             }
             Some(Act::WifiConnectBtn) => self.wifi_connect_with_password(),
             Some(Act::BtRow(i)) => {
@@ -3096,8 +3294,22 @@ impl App {
 // ---------------- sctk handlers ----------------
 
 impl CompositorHandler for App {
-    fn scale_factor_changed(&mut self, _: &Connection, _: &QueueHandle<Self>, _: &wl_surface::WlSurface, _: i32) {}
-    fn transform_changed(&mut self, _: &Connection, _: &QueueHandle<Self>, _: &wl_surface::WlSurface, _: wl_output::Transform) {}
+    fn scale_factor_changed(
+        &mut self,
+        _: &Connection,
+        _: &QueueHandle<Self>,
+        _: &wl_surface::WlSurface,
+        _: i32,
+    ) {
+    }
+    fn transform_changed(
+        &mut self,
+        _: &Connection,
+        _: &QueueHandle<Self>,
+        _: &wl_surface::WlSurface,
+        _: wl_output::Transform,
+    ) {
+    }
     #[allow(unused_variables)]
     fn frame(&mut self, _: &Connection, _: &QueueHandle<Self>, _: &wl_surface::WlSurface, _: u32) {
         // The compositor presented the last commit: the next frame may be drawn now. Pumping
@@ -3109,8 +3321,22 @@ impl CompositorHandler for App {
         self.got_callback = true;
         self.pump_frame();
     }
-    fn surface_enter(&mut self, _: &Connection, _: &QueueHandle<Self>, _: &wl_surface::WlSurface, _: &wl_output::WlOutput) {}
-    fn surface_leave(&mut self, _: &Connection, _: &QueueHandle<Self>, _: &wl_surface::WlSurface, _: &wl_output::WlOutput) {}
+    fn surface_enter(
+        &mut self,
+        _: &Connection,
+        _: &QueueHandle<Self>,
+        _: &wl_surface::WlSurface,
+        _: &wl_output::WlOutput,
+    ) {
+    }
+    fn surface_leave(
+        &mut self,
+        _: &Connection,
+        _: &QueueHandle<Self>,
+        _: &wl_surface::WlSurface,
+        _: &wl_output::WlOutput,
+    ) {
+    }
 }
 
 impl OutputHandler for App {
@@ -3126,7 +3352,14 @@ impl LayerShellHandler for App {
     fn closed(&mut self, _: &Connection, _: &QueueHandle<Self>, _: &LayerSurface) {
         self.exit = true;
     }
-    fn configure(&mut self, _: &Connection, _: &QueueHandle<Self>, _: &LayerSurface, _: LayerSurfaceConfigure, _: u32) {
+    fn configure(
+        &mut self,
+        _: &Connection,
+        _: &QueueHandle<Self>,
+        _: &LayerSurface,
+        _: LayerSurfaceConfigure,
+        _: u32,
+    ) {
         self.configured = true;
         self.dirty = true;
         self.draw();
@@ -3138,14 +3371,26 @@ impl SeatHandler for App {
         &mut self.seat_state
     }
     fn new_seat(&mut self, _: &Connection, _: &QueueHandle<Self>, _: wl_seat::WlSeat) {}
-    fn new_capability(&mut self, _: &Connection, qh: &QueueHandle<Self>, seat: wl_seat::WlSeat, cap: Capability) {
+    fn new_capability(
+        &mut self,
+        _: &Connection,
+        qh: &QueueHandle<Self>,
+        seat: wl_seat::WlSeat,
+        cap: Capability,
+    ) {
         if cap == Capability::Pointer && self.pointer.is_none() {
             // own cursor surface + system theme; SCTK prefers cursor-shape-v1 and falls
             // back to loading XCursor images when the compositor does not support it
             let cursor_surface = self.compositor.create_surface(qh);
             self.pointer = self
                 .seat_state
-                .get_pointer_with_theme(qh, &seat, self.shm.wl_shm(), cursor_surface, ThemeSpec::System)
+                .get_pointer_with_theme(
+                    qh,
+                    &seat,
+                    self.shm.wl_shm(),
+                    cursor_surface,
+                    ThemeSpec::System,
+                )
                 .ok();
             self.cursor_icon = CursorIcon::Default;
         }
@@ -3153,7 +3398,13 @@ impl SeatHandler for App {
             self.keyboard = self.seat_state.get_keyboard(qh, &seat, None).ok();
         }
     }
-    fn remove_capability(&mut self, _: &Connection, _: &QueueHandle<Self>, _: wl_seat::WlSeat, cap: Capability) {
+    fn remove_capability(
+        &mut self,
+        _: &Connection,
+        _: &QueueHandle<Self>,
+        _: wl_seat::WlSeat,
+        cap: Capability,
+    ) {
         if cap == Capability::Pointer {
             // drops the ThemedPointer: releases the wl_pointer and destroys the cursor surface
             self.pointer = None;
@@ -3169,7 +3420,13 @@ impl SeatHandler for App {
 }
 
 impl PointerHandler for App {
-    fn pointer_frame(&mut self, _: &Connection, _: &QueueHandle<Self>, _: &wl_pointer::WlPointer, events: &[PointerEvent]) {
+    fn pointer_frame(
+        &mut self,
+        _: &Connection,
+        _: &QueueHandle<Self>,
+        _: &wl_pointer::WlPointer,
+        events: &[PointerEvent],
+    ) {
         for ev in events {
             let pos = appearance::to_logical_point(
                 self.cfg.appearance,
@@ -3224,11 +3481,15 @@ impl PointerHandler for App {
                 }
                 PointerEventKind::Press { button, .. } if button == BTN_LEFT => {
                     let hit = self.hits.iter().find(|h| h.contains(pos.0, pos.1)).copied();
-                    if self.island.state == St::GifPicker && hit.map(|h| h.act) == Some(Act::GifCard(0)) {
+                    if self.island.state == St::GifPicker
+                        && hit.map(|h| h.act) == Some(Act::GifCard(0))
+                    {
                         self.island.set_gif_press(true);
                         self.redraw();
                     }
-                    if self.island.state == St::Wallpaper && hit.map(|h| h.act) == Some(Act::WallCard(0)) {
+                    if self.island.state == St::Wallpaper
+                        && hit.map(|h| h.act) == Some(Act::WallCard(0))
+                    {
                         self.island.set_wall_press(true);
                         self.redraw();
                     }
@@ -3256,7 +3517,11 @@ impl PointerHandler for App {
                     }
                     if let (St::Dashboard, Some(h)) = (self.island.state, hit) {
                         if let Act::Slider(k) = h.act {
-                            let cur = if k == 0 { self.bright.max(0.0) } else { self.vol };
+                            let cur = if k == 0 {
+                                self.bright.max(0.0)
+                            } else {
+                                self.vol
+                            };
                             self.dash.drag = Some((k, h.x + 4.0, h.w - 8.0, cur));
                             let v = self.slider_frac(k, pos.0);
                             self.set_slider(k, v);
@@ -3313,20 +3578,28 @@ impl PointerHandler for App {
                         _ => self.go(St::Wallpaper),
                     }
                 }
-                PointerEventKind::Release { button, .. } if button == BTN_LEFT && self.seek_drag.is_some() => {
+                PointerEventKind::Release { button, .. }
+                    if button == BTN_LEFT && self.seek_drag.is_some() =>
+                {
                     // scrub release: seek once, to where the finger let go (QML `onReleased`)
                     if let Some((_, _, frac)) = self.seek_drag.take() {
                         self.seek_frac(frac);
                     }
                     self.update_cursor(false);
                 }
-                PointerEventKind::Release { button, .. } if button == BTN_LEFT && self.edit_drag => {
+                PointerEventKind::Release { button, .. }
+                    if button == BTN_LEFT && self.edit_drag =>
+                {
                     self.edit_drag = false;
                 }
-                PointerEventKind::Release { button, .. } if button == BTN_LEFT && self.agent_drag => {
+                PointerEventKind::Release { button, .. }
+                    if button == BTN_LEFT && self.agent_drag =>
+                {
                     self.agent_drag = false;
                 }
-                PointerEventKind::Release { button, .. } if button == BTN_LEFT && self.dash.drag.is_some() => {
+                PointerEventKind::Release { button, .. }
+                    if button == BTN_LEFT && self.dash.drag.is_some() =>
+                {
                     self.dash.drag = None;
                     self.update_cursor(false);
                     self.redraw();
@@ -3343,14 +3616,26 @@ impl PointerHandler for App {
                     }
                     self.update_cursor(false);
                 }
-                PointerEventKind::Axis { horizontal, vertical, .. } => {
-                    let under = self.hits.iter().find(|h| h.contains(self.ptr.0, self.ptr.1)).map(|h| h.act);
+                PointerEventKind::Axis {
+                    horizontal,
+                    vertical,
+                    ..
+                } => {
+                    let under = self
+                        .hits
+                        .iter()
+                        .find(|h| h.contains(self.ptr.0, self.ptr.1))
+                        .map(|h| h.act);
                     if let Some(Act::TrayItem(i)) = under {
                         self.tray_scroll(i as usize, horizontal.absolute, vertical.absolute);
                         continue;
                     }
                     if matches!(self.island.state, St::OmniExpanded | St::MusicExpanded) {
-                        let d = if vertical.discrete != 0 { vertical.discrete as f32 } else { vertical.absolute as f32 };
+                        let d = if vertical.discrete != 0 {
+                            vertical.discrete as f32
+                        } else {
+                            vertical.absolute as f32
+                        };
                         if d != 0.0 {
                             sys::volume_step(if d > 0.0 { -3 } else { 3 });
                         }
@@ -3364,24 +3649,40 @@ impl PointerHandler for App {
                             self.agent_scroll_by(d);
                         }
                     } else if self.island.state == St::Dashboard {
-                        let d = if vertical.discrete != 0 { vertical.discrete as f32 * 40.0 } else { vertical.absolute as f32 };
+                        let d = if vertical.discrete != 0 {
+                            vertical.discrete as f32 * 40.0
+                        } else {
+                            vertical.absolute as f32
+                        };
                         self.island.dash_scroll = (self.island.dash_scroll + d).max(0.0);
                         self.redraw();
                     } else if self.island.state == St::AppLauncher {
-                        let d = if vertical.discrete != 0 { vertical.discrete as f32 } else { vertical.absolute as f32 };
+                        let d = if vertical.discrete != 0 {
+                            vertical.discrete as f32
+                        } else {
+                            vertical.absolute as f32
+                        };
                         if d != 0.0 {
                             self.launcher.step(if d > 0.0 { 1 } else { -1 });
                             self.redraw();
                         }
                     } else if self.island.state == St::GifPicker {
-                        let d = if vertical.discrete != 0 { vertical.discrete as f32 } else { vertical.absolute as f32 };
+                        let d = if vertical.discrete != 0 {
+                            vertical.discrete as f32
+                        } else {
+                            vertical.absolute as f32
+                        };
                         if d != 0.0 {
                             let tx = self.gif_tx.clone();
                             self.gif.step(if d > 0.0 { 1 } else { -1 }, &tx);
                             self.redraw();
                         }
                     } else if self.island.state == St::Wallpaper {
-                        let d = if vertical.discrete != 0 { vertical.discrete as f32 } else { vertical.absolute as f32 };
+                        let d = if vertical.discrete != 0 {
+                            vertical.discrete as f32
+                        } else {
+                            vertical.absolute as f32
+                        };
                         if d != 0.0 {
                             let tx = self.wall_tx.clone();
                             self.wall.step(if d > 0.0 { 1 } else { -1 }, &tx);
@@ -3396,14 +3697,21 @@ impl PointerHandler for App {
                         self.island.notif_scroll = (self.island.notif_scroll + d).max(0.0);
                         self.redraw();
                     } else if self.island.state == St::OmniCalendar {
-                        let d = if vertical.discrete != 0 { vertical.discrete as f32 * 40.0 } else { vertical.absolute as f32 };
+                        let d = if vertical.discrete != 0 {
+                            vertical.discrete as f32 * 40.0
+                        } else {
+                            vertical.absolute as f32
+                        };
                         let (px, py) = (self.ptr.0 as f32, self.ptr.1 as f32);
                         let over = |r: Option<(f32, f32, f32, f32)>| {
-                            r.map(|(x, y, w, h)| px >= x && px <= x + w && py >= y && py <= y + h).unwrap_or(false)
+                            r.map(|(x, y, w, h)| px >= x && px <= x + w && py >= y && py <= y + h)
+                                .unwrap_or(false)
                         };
                         if d != 0.0 && over(self.island.note_view) {
                             let vh = self.cal_view_h();
-                            self.cal.editor.scroll_by(&self.fonts.regular, cal_ui::EDITOR_W, vh, d);
+                            self.cal
+                                .editor
+                                .scroll_by(&self.fonts.regular, cal_ui::EDITOR_W, vh, d);
                             self.redraw();
                         } else if d != 0.0 && over(self.island.left_rect) {
                             let max = self.island.left_max;
@@ -3421,26 +3729,72 @@ impl PointerHandler for App {
 }
 
 impl KeyboardHandler for App {
-    fn enter(&mut self, _: &Connection, _: &QueueHandle<Self>, _: &wl_keyboard::WlKeyboard, _: &wl_surface::WlSurface, _: u32, _: &[u32], _: &[Keysym]) {}
-    fn leave(&mut self, _: &Connection, _: &QueueHandle<Self>, _: &wl_keyboard::WlKeyboard, _: &wl_surface::WlSurface, _: u32) {
+    fn enter(
+        &mut self,
+        _: &Connection,
+        _: &QueueHandle<Self>,
+        _: &wl_keyboard::WlKeyboard,
+        _: &wl_surface::WlSurface,
+        _: u32,
+        _: &[u32],
+        _: &[Keysym],
+    ) {
+    }
+    fn leave(
+        &mut self,
+        _: &Connection,
+        _: &QueueHandle<Self>,
+        _: &wl_keyboard::WlKeyboard,
+        _: &wl_surface::WlSurface,
+        _: u32,
+    ) {
         self.stop_repeat();
     }
-    fn press_key(&mut self, _: &Connection, _: &QueueHandle<Self>, _: &wl_keyboard::WlKeyboard, _: u32, event: KeyEvent) {
+    fn press_key(
+        &mut self,
+        _: &Connection,
+        _: &QueueHandle<Self>,
+        _: &wl_keyboard::WlKeyboard,
+        _: u32,
+        event: KeyEvent,
+    ) {
         self.key(event.clone());
         self.start_repeat(event);
     }
-    fn release_key(&mut self, _: &Connection, _: &QueueHandle<Self>, _: &wl_keyboard::WlKeyboard, _: u32, event: KeyEvent) {
+    fn release_key(
+        &mut self,
+        _: &Connection,
+        _: &QueueHandle<Self>,
+        _: &wl_keyboard::WlKeyboard,
+        _: u32,
+        event: KeyEvent,
+    ) {
         if self.held_key.as_ref().map(|k| k.raw_code) == Some(event.raw_code) {
             self.stop_repeat();
         }
     }
-    fn update_modifiers(&mut self, _: &Connection, _: &QueueHandle<Self>, _: &wl_keyboard::WlKeyboard, _: u32, modifiers: Modifiers, _: u32) {
+    fn update_modifiers(
+        &mut self,
+        _: &Connection,
+        _: &QueueHandle<Self>,
+        _: &wl_keyboard::WlKeyboard,
+        _: u32,
+        modifiers: Modifiers,
+        _: u32,
+    ) {
         self.mods = modifiers;
     }
 }
 
 impl Dispatch<WlBuffer, ()> for App {
-    fn event(state: &mut Self, _: &WlBuffer, event: wl_buffer::Event, _: &(), _: &Connection, _: &QueueHandle<Self>) {
+    fn event(
+        state: &mut Self,
+        _: &WlBuffer,
+        event: wl_buffer::Event,
+        _: &(),
+        _: &Connection,
+        _: &QueueHandle<Self>,
+    ) {
         if let wl_buffer::Event::Release = event {
             state.pump_frame();
         }
@@ -3448,11 +3802,26 @@ impl Dispatch<WlBuffer, ()> for App {
 }
 
 impl Dispatch<WpFractionalScaleManagerV1, ()> for App {
-    fn event(_: &mut Self, _: &WpFractionalScaleManagerV1, _: <WpFractionalScaleManagerV1 as Proxy>::Event, _: &(), _: &Connection, _: &QueueHandle<Self>) {}
+    fn event(
+        _: &mut Self,
+        _: &WpFractionalScaleManagerV1,
+        _: <WpFractionalScaleManagerV1 as Proxy>::Event,
+        _: &(),
+        _: &Connection,
+        _: &QueueHandle<Self>,
+    ) {
+    }
 }
 
 impl Dispatch<WpFractionalScaleV1, ()> for App {
-    fn event(state: &mut Self, _: &WpFractionalScaleV1, event: wp_fractional_scale_v1::Event, _: &(), _: &Connection, _: &QueueHandle<Self>) {
+    fn event(
+        state: &mut Self,
+        _: &WpFractionalScaleV1,
+        event: wp_fractional_scale_v1::Event,
+        _: &(),
+        _: &Connection,
+        _: &QueueHandle<Self>,
+    ) {
         if let wp_fractional_scale_v1::Event::PreferredScale { scale } = event {
             state.set_scale(scale as f32 / 120.0);
         }
@@ -3460,11 +3829,27 @@ impl Dispatch<WpFractionalScaleV1, ()> for App {
 }
 
 impl Dispatch<WpViewporter, ()> for App {
-    fn event(_: &mut Self, _: &WpViewporter, _: <WpViewporter as Proxy>::Event, _: &(), _: &Connection, _: &QueueHandle<Self>) {}
+    fn event(
+        _: &mut Self,
+        _: &WpViewporter,
+        _: <WpViewporter as Proxy>::Event,
+        _: &(),
+        _: &Connection,
+        _: &QueueHandle<Self>,
+    ) {
+    }
 }
 
 impl Dispatch<WpViewport, ()> for App {
-    fn event(_: &mut Self, _: &WpViewport, _: <WpViewport as Proxy>::Event, _: &(), _: &Connection, _: &QueueHandle<Self>) {}
+    fn event(
+        _: &mut Self,
+        _: &WpViewport,
+        _: <WpViewport as Proxy>::Event,
+        _: &(),
+        _: &Connection,
+        _: &QueueHandle<Self>,
+    ) {
+    }
 }
 
 impl ShmHandler for App {
@@ -3521,7 +3906,10 @@ fn main() {
         run_cli(&args[2..]);
     }
 
-    if let Some(g) = std::env::var("ISLAND_TEXT_GAMMA").ok().and_then(|v| v.parse::<f32>().ok()) {
+    if let Some(g) = std::env::var("ISLAND_TEXT_GAMMA")
+        .ok()
+        .and_then(|v| v.parse::<f32>().ok())
+    {
         gfx::set_text_gamma(g);
     }
     let fonts = gfx::Fonts::load().unwrap_or_else(|e| {
@@ -3542,12 +3930,17 @@ fn main() {
     // fractional scale + viewport: render at native resolution, display 1:1
     let viewporter: Option<WpViewporter> = globals.bind(&qh, 1..=1, ()).ok();
     let frac_mgr: Option<WpFractionalScaleManagerV1> = globals.bind(&qh, 1..=1, ()).ok();
-    let viewport = viewporter.as_ref().map(|v| v.get_viewport(&surface, &qh, ()));
+    let viewport = viewporter
+        .as_ref()
+        .map(|v| v.get_viewport(&surface, &qh, ()));
     if let Some(vp) = &viewport {
         vp.set_destination(SURF_W as i32, SURF_H as i32);
     }
-    let frac = frac_mgr.as_ref().map(|m| m.get_fractional_scale(&surface, &qh, ()));
-    let layer = layer_shell.create_layer_surface(&qh, surface, Layer::Top, Some("custom-island"), None);
+    let frac = frac_mgr
+        .as_ref()
+        .map(|m| m.get_fractional_scale(&surface, &qh, ()));
+    let layer =
+        layer_shell.create_layer_surface(&qh, surface, Layer::Top, Some("custom-island"), None);
     layer.set_anchor(Anchor::TOP);
     layer.set_size(SURF_W, SURF_H);
     // The Notch is flush with the top edge; Classic keeps the original 5 px float gap.
@@ -3725,29 +4118,39 @@ fn main() {
         if let ChanEvent::Msg(m) = ev {
             let tx = app.wall_tx.clone();
             let before = (app.wall.view, app.wall.count());
-            if app.wall.on_msg(m, &tx) { app.redraw(); }
+            if app.wall.on_msg(m, &tx) {
+                app.redraw();
+            }
             // categories/wallpaper lists arrive asynchronously, often while the picker is still
             // morphing open: drop the cached destination so the morph retargets to the final width
             if (app.wall.view, app.wall.count()) != before {
                 app.island.invalidate_target();
             }
         }
-    }).expect("wall channel");
+    })
+    .expect("wall channel");
 
     // Volume events: `pactl subscribe` (external process, no PipeWire bindings)
     if let Some((child, out)) = sys::spawn_pactl_subscribe() {
         app.pactl = Some(child);
         let mut carry = String::new();
-        lh.insert_source(Generic::new(out, Interest::READ, Mode::Level), move |_, o, app| {
-            // SAFETY: stream is owned by the source and never dropped here.
-            let (open, ev) = sys::drain_pactl(unsafe { o.get_mut() }, &mut carry);
-            if ev {
-                app.vgen += 1;
-                let g = app.vgen;
-                app.schedule(40, TimerEv::VolPoll(g));
-            }
-            Ok(if open { PostAction::Continue } else { PostAction::Remove })
-        })
+        lh.insert_source(
+            Generic::new(out, Interest::READ, Mode::Level),
+            move |_, o, app| {
+                // SAFETY: stream is owned by the source and never dropped here.
+                let (open, ev) = sys::drain_pactl(unsafe { o.get_mut() }, &mut carry);
+                if ev {
+                    app.vgen += 1;
+                    let g = app.vgen;
+                    app.schedule(40, TimerEv::VolPoll(g));
+                }
+                Ok(if open {
+                    PostAction::Continue
+                } else {
+                    PostAction::Remove
+                })
+            },
+        )
         .expect("pactl source");
     }
 
@@ -3793,38 +4196,44 @@ fn main() {
     mpris::spawn(mtx, cmd_rx, app.cmd_tx.clone());
 
     // 500 ms housekeeping tick (clock, osd timeout, theme, battery)
-    lh.insert_source(Timer::from_duration(Duration::from_millis(500)), |_, _, app| {
-        app.tick();
-        TimeoutAction::ToDuration(Duration::from_millis(500))
-    })
+    lh.insert_source(
+        Timer::from_duration(Duration::from_millis(500)),
+        |_, _, app| {
+            app.tick();
+            TimeoutAction::ToDuration(Duration::from_millis(500))
+        },
+    )
     .expect("timer");
 
     // Hyprland events
     if let Some(stream) = hypr::open_events() {
-        lh.insert_source(Generic::new(stream, Interest::READ, Mode::Level), |_, s, app| {
-            let mut buf = [0u8; 4096];
-            let mut any = false;
-            let mut active = false;
-            loop {
-                // SAFETY: we do not drop or replace the stream.
-                match unsafe { s.get_mut() }.read(&mut buf) {
-                    Ok(0) => return Ok(PostAction::Remove),
-                    Ok(n) => {
-                        let (c, a) = app.hypr.feed(&buf[..n]);
-                        any |= c;
-                        active |= a;
+        lh.insert_source(
+            Generic::new(stream, Interest::READ, Mode::Level),
+            |_, s, app| {
+                let mut buf = [0u8; 4096];
+                let mut any = false;
+                let mut active = false;
+                loop {
+                    // SAFETY: we do not drop or replace the stream.
+                    match unsafe { s.get_mut() }.read(&mut buf) {
+                        Ok(0) => return Ok(PostAction::Remove),
+                        Ok(n) => {
+                            let (c, a) = app.hypr.feed(&buf[..n]);
+                            any |= c;
+                            active |= a;
+                        }
+                        Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => break,
+                        Err(_) => return Ok(PostAction::Remove),
                     }
-                    Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => break,
-                    Err(_) => return Ok(PostAction::Remove),
                 }
-            }
-            if active {
-                app.on_workspace_changed();
-            } else if any {
-                app.redraw();
-            }
-            Ok(PostAction::Continue)
-        })
+                if active {
+                    app.on_workspace_changed();
+                } else if any {
+                    app.redraw();
+                }
+                Ok(PostAction::Continue)
+            },
+        )
         .expect("hypr source");
     }
 
@@ -3834,31 +4243,34 @@ fn main() {
     if let Ok(listener) = UnixListener::bind(&path) {
         ipc_log("BOOT listener");
         listener.set_nonblocking(true).ok();
-        lh.insert_source(Generic::new(listener, Interest::READ, Mode::Level), |_, l, app| {
-            // SAFETY: listener is kept alive by the source.
-            while let Ok((mut c, _)) = unsafe { l.get_mut() }.accept() {
-                c.set_read_timeout(Some(Duration::from_millis(100))).ok();
-                let mut line = Vec::new();
-                let mut b = [0u8; 256];
-                loop {
-                    match c.read(&mut b) {
-                        Ok(0) => break,
-                        Ok(n) => {
-                            line.extend_from_slice(&b[..n]);
-                            if line.contains(&b'\n') || line.len() > 4096 {
-                                break;
+        lh.insert_source(
+            Generic::new(listener, Interest::READ, Mode::Level),
+            |_, l, app| {
+                // SAFETY: listener is kept alive by the source.
+                while let Ok((mut c, _)) = unsafe { l.get_mut() }.accept() {
+                    c.set_read_timeout(Some(Duration::from_millis(100))).ok();
+                    let mut line = Vec::new();
+                    let mut b = [0u8; 256];
+                    loop {
+                        match c.read(&mut b) {
+                            Ok(0) => break,
+                            Ok(n) => {
+                                line.extend_from_slice(&b[..n]);
+                                if line.contains(&b'\n') || line.len() > 4096 {
+                                    break;
+                                }
                             }
+                            Err(_) => break,
                         }
-                        Err(_) => break,
                     }
+                    let cmd = String::from_utf8_lossy(&line).to_string();
+                    ipc_log("recv");
+                    let resp = app.ipc(&cmd);
+                    let _ = c.write_all(resp.as_bytes());
                 }
-                let cmd = String::from_utf8_lossy(&line).to_string();
-                ipc_log("recv");
-                let resp = app.ipc(&cmd);
-                let _ = c.write_all(resp.as_bytes());
-            }
-            Ok(PostAction::Continue)
-        })
+                Ok(PostAction::Continue)
+            },
+        )
         .expect("ipc source");
     }
 
@@ -3910,8 +4322,14 @@ mod frame_tests {
 
     #[test]
     fn animations_keep_drawing_without_new_events() {
-        assert!(frame_ready(true, false, false, true), "busy island must draw");
-        assert!(!frame_ready(true, false, false, false), "idle island stays asleep");
+        assert!(
+            frame_ready(true, false, false, true),
+            "busy island must draw"
+        );
+        assert!(
+            !frame_ready(true, false, false, false),
+            "idle island stays asleep"
+        );
     }
 
     #[test]

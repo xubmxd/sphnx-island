@@ -5,25 +5,25 @@
 //! the outline and the content both animate over 400 ms with `OutQuint`, and
 //! content fades/scales between 0.45 and 1.0 about the island center.
 
-use crate::gfx::*;
 use crate::agent_ui;
 use crate::appearance;
 use crate::apps::{Launcher, MAX_VISIBLE};
-use crate::dash::{DView, Dash, Flow};
 use crate::cal::CalModel;
 use crate::cal_ui;
-use crate::motion::{in_cubic, out_back_045, out_cubic, out_quad, out_quint, Tween};
+use crate::dash::{DView, Dash, Flow};
+use crate::gfx::*;
 use crate::gif_ui;
 use crate::gifpicker::GifPicker;
 use crate::lyrics::Lyrics;
+use crate::motion::{in_cubic, out_back_045, out_cubic, out_quad, out_quint, Tween};
 use crate::mpris::PlayerState;
 use crate::notif::Notif;
+use crate::theme::Theme;
+use crate::timeinfo::{self, Now};
 use crate::timer::{fmt as fmt_clock, TimerModel};
 use crate::tray::TrayModel;
 use crate::tray_ui;
 use crate::ui;
-use crate::theme::Theme;
-use crate::timeinfo::{self, Now};
 use tiny_skia::*;
 
 pub const SURF_W: u32 = 1000;
@@ -661,14 +661,20 @@ impl Island {
     /// Incoming content `(alpha, scale)` for the current cross-fade.
     fn content_anim(&self) -> (f32, f32) {
         let e = out_quint((self.trans / MORPH).clamp(0.0, 1.0));
-        (self.in_a0 + (1.0 - self.in_a0) * e, self.in_s0 + (1.0 - self.in_s0) * e)
+        (
+            self.in_a0 + (1.0 - self.in_a0) * e,
+            self.in_s0 + (1.0 - self.in_s0) * e,
+        )
     }
 
     /// Outgoing content `(alpha, scale)` for the current cross-fade.
     fn outgoing_anim(&self) -> (f32, f32) {
         let e = out_quint((self.trans / MORPH).clamp(0.0, 1.0));
         let base = base_scale(self.prev_state);
-        (self.out_a0 * (1.0 - e), self.out_s0 + (base - self.out_s0) * e)
+        (
+            self.out_a0 * (1.0 - e),
+            self.out_s0 + (base - self.out_s0) * e,
+        )
     }
 
     // ---------- layout ----------
@@ -716,12 +722,26 @@ impl Island {
     /// the appearance preset (the Notch hosts Classic's geometry in a black panel).
     fn targets(&self, cx: &Ctx) -> (f32, f32, f32) {
         let (w, h, r) = self.base_targets(cx);
-        crate::appearance::metrics(cx.cfg.appearance, w, h, r, appearance::own_surface(self.state))
+        crate::appearance::metrics(
+            cx.cfg.appearance,
+            w,
+            h,
+            r,
+            appearance::own_surface(self.state),
+        )
     }
 
     /// Content rect for `st` inside the animating panel rect: Classic lays content out at
     /// anchors.fill, the Notch insets an expanded panel by one padding on every side.
-    fn state_content_rect(&self, cx: &Ctx, st: St, ax: f32, ay: f32, aw: f32, ah: f32) -> (f32, f32, f32, f32) {
+    fn state_content_rect(
+        &self,
+        cx: &Ctx,
+        st: St,
+        ax: f32,
+        ay: f32,
+        aw: f32,
+        ah: f32,
+    ) -> (f32, f32, f32, f32) {
         let preset = cx.cfg.appearance;
         let expanded = self.panel_targets(cx, st).1 > appearance::NOTCH_H + 1e-3;
         appearance::content_rect(preset, ax, ay, aw, ah, expanded)
@@ -759,7 +779,11 @@ impl Island {
             St::Power => (420.0, 140.0, 26.0),
             St::AppLauncher => {
                 let vis = cx.launcher.results.len().clamp(1, MAX_VISIBLE) as f32;
-                ((40.0 + vis * 110.0 + (vis - 1.0) * 12.0).max(400.0), 220.0, 24.0)
+                (
+                    (40.0 + vis * 110.0 + (vis - 1.0) * 12.0).max(400.0),
+                    220.0,
+                    24.0,
+                )
             }
             St::Wallpaper => (cx.wall.picker_width(), crate::wallpaper_ui::PICKER_H, 28.0),
             St::GifPicker => (crate::gifpicker::PICKER_W, crate::gifpicker::PICKER_H, 28.0),
@@ -824,7 +848,8 @@ impl Island {
         self.remeasure = false;
     }
 
-    fn targets_cached(&mut self, cx: &Ctx) -> (f32, f32, f32) {        if self.target_cache.is_none() || !self.resizing() {
+    fn targets_cached(&mut self, cx: &Ctx) -> (f32, f32, f32) {
+        if self.target_cache.is_none() || !self.resizing() {
             self.target_cache = Some(self.targets(cx));
             self.remeasure = false;
         } else {
@@ -844,16 +869,25 @@ impl Island {
         self.r.set(r);
 
         // agent bubble: fade/grow in when enabled, out when hidden (300 ms OutQuint)
-        self.agent_appear.set(if cx.cfg.agent_enabled { 1.0 } else { 0.0 });
+        self.agent_appear
+            .set(if cx.cfg.agent_enabled { 1.0 } else { 0.0 });
 
         // Micro-interactions follow the model every frame. Targets are cheap to
         // set, so there is no bookkeeping at the call sites.
         let d = cx.dash;
         self.toggles[0].set(if d.wifi_enabled { 1.0 } else { 0.0 });
         self.toggles[1].set(if d.bt_powered { 1.0 } else { 0.0 });
-        self.toggles[2].set(if d.bt_selected().map(|x| x.trusted).unwrap_or(false) { 1.0 } else { 0.0 });
+        self.toggles[2].set(if d.bt_selected().map(|x| x.trusted).unwrap_or(false) {
+            1.0
+        } else {
+            0.0
+        });
         for (i, s) in self.knob_set.iter_mut().enumerate() {
-            s.set(if crate::config::toggle_value(cx.cfg, i as u8) { 1.0 } else { 0.0 });
+            s.set(if crate::config::toggle_value(cx.cfg, i as u8) {
+                1.0
+            } else {
+                0.0
+            });
         }
         if let Some((k, _, _, v)) = d.drag {
             // Under the finger the value must be exact, not eased.
@@ -868,7 +902,11 @@ impl Island {
         }
         self.osd.set(cx.osd_value);
         for (i, s) in self.power.iter_mut().enumerate() {
-            s.set(if self.state == St::Power && cx.power_idx == i { 1.0 } else { 0.0 });
+            s.set(if self.state == St::Power && cx.power_idx == i {
+                1.0
+            } else {
+                0.0
+            });
         }
 
         if !self.primed || self.snap_micro {
@@ -918,13 +956,21 @@ impl Island {
             0.0
         };
         self.cal_off.set(off);
-        self.cal_x.set(if cx.cal.has_left { cal_ui::SIDE_STEP } else { 0.0 });
+        self.cal_x.set(if cx.cal.has_left {
+            cal_ui::SIDE_STEP
+        } else {
+            0.0
+        });
         self.note_scroll_a.set(cx.cal.editor.scroll);
         self.left_scroll = self.left_scroll.clamp(0.0, self.left_max);
         self.left_scroll_a.set(self.left_scroll);
 
         // ---- lyrics pill: a new line slides in from below while the old one slides up ----
-        let want = if cx.lyrics.has { cx.lyrics.line.as_str() } else { "" };
+        let want = if cx.lyrics.has {
+            cx.lyrics.line.as_str()
+        } else {
+            ""
+        };
         if want != self.lyr_cur {
             if want.is_empty() {
                 // lyrics went away: instant clear
@@ -985,7 +1031,8 @@ impl Island {
 
     fn tray_retarget(&mut self, cx: &Ctx) {
         // new bubbles fade + grow in
-        self.tray_appear.retain(|(s, _)| cx.tray.items.iter().any(|e| &e.service == s));
+        self.tray_appear
+            .retain(|(s, _)| cx.tray.items.iter().any(|e| &e.service == s));
         for e in &cx.tray.items {
             if !self.tray_appear.iter().any(|(s, _)| *s == e.service) {
                 let mut t = Tween::new(0.0, 0.3, out_quint);
@@ -1115,6 +1162,7 @@ impl Island {
 
     pub fn render(&mut self, pm: &mut Pixmap, cx: &Ctx) -> Vec<Hit> {
         let (ax, ay, aw, ah) = self.rect();
+
         // Content is laid out in the *animating* panel rect and scales about that content rect's
         // centre, so positions follow the morph.
         let r = self.r.value();
@@ -1151,9 +1199,17 @@ impl Island {
         // this point (the bubbles and tray are drawn after, unclipped). The mask is rendered
         // through the same projection as the tint, and both helpers work in pixmap (device)
         // pixels, so the projected rect goes through gscale().
-        let (sx, sy, sw, sh) = crate::appearance::to_screen_rect(preset, (ax, ay, aw, ah), SURF_W as f32);
+        let (sx, sy, sw, sh) =
+            crate::appearance::to_screen_rect(preset, (ax, ay, aw, ah), SURF_W as f32);
         let gs = gscale();
-        apply_mask_rect(pm, &self.mask, sx * gs, sy * gs, (sx + sw) * gs, (sy + sh) * gs);
+        apply_mask_rect(
+            pm,
+            &self.mask,
+            sx * gs,
+            sy * gs,
+            (sx + sw) * gs,
+            (sy + sh) * gs,
+        );
         // the mask used to cover the whole surface and wipe anything drawn outside the island
         // (an outgoing tall panel keeps drawing at its own y offsets while the pill collapses)
         clear_outside_rect(pm, sx * gs, sy * gs, (sx + sw) * gs, (sy + sh) * gs);
@@ -1176,19 +1232,39 @@ impl Island {
         // bubble; Classic floats it at the island's right edge, outside the clip, shifting 40 px
         // when the external agent bubble is visible so the two never overlap.
         if cx.timer.has_session()
-            && !matches!(self.state, St::TimerSetup | St::TimerCompact | St::TimerExpanded)
+            && !matches!(
+                self.state,
+                St::TimerSetup | St::TimerCompact | St::TimerExpanded
+            )
         {
             let (bx, by) = if in_notch {
                 let (sx, sy) = crate::appearance::star_pos(ax, ay, aw, ah);
                 let star_visible = self.agent_bubble.is_some();
-                (if star_visible { sx - 8.0 - agent_ui::BUBBLE } else { sx }, sy)
+                (
+                    if star_visible {
+                        sx - 8.0 - agent_ui::BUBBLE
+                    } else {
+                        sx
+                    },
+                    sy,
+                )
             } else {
-                let shift = if self.agent_bubble.is_some() { 40.0 } else { 0.0 };
+                let shift = if self.agent_bubble.is_some() {
+                    40.0
+                } else {
+                    0.0
+                };
                 (ax + aw + 10.0 + shift, ay + ah / 2.0 - 16.0)
             };
             draw_timer_bubble(pm, cx, bx, by);
             self.timer_bubble = Some((bx, by, agent_ui::BUBBLE, agent_ui::BUBBLE));
-            let hit = Hit { x: bx, y: by, w: agent_ui::BUBBLE, h: agent_ui::BUBBLE, act: Act::TimerExpand };
+            let hit = Hit {
+                x: bx,
+                y: by,
+                w: agent_ui::BUBBLE,
+                h: agent_ui::BUBBLE,
+                act: Act::TimerExpand,
+            };
             if in_notch {
                 // It is drawn in the panel's content area; let its click win over a panel-wide hit.
                 hits.insert(0, hit);
@@ -1231,13 +1307,28 @@ impl Island {
         }
         if self.tray_menu_idx.is_some() {
             // click anywhere else closes the menu
-            hits.push(Hit { x: 0.0, y: 0.0, w: SURF_W as f32, h: SURF_H as f32, act: Act::TrayMenuClose });
+            hits.push(Hit {
+                x: 0.0,
+                y: 0.0,
+                w: SURF_W as f32,
+                h: SURF_H as f32,
+                act: Act::TrayMenuClose,
+            });
         }
         reset_scene_scale();
         hits
     }
 
-    fn draw_content_pair(&mut self, pm: &mut Pixmap, cx: &Ctx, ax: f32, ay: f32, aw: f32, ah: f32, out_first: bool) -> Vec<Hit> {
+    fn draw_content_pair(
+        &mut self,
+        pm: &mut Pixmap,
+        cx: &Ctx,
+        ax: f32,
+        ay: f32,
+        aw: f32,
+        ah: f32,
+        out_first: bool,
+    ) -> Vec<Hit> {
         let mut hits = Vec::new();
         if out_first {
             self.draw_outgoing(pm, cx, ax, ay, aw, ah);
@@ -1270,27 +1361,64 @@ impl Island {
         // current state's frame while the panel expands/contracts, avoiding a double draw.
         let embedded = self.embed_agent;
         self.embed_agent = false;
-        self.draw_state(pm, cx, x, y, w, h, a_out, &mut discard);
+        self.draw_state(pm, cx, ax, ay, aw, ah, x, y, w, h, a_out, &mut discard);
         self.embed_agent = embedded;
         self.state = cur;
         reset_content_scale();
     }
 
-    fn draw_incoming(&mut self, pm: &mut Pixmap, cx: &Ctx, ax: f32, ay: f32, aw: f32, ah: f32, hits: &mut Vec<Hit>) {
+    fn draw_incoming(
+        &mut self,
+        pm: &mut Pixmap,
+        cx: &Ctx,
+        ax: f32,
+        ay: f32,
+        aw: f32,
+        ah: f32,
+        hits: &mut Vec<Hit>,
+    ) {
         let (a_in, s_in) = self.content_anim();
         let (x, y, w, h) = self.state_content_rect(cx, self.state, ax, ay, aw, ah);
         let oy = content_origin_y(self.state, h);
         set_content_scale(s_in, x + w / 2.0, oy);
-        self.draw_state(pm, cx, x, y, w, h, a_in, hits);
+        self.draw_state(pm, cx, ax, ay, aw, ah, x, y, w, h, a_in, hits);
         reset_content_scale();
     }
 
-    fn draw_state(&mut self, pm: &mut Pixmap, cx: &Ctx, x: f32, y: f32, w: f32, h: f32, a: f32, hits: &mut Vec<Hit>) {
+    /// `ax, ay, aw, ah` is the panel (animating) and `x, y, w, h` the content box inside it. They
+    /// differ in the Notch, where an expanded panel is padded: a pill that is *not* a padded card
+    /// (the visualizer) is as tall as its own layout and must not be squeezed into that inset,
+    /// which at the pill's own height leaves no room at all.
+    #[allow(clippy::too_many_arguments)]
+    fn draw_state(
+        &mut self,
+        pm: &mut Pixmap,
+        cx: &Ctx,
+        ax: f32,
+        ay: f32,
+        aw: f32,
+        ah: f32,
+        x: f32,
+        y: f32,
+        w: f32,
+        h: f32,
+        a: f32,
+        hits: &mut Vec<Hit>,
+    ) {
         match self.state {
             St::Idle => {
                 let t = cx.now.time_string();
                 // The notch is the clock pill: the same time, in the same style, side by side.
-                ui::centered(pm, cx.fonts, &ui::CLOCK, x + w / 2.0, y + h / 2.0, cx.theme.c[15], a, &t);
+                ui::centered(
+                    pm,
+                    cx.fonts,
+                    &ui::CLOCK,
+                    x + w / 2.0,
+                    y + h / 2.0,
+                    cx.theme.c[15],
+                    a,
+                    &t,
+                );
                 // The resting status ring is part of the notch's own surface, clipped by its mask.
                 // Push its hit first so it wins over the panel-wide dashboard hit below.
                 if self.embed_agent && cx.cfg.agent_enabled {
@@ -1302,11 +1430,23 @@ impl Island {
                         self.agent_bubble = Some((bx, by, size, size));
                     }
                 }
-                hits.push(Hit { x, y, w, h, act: Act::OpenDashboard });
+                hits.push(Hit {
+                    x,
+                    y,
+                    w,
+                    h,
+                    act: Act::OpenDashboard,
+                });
             }
             St::Omni => {
                 self.draw_omni(pm, cx, x, y, w, a, hits);
-                hits.push(Hit { x, y, w, h, act: Act::OpenDashboard });
+                hits.push(Hit {
+                    x,
+                    y,
+                    w,
+                    h,
+                    act: Act::OpenDashboard,
+                });
             }
             St::WorkspaceOsd => self.draw_ws_osd(pm, cx, x, y, w, h, a),
             St::OmniCalendar => {
@@ -1332,7 +1472,7 @@ impl Island {
             St::NotificationPill => self.draw_pill(pm, cx, x, y, w, a, hits),
             St::NotificationExpanded => self.draw_expanded(pm, cx, x, y, a, hits),
             St::OmniExpanded | St::MusicExpanded => self.draw_player(pm, cx, x, y, w, a, hits),
-            St::Osd => self.draw_osd(pm, cx, x, y, w, a),
+            St::Osd => self.draw_osd(pm, cx, x, y, w, h, a),
             St::Dashboard => self.draw_dashboard(pm, cx, x, y, w, a, hits),
             St::TimerSetup => self.draw_timer_setup(pm, cx, x, y, w, a, hits),
             St::TimerCompact => self.draw_timer_compact(pm, cx, x, y, w, a, hits),
@@ -1351,10 +1491,21 @@ impl Island {
                 self.wall_hover.value(),
                 hits,
             ),
-            St::GifPicker => gif_ui::draw(pm, cx, x, y, w, h, a, self.gif_scale.value(), self.gif_hover.value(), hits),
+            St::GifPicker => gif_ui::draw(
+                pm,
+                cx,
+                x,
+                y,
+                w,
+                h,
+                a,
+                self.gif_scale.value(),
+                self.gif_hover.value(),
+                hits,
+            ),
             St::MusicCompact => self.draw_music_compact(pm, cx, x, y, w, a, hits),
-            St::Visualizer => self.draw_visualizer_pill(pm, cx, x, y, w, h, a, hits),
-            St::Lyrics => self.draw_lyrics(pm, cx, x, y, w, a, hits),
+            St::Visualizer => self.draw_visualizer_pill(pm, cx, ax, ay, aw, ah, a, hits),
+            St::Lyrics => self.draw_lyrics(pm, cx, x, y, w, h, a, hits),
             St::Notifications => self.draw_center(pm, cx, x, y, h, a, hits),
             St::AgentChat => {
                 let p = crate::agent_ui::ChatParams {
@@ -1372,7 +1523,16 @@ impl Island {
         }
     }
 
-    fn bold(pm: &mut Pixmap, cx: &Ctx, px: f32, x: f32, cy: f32, col: [u8; 3], a: f32, s: &str) -> f32 {
+    fn bold(
+        pm: &mut Pixmap,
+        cx: &Ctx,
+        px: f32,
+        x: f32,
+        cy: f32,
+        col: [u8; 3],
+        a: f32,
+        s: &str,
+    ) -> f32 {
         let w = draw_text(pm, &cx.fonts.bold, px, x, cy, col, a, s);
         if cx.fonts.fake_bold {
             draw_text(pm, &cx.fonts.bold, px, x + 0.4, cy, col, a, s);
@@ -1380,7 +1540,16 @@ impl Island {
         w
     }
 
-    fn draw_omni(&self, pm: &mut Pixmap, cx: &Ctx, ix: f32, iy: f32, iw: f32, a: f32, hits: &mut Vec<Hit>) {
+    fn draw_omni(
+        &self,
+        pm: &mut Pixmap,
+        cx: &Ctx,
+        ix: f32,
+        iy: f32,
+        iw: f32,
+        a: f32,
+        hits: &mut Vec<Hit>,
+    ) {
         let th = cx.theme;
         let (ws, clock, batt, media, _total) = Self::omni_parts(cx);
         let cy = iy + 20.0;
@@ -1401,15 +1570,47 @@ impl Island {
 
         if let (Some((title, mw)), Some(_)) = (media, cx.music) {
             draw_art(pm, cx.art, x, cy - 14.0, 28.0, 7.0, a, th.c[8]);
-            let tw = ui::draw(pm, cx.fonts, &ui::TRACK_TITLE, x + 28.0 + 8.0, cy, th.c[15], a, &title);
+            let tw = ui::draw(
+                pm,
+                cx.fonts,
+                &ui::TRACK_TITLE,
+                x + 28.0 + 8.0,
+                cy,
+                th.c[15],
+                a,
+                &title,
+            );
             let vx = x + 28.0 + 8.0 + tw + 8.0 + 13.5;
-            draw_visualizer(pm, vx, cy, cx.vis_phase, self.vis_mix.value(), true, a, th.c[5], th.c[8]);
-            hits.push(Hit { x: x - 6.0, y: iy, w: mw + 12.0, h: 40.0, act: Act::MediaToggle });
+            draw_visualizer(
+                pm,
+                vx,
+                cy,
+                cx.vis_phase,
+                self.vis_mix.value(),
+                true,
+                a,
+                th.c[5],
+                th.c[8],
+                32.0,
+            );
+            hits.push(Hit {
+                x: x - 6.0,
+                y: iy,
+                w: mw + 12.0,
+                h: 40.0,
+                act: Act::MediaToggle,
+            });
             x += mw + 16.0;
         }
 
         let cw = ui::draw(pm, cx.fonts, &ui::CLOCK, x, cy, th.c[15], a, &clock);
-        hits.push(Hit { x: x - 6.0, y: iy, w: cw + 12.0, h: 40.0, act: Act::ToggleCalendar });
+        hits.push(Hit {
+            x: x - 6.0,
+            y: iy,
+            w: cw + 12.0,
+            h: 40.0,
+            act: Act::ToggleCalendar,
+        });
         x += cw;
 
         if let (Some(b), Some(txt)) = (cx.batt, batt) {
@@ -1422,39 +1623,78 @@ impl Island {
         }
     }
 
-    fn draw_lyrics(&self, pm: &mut Pixmap, cx: &Ctx, ix: f32, iy: f32, iw: f32, a: f32, hits: &mut Vec<Hit>) {
+    fn draw_lyrics(
+        &self,
+        pm: &mut Pixmap,
+        cx: &Ctx,
+        ix: f32,
+        iy: f32,
+        iw: f32,
+        ih: f32,
+        a: f32,
+        hits: &mut Vec<Hit>,
+    ) {
         let Some(_) = cx.music else { return };
         let th = cx.theme;
         let cy = iy + 20.0;
         draw_art(pm, cx.art, ix + 14.0, cy - 12.0, 24.0, 7.0, a, th.c[8]);
-        // paused: the bars settle to the balanced pattern (same as the omni strip), never hidden
-        draw_visualizer(pm, ix + iw - 14.0 - 16.0, cy, cx.vis_phase, self.vis_mix.value(), true, a, th.c[5], th.c[8]);
+        // paused: the bars settle to the balanced pattern (same as the omni strip), never hidden.
+        // The bars keep their size, so the line band is `band` and the row is vertically centred
+        // in the content box (which is the whole notch panel at rest, but not when it expands).
+        let band = 12.0;
+        draw_visualizer(
+            pm,
+            ix + iw - 14.0 - 16.0,
+            iy + ih / 2.0,
+            cx.vis_phase,
+            self.vis_mix.value(),
+            true,
+            a,
+            th.c[5],
+            th.c[8],
+            band,
+        );
         // text stack between the art and the visualizer (22 px band, 22 px slide)
         let sx = ix + 14.0 + 24.0 + 16.0;
         let sw = iw - (14.0 + 24.0 + 16.0) - (16.0 + 32.0 + 14.0);
-        // ellipsize only against the *final* width (the pill is still growing while a new line
-        // slides in) and allow 6 px into the 16 px gap before the visualizer
+        // The line owns the room between the art and the bars and always starts there: centring it
+        // in that room left the first glyphs under the 24 px artwork ("the lyrics are on top of the
+        // album art"), and a line shorter than the room drifted with every width change. It is
+        // left-aligned at `sx` and elided at the room's edge, so it can never reach the bars.
+        // Only the *final* width decides the elision (the pill is still growing while a new line
+        // slides in), so a row does not re-elide twice during its own open morph.
         let final_iw = crate::appearance::content_width(cx.cfg.appearance, self.w.to);
         let final_sw = final_iw - (14.0 + 24.0 + 16.0) - (16.0 + 32.0 + 14.0);
-        let limit = sw.max(final_sw).max(10.0) + 6.0;
+        let limit = sw.max(final_sw).max(10.0);
         let (ly, la) = (self.lyr_y.value(), self.lyr_a.value());
         let mut line_at = |s: &str, y: f32, al: f32| {
             if s.is_empty() || al <= 0.01 {
                 return;
             }
             let t = ui::elide_to(cx.fonts, &ui::LYRIC, s, limit);
-            let tw = ui::width(cx.fonts, &ui::LYRIC, &t);
-            // a row only grows wider than the notch when its text needs the room, so the line is
-            // centred in the room the text may use
-            let room = final_sw.max(0.0);
-            ui::draw(pm, cx.fonts, &ui::LYRIC, sx + (room - tw) / 2.0, y, th.c[15], a * al, &t);
+            ui::draw(pm, cx.fonts, &ui::LYRIC, sx, y, th.c[15], a * al, &t);
         };
         line_at(&self.lyr_prev, cy - 22.0 * ly, 1.0 - la);
         line_at(&self.lyr_cur, cy + 22.0 * (1.0 - ly), la);
-        hits.push(Hit { x: ix, y: iy, w: iw, h: 40.0, act: Act::MediaToggle });
+        hits.push(Hit {
+            x: ix,
+            y: iy,
+            w: iw,
+            h: 40.0,
+            act: Act::MediaToggle,
+        });
     }
 
-    fn draw_music_compact(&self, pm: &mut Pixmap, cx: &Ctx, ix: f32, iy: f32, iw: f32, a: f32, hits: &mut Vec<Hit>) {
+    fn draw_music_compact(
+        &self,
+        pm: &mut Pixmap,
+        cx: &Ctx,
+        ix: f32,
+        iy: f32,
+        iw: f32,
+        a: f32,
+        hits: &mut Vec<Hit>,
+    ) {
         let Some(m) = cx.music else { return };
         let th = cx.theme;
         let cy = iy + 20.0;
@@ -1465,18 +1705,60 @@ impl Island {
         let t = ui::elide_to(cx.fonts, &ui::TRACK_TITLE, &title, tw);
         let ar = ui::elide_to(cx.fonts, &ui::ARTIST, &artist, tw);
         // title + artist are one two-line group (4 px apart), centered as a unit
-        ui::draw(pm, cx.fonts, &ui::TRACK_TITLE, tx, cy - 9.0, th.c[15], a, &t);
+        ui::draw(
+            pm,
+            cx.fonts,
+            &ui::TRACK_TITLE,
+            tx,
+            cy - 9.0,
+            th.c[15],
+            a,
+            &t,
+        );
         ui::draw(pm, cx.fonts, &ui::ARTIST, tx, cy + 10.0, th.c[8], a, &ar);
         let bx = ix + iw - 14.0 - 10.0;
-        icon(pm, if m.playing { Icon::Pause } else { Icon::Play }, bx, cy, 20.0, rgba(th.c[15], a));
-        hits.push(Hit { x: bx - 16.0, y: cy - 16.0, w: 32.0, h: 32.0, act: Act::PlayPause });
-        hits.push(Hit { x: ix, y: iy, w: iw, h: 40.0, act: Act::MediaToggle });
+        icon(
+            pm,
+            if m.playing { Icon::Pause } else { Icon::Play },
+            bx,
+            cy,
+            20.0,
+            rgba(th.c[15], a),
+        );
+        hits.push(Hit {
+            x: bx - 16.0,
+            y: cy - 16.0,
+            w: 32.0,
+            h: 32.0,
+            act: Act::PlayPause,
+        });
+        hits.push(Hit {
+            x: ix,
+            y: iy,
+            w: iw,
+            h: 40.0,
+            act: Act::MediaToggle,
+        });
     }
 
     /// Music visualizer pill: nothing but cava's bar heights. Each bar is one FFT band of the
     /// audio actually playing on the default sink (`vis.rs`), so this is a real spectrum, not a
     /// decoration; silence reads as a row of dots instead of hiding the pill.
-    fn draw_visualizer_pill(&self, pm: &mut Pixmap, cx: &Ctx, ix: f32, iy: f32, iw: f32, ih: f32, a: f32, hits: &mut Vec<Hit>) {
+    ///
+    /// `iw/ih` are the bare pill (Classic's axes.fill). The Notch panel margins a pill (190 x 44 at
+    /// its own height, so the panel must be 44 + 2 * PAD = 92): drawing into the *content* rect
+    /// would have shrunk it to 142 x 0 and clipped the bars away.
+    fn draw_visualizer_pill(
+        &self,
+        pm: &mut Pixmap,
+        cx: &Ctx,
+        ix: f32,
+        iy: f32,
+        iw: f32,
+        ih: f32,
+        a: f32,
+        hits: &mut Vec<Hit>,
+    ) {
         let th = cx.theme;
         let cy = iy + ih / 2.0;
         // 8 px top/bottom margin at the settled 44 px height. While the pill morphs, the band
@@ -1484,8 +1766,8 @@ impl Island {
         // painted past the island box would survive, since the clip only covers that box.
         let band = ih - 16.0;
         let span = (crate::vis::BARS - 1) as f32 * (VIS_BAR_W + VIS_BAR_GAP) + VIS_BAR_W;
-        // Centered in the animating content width: identical to the 16 px padding in Classic's
-        // tight pill, and centered inside the notch's wider inset area.
+        // Centered in the pill itself: Classic's pill is exactly the row plus the 16 px padding, so
+        // this is that padding to the pixel; the Notch's pill is the same row, nothing to keep.
         let x0 = ix + (iw - span) / 2.0;
         if band >= 4.0 && span + 2.0 * VIS_PAD <= iw {
             for (i, v) in cx.vis.bars.iter().enumerate() {
@@ -1493,14 +1775,33 @@ impl Island {
                 let bhh = 3.0 + (band - 3.0) * f;
                 let x = x0 + i as f32 * (VIS_BAR_W + VIS_BAR_GAP);
                 // silence still reads as a floor of dots instead of an empty pill
-                let col = if *v == 0 { rgba(th.c[8], 0.75 * a) } else { rgba(th.c[5], a) };
+                let col = if *v == 0 {
+                    rgba(th.c[8], 0.75 * a)
+                } else {
+                    rgba(th.c[5], a)
+                };
                 fill_rrect(pm, x, cy - bhh / 2.0, VIS_BAR_W, bhh, VIS_BAR_W / 2.0, col);
             }
         }
-        hits.push(Hit { x: ix, y: iy, w: iw, h: ih, act: Act::MediaToggle });
+        hits.push(Hit {
+            x: ix,
+            y: iy,
+            w: iw,
+            h: ih,
+            act: Act::MediaToggle,
+        });
     }
 
-    fn draw_player(&self, pm: &mut Pixmap, cx: &Ctx, ix: f32, iy: f32, iw: f32, a: f32, hits: &mut Vec<Hit>) {
+    fn draw_player(
+        &self,
+        pm: &mut Pixmap,
+        cx: &Ctx,
+        ix: f32,
+        iy: f32,
+        iw: f32,
+        a: f32,
+        hits: &mut Vec<Hit>,
+    ) {
         let Some(m) = cx.music else { return };
         let th = cx.theme;
         let x0 = ix + 20.0;
@@ -1515,33 +1816,87 @@ impl Island {
         let t = ui::elide_to(cx.fonts, &ui::TRACK_TITLE, &title, tw);
         let ar = ui::elide_to(cx.fonts, &ui::ARTIST, &artist, tw);
         // two-line group (19 + 4 + 17) centered in the 60 px header as one unit
-        ui::draw(pm, cx.fonts, &ui::TRACK_TITLE, tx, top + 19.5, th.c[15], a, &t);
+        ui::draw(
+            pm,
+            cx.fonts,
+            &ui::TRACK_TITLE,
+            tx,
+            top + 19.5,
+            th.c[15],
+            a,
+            &t,
+        );
         ui::draw(pm, cx.fonts, &ui::ARTIST, tx, top + 41.5, th.c[8], a, &ar);
-        draw_visualizer(pm, x0 + w - 16.0, top + 30.0, cx.vis_phase, self.vis_mix.value(), false, a, th.c[5], th.c[8]);
+        draw_visualizer(
+            pm,
+            x0 + w - 16.0,
+            top + 30.0,
+            cx.vis_phase,
+            self.vis_mix.value(),
+            false,
+            a,
+            th.c[5],
+            th.c[8],
+            32.0,
+        );
 
         // progress row (16 px): 12 px labels, 6 px track, 12 px insets
         let py = top + 60.0 + 6.5 + 8.0;
         let len_s = (m.length_us.max(0) as f64) / 1e6;
-        let pos_s = cx.pos_s.clamp(0.0, if len_s > 0.0 { len_s } else { cx.pos_s.max(0.0) });
+        let pos_s = cx.pos_s.clamp(
+            0.0,
+            if len_s > 0.0 {
+                len_s
+            } else {
+                cx.pos_s.max(0.0)
+            },
+        );
         let (ts, te) = (fmt_time(pos_s), fmt_time(len_s));
         let tsw = ui::width(cx.fonts, &ui::TIMELINE, &ts);
         let tew = ui::width(cx.fonts, &ui::TIMELINE, &te);
         ui::draw(pm, cx.fonts, &ui::TIMELINE, x0, py, th.c[8], a, &ts);
-        ui::draw(pm, cx.fonts, &ui::TIMELINE, x0 + w - tew, py, th.c[8], a, &te);
+        ui::draw(
+            pm,
+            cx.fonts,
+            &ui::TIMELINE,
+            x0 + w - tew,
+            py,
+            th.c[8],
+            a,
+            &te,
+        );
         let bx = x0 + tsw + 12.0;
         let bw = (w - tsw - tew - 24.0).max(10.0);
         fill_rrect(pm, bx, py - 3.0, bw, 6.0, 3.0, rgba(th.c[8], 0.2 * a));
-        let live = if len_s > 0.0 { (pos_s / len_s).clamp(0.0, 1.0) as f32 } else { 0.0 };
+        let live = if len_s > 0.0 {
+            (pos_s / len_s).clamp(0.0, 1.0) as f32
+        } else {
+            0.0
+        };
         // while scrubbing the fill follows the finger instead of the playback position
         let frac = cx.seek_preview.unwrap_or(live).clamp(0.0, 1.0);
-        fill_rrect(pm, bx, py - 3.0, (bw * frac).max(if frac > 0.0 { 6.0 } else { 0.0 }), 6.0, 3.0, rgba(th.c[4], a));
+        fill_rrect(
+            pm,
+            bx,
+            py - 3.0,
+            (bw * frac).max(if frac > 0.0 { 6.0 } else { 0.0 }),
+            6.0,
+            3.0,
+            rgba(th.c[4], a),
+        );
         if cx.seek_preview.is_some() {
             // 12 px scrub handle, only while dragging (QML `progressTrack.dragging`)
             fill_circle(pm, bx + bw * frac, py, 6.0, rgba(th.c[4], a));
         }
         if m.can_seek && len_s > 0.0 {
             // the hit rect is the track itself, taller than the 6 px bar so it is easy to grab
-            hits.push(Hit { x: bx, y: py - 12.0, w: bw, h: 24.0, act: Act::SeekBar });
+            hits.push(Hit {
+                x: bx,
+                y: py - 12.0,
+                w: bw,
+                h: 24.0,
+                act: Act::SeekBar,
+            });
         }
 
         // transport row (36 px): 28 px boxes, 50 px apart, press feedback scale 0.8
@@ -1552,17 +1907,35 @@ impl Island {
         let col = |ok: bool| rgba(th.c[15], dim(ok));
         let kinds = [
             (Ctl::Prev, mx - step, m.can_prev, Act::Prev, 0usize),
-            (if m.playing { Ctl::Pause } else { Ctl::Play }, mx, m.can_control, Act::PlayPause, 1usize),
+            (
+                if m.playing { Ctl::Pause } else { Ctl::Play },
+                mx,
+                m.can_control,
+                Act::PlayPause,
+                1usize,
+            ),
             (Ctl::Next, mx + step, m.can_next, Act::Next, 2usize),
         ];
         for (kind, x, ok, act, i) in kinds {
             ctl_icon(pm, kind, x, cy, self.ctl_scale[i].value(), col(ok));
             if ok {
                 // hit target is larger than the 28 px visual box
-                hits.push(Hit { x: x - 22.0, y: cy - 20.0, w: 44.0, h: 40.0, act });
+                hits.push(Hit {
+                    x: x - 22.0,
+                    y: cy - 20.0,
+                    w: 44.0,
+                    h: 40.0,
+                    act,
+                });
             }
         }
-        hits.push(Hit { x: ix, y: iy, w: iw, h: 165.0, act: Act::MediaToggle });
+        hits.push(Hit {
+            x: ix,
+            y: iy,
+            w: iw,
+            h: 165.0,
+            act: Act::MediaToggle,
+        });
     }
 
     fn draw_ws_osd(&self, pm: &mut Pixmap, cx: &Ctx, ix: f32, iy: f32, iw: f32, ih: f32, a: f32) {
@@ -1589,8 +1962,16 @@ impl Island {
         ui::draw(pm, cx.fonts, &ui::WORKSPACE, x, cy, th.c[15], a, &label);
     }
 
-
-    fn draw_pill(&self, pm: &mut Pixmap, cx: &Ctx, ix: f32, iy: f32, iw: f32, a: f32, hits: &mut Vec<Hit>) {
+    fn draw_pill(
+        &self,
+        pm: &mut Pixmap,
+        cx: &Ctx,
+        ix: f32,
+        iy: f32,
+        iw: f32,
+        a: f32,
+        hits: &mut Vec<Hit>,
+    ) {
         let Some(n) = cx.latest else { return };
         let th = cx.theme;
         let row_w = pill_width(cx) - 36.0;
@@ -1600,15 +1981,33 @@ impl Island {
         bell(pm, left + 15.0, cy - 1.0, 1.0, rgba(th.c[4], a));
         let tx = left + 42.0;
         let tw = row_w - 42.0;
-        let app = if n.app.is_empty() { "Notification" } else { n.app.as_str() };
+        let app = if n.app.is_empty() {
+            "Notification"
+        } else {
+            n.app.as_str()
+        };
         let app = elide(&cx.fonts.bold, 11.0, app, tw);
         let prim = elide(&cx.fonts.bold, 14.0, primary_text(n), tw);
         Self::bold(pm, cx, 11.0, tx, cy - 9.0, th.c[8], a, &app);
         Self::bold(pm, cx, 14.0, tx, cy + 8.0, th.c[15], a, &prim);
-        hits.push(Hit { x: ix, y: iy, w: iw, h: 50.0, act: Act::NotifPill });
+        hits.push(Hit {
+            x: ix,
+            y: iy,
+            w: iw,
+            h: 50.0,
+            act: Act::NotifPill,
+        });
     }
 
-    fn draw_expanded(&self, pm: &mut Pixmap, cx: &Ctx, ix: f32, iy: f32, a: f32, hits: &mut Vec<Hit>) {
+    fn draw_expanded(
+        &self,
+        pm: &mut Pixmap,
+        cx: &Ctx,
+        ix: f32,
+        iy: f32,
+        a: f32,
+        hits: &mut Vec<Hit>,
+    ) {
         let Some(n) = cx.latest else { return };
         let th = cx.theme;
         let lay = exp_layout(cx, n);
@@ -1617,13 +2016,23 @@ impl Island {
         let cy = iy + 22.0 + 15.0;
         fill_circle(pm, x0 + 15.0, cy, 15.0, rgba(th.c[4], 0.18 * a));
         bell(pm, x0 + 15.0, cy - 1.0, 1.0, rgba(th.c[4], a));
-        let app = if n.app.is_empty() { "Notification" } else { n.app.as_str() };
+        let app = if n.app.is_empty() {
+            "Notification"
+        } else {
+            n.app.as_str()
+        };
         let app = elide(&cx.fonts.bold, 12.0, app, inner_w - 80.0);
         Self::bold(pm, cx, 12.0, x0 + 40.0, cy, th.c[8], a, &app);
         // close button
         let bx = x0 + inner_w - 13.0;
         draw_x(pm, bx, cy, 4.0, rgba(th.c[8], a));
-        hits.push(Hit { x: bx - 15.0, y: cy - 15.0, w: 30.0, h: 30.0, act: Act::Dismiss(n.id) });
+        hits.push(Hit {
+            x: bx - 15.0,
+            y: cy - 15.0,
+            w: 30.0,
+            h: 30.0,
+            act: Act::Dismiss(n.id),
+        });
 
         let mut y = iy + 22.0 + 30.0 + 10.0 + 10.0;
         for l in &lay.title {
@@ -1637,10 +2046,25 @@ impl Island {
                 y += 17.0;
             }
         }
-        hits.push(Hit { x: ix, y: iy, w: CENTER_W, h: lay.h, act: Act::NotifPill });
+        hits.push(Hit {
+            x: ix,
+            y: iy,
+            w: CENTER_W,
+            h: lay.h,
+            act: Act::NotifPill,
+        });
     }
 
-    fn draw_center(&mut self, pm: &mut Pixmap, cx: &Ctx, ix: f32, iy: f32, ih: f32, a: f32, hits: &mut Vec<Hit>) {
+    fn draw_center(
+        &mut self,
+        pm: &mut Pixmap,
+        cx: &Ctx,
+        ix: f32,
+        iy: f32,
+        ih: f32,
+        a: f32,
+        hits: &mut Vec<Hit>,
+    ) {
         let th = cx.theme;
         let n = cx.notifs.len();
         let list_top = iy + HEADER_H;
@@ -1655,8 +2079,26 @@ impl Island {
             let mx = ix + CENTER_W / 2.0;
             let my = iy + HEADER_H + (ih - HEADER_H) / 2.0;
             bell(pm, mx, my - 30.0, 3.0, rgba(th.c[8], 0.7 * a));
-            text_centered(pm, &cx.fonts.bold, 16.0, mx, my + 18.0, th.c[15], a, "No notifications");
-            text_centered(pm, &cx.fonts.regular, 12.0, mx, my + 40.0, th.c[8], a, "You're all caught up!");
+            text_centered(
+                pm,
+                &cx.fonts.bold,
+                16.0,
+                mx,
+                my + 18.0,
+                th.c[15],
+                a,
+                "No notifications",
+            );
+            text_centered(
+                pm,
+                &cx.fonts.regular,
+                12.0,
+                mx,
+                my + 40.0,
+                th.c[8],
+                a,
+                "You're all caught up!",
+            );
         } else {
             let card_x = ix + 16.0;
             let card_w = CENTER_W - 32.0;
@@ -1669,7 +2111,13 @@ impl Island {
                     if y > iy + HEADER_H - 20.0 {
                         let bx = card_x + card_w - 14.0 - 13.0;
                         let by = y + 14.0 + 16.0;
-                        hits.push(Hit { x: bx - 13.0, y: by - 13.0, w: 26.0, h: 26.0, act: Act::Dismiss(note.id) });
+                        hits.push(Hit {
+                            x: bx - 13.0,
+                            y: by - 13.0,
+                            w: 26.0,
+                            h: 26.0,
+                            act: Act::Dismiss(note.id),
+                        });
                     }
                 }
                 y += ch + 10.0;
@@ -1681,43 +2129,121 @@ impl Island {
         // over the incoming state and pops off when the outgoing content ends
         let cover = crate::appearance::surface_bg(cx.cfg.appearance, th.c[0]);
         fill_rect(pm, ix, iy, CENTER_W, HEADER_H, rgba(cover, a));
-        let title = if n > 0 { format!("Notifications ({n})") } else { "Notifications".to_string() };
-        Self::bold(pm, cx, 18.0, ix + 16.0, iy + 16.0 + 12.0, th.c[15], a, &title);
+        let title = if n > 0 {
+            format!("Notifications ({n})")
+        } else {
+            "Notifications".to_string()
+        };
+        Self::bold(
+            pm,
+            cx,
+            18.0,
+            ix + 16.0,
+            iy + 16.0 + 12.0,
+            th.c[15],
+            a,
+            &title,
+        );
         if n > 0 {
             let lbl = "Clear All";
             let lw = text_width(&cx.fonts.regular, 12.0, lbl);
             let lx = ix + CENTER_W - 16.0 - lw;
-            draw_text(pm, &cx.fonts.regular, 12.0, lx, iy + 16.0 + 12.0, th.c[15], a, lbl);
-            hits.push(Hit { x: lx - 8.0, y: iy + 10.0, w: lw + 16.0, h: 36.0, act: Act::ClearAll });
+            draw_text(
+                pm,
+                &cx.fonts.regular,
+                12.0,
+                lx,
+                iy + 16.0 + 12.0,
+                th.c[15],
+                a,
+                lbl,
+            );
+            hits.push(Hit {
+                x: lx - 8.0,
+                y: iy + 10.0,
+                w: lw + 16.0,
+                h: 36.0,
+                act: Act::ClearAll,
+            });
         }
-        fill_rect(pm, ix + 16.0, iy + 16.0 + 24.0 + 14.0, CENTER_W - 32.0, 1.0, rgba([255, 255, 255], 0.12 * a));
+        fill_rect(
+            pm,
+            ix + 16.0,
+            iy + 16.0 + 24.0 + 14.0,
+            CENTER_W - 32.0,
+            1.0,
+            rgba([255, 255, 255], 0.12 * a),
+        );
     }
 
-
-    fn draw_osd(&self, pm: &mut Pixmap, cx: &Ctx, ix: f32, iy: f32, iw: f32, a: f32) {
+    /// Volume / brightness OSD: the icon, the value and one fill bar, vertically centred in the
+    /// pill. Only the bar carries the level (the icon is a plain glyph: scalloped speaker waves
+    /// read as noise at 20 px), and the fill is the tweened `osd` value, 150 ms OutQuad, so the
+    /// bar follows a key repeat instead of jumping.
+    fn draw_osd(&self, pm: &mut Pixmap, cx: &Ctx, ix: f32, iy: f32, iw: f32, ih: f32, a: f32) {
         let th = cx.theme;
         let v = self.osd.value().clamp(0.0, 1.0);
-        let cy = iy + 30.0;
-        let x = ix + 16.0;
+        let cy = iy + ih / 2.0;
+        let pad = 20.0;
+        let icon_x = ix + pad + 10.0;
+        let muted = cx.osd_kind == OsdKind::Volume && cx.muted;
         match cx.osd_kind {
-            OsdKind::Volume => draw_speaker(pm, x + 10.0, cy, v, cx.muted, rgba(th.c[15], a)),
-            OsdKind::Brightness => draw_sun(pm, x + 10.0, cy, v, rgba(th.c[15], a)),
+            OsdKind::Volume => draw_speaker(pm, icon_x, cy, v, muted, rgba(th.c[15], a)),
+            OsdKind::Brightness => draw_sun(pm, icon_x, cy, v, rgba(th.c[15], a)),
         }
         let txt = format!("{}%", (v * 100.0).round() as i32);
+        // the label keeps the width of its widest reading, so the bar never shifts as digits change
         let tw = ui::width(cx.fonts, &ui::OSD_VALUE, "100%");
-        let bx = x + 20.0 + 16.0;
-        let bw = (ix + iw - 16.0 - tw - 16.0 - bx).max(10.0);
-        fill_rrect(pm, bx, cy - 4.0, bw, 8.0, 4.0, rgba(th.c[8], a));
-        if v > 0.0 {
-            fill_rrect(pm, bx, cy - 4.0, (bw * v).max(8.0), 8.0, 4.0, rgba(th.c[15], a));
-        }
         let vw = ui::width(cx.fonts, &ui::OSD_VALUE, &txt);
-        ui::draw(pm, cx.fonts, &ui::OSD_VALUE, ix + iw - 16.0 - vw, cy, th.c[15], a, &txt);
+        let bx = ix + pad + 20.0 + 18.0;
+        let bw = (ix + iw - pad - tw - 16.0 - bx).max(10.0);
+        fill_rrect(pm, bx, cy - 4.0, bw, 8.0, 4.0, rgba(th.c[8], a));
+        // a muted sink still shows the level it would play at, in the muted accent
+        let fill_col = if muted { th.c[1] } else { th.c[5] };
+        if v > 0.0 {
+            fill_rrect(
+                pm,
+                bx,
+                cy - 4.0,
+                (bw * v).max(8.0),
+                8.0,
+                4.0,
+                rgba(fill_col, a),
+            );
+        }
+        ui::draw(
+            pm,
+            cx.fonts,
+            &ui::OSD_VALUE,
+            ix + iw - pad - tw + (tw - vw) / 2.0,
+            cy,
+            th.c[15],
+            a,
+            &txt,
+        );
     }
 
-    fn draw_power(&self, pm: &mut Pixmap, cx: &Ctx, ix: f32, iy: f32, iw: f32, a: f32, hits: &mut Vec<Hit>) {
+    fn draw_power(
+        &self,
+        pm: &mut Pixmap,
+        cx: &Ctx,
+        ix: f32,
+        iy: f32,
+        iw: f32,
+        a: f32,
+        hits: &mut Vec<Hit>,
+    ) {
         let th = cx.theme;
-        text_centered(pm, &cx.fonts.bold, 14.0, ix + iw / 2.0, iy + 23.0, th.c[15], a, "Power");
+        text_centered(
+            pm,
+            &cx.fonts.bold,
+            14.0,
+            ix + iw / 2.0,
+            iy + 23.0,
+            th.c[15],
+            a,
+            "Power",
+        );
         let labels = ["Lock", "Sleep", "Restart", "Shut Down"];
         let danger = [false, false, true, true];
         let cy = iy + 84.0;
@@ -1728,11 +2254,28 @@ impl Island {
             let scale = 0.8 + 0.35 * p;
             let al = a * (0.6 + 0.4 * p);
             let r = 26.0 * scale;
-            let fill = if armed { rgba(th.c[1], 0.22 * al) } else { rgba([255, 255, 255], 0.05 * al) };
+            let fill = if armed {
+                rgba(th.c[1], 0.22 * al)
+            } else {
+                rgba([255, 255, 255], 0.05 * al)
+            };
             fill_circle(pm, x, cy, r, fill);
             if p > 0.002 {
-                let bc = if armed { rgba(th.c[1], al) } else { rgba([255, 255, 255], 0.1 * p * a) };
-                stroke_rrect(pm, x - r + 1.0, cy - r + 1.0, 2.0 * r - 2.0, 2.0 * r - 2.0, r - 1.0, 2.0, bc);
+                let bc = if armed {
+                    rgba(th.c[1], al)
+                } else {
+                    rgba([255, 255, 255], 0.1 * p * a)
+                };
+                stroke_rrect(
+                    pm,
+                    x - r + 1.0,
+                    cy - r + 1.0,
+                    2.0 * r - 2.0,
+                    2.0 * r - 2.0,
+                    r - 1.0,
+                    2.0,
+                    bc,
+                );
             }
             power_icon(pm, i, x, cy, scale, rgba(th.c[15], al), rgba(th.c[0], al));
             let (lbl, col) = if armed {
@@ -1742,26 +2285,92 @@ impl Island {
             };
             text_centered(pm, &cx.fonts.regular, 12.0, x, cy + r + 12.0, col, al, lbl);
             let _ = danger[i];
-            hits.push(Hit { x: x - 30.0, y: cy - 30.0, w: 60.0, h: 60.0, act: Act::PowerItem(i as u8) });
+            hits.push(Hit {
+                x: x - 30.0,
+                y: cy - 30.0,
+                w: 60.0,
+                h: 60.0,
+                act: Act::PowerItem(i as u8),
+            });
         }
     }
 
-    fn draw_launcher(&self, pm: &mut Pixmap, cx: &Ctx, ix: f32, iy: f32, iw: f32, a: f32, hits: &mut Vec<Hit>) {
+    fn draw_launcher(
+        &self,
+        pm: &mut Pixmap,
+        cx: &Ctx,
+        ix: f32,
+        iy: f32,
+        iw: f32,
+        a: f32,
+        hits: &mut Vec<Hit>,
+    ) {
         let th = cx.theme;
         let l = cx.launcher;
         // search pill
         let sx = ix + (iw - 360.0) / 2.0;
         let sy = iy + 20.0;
         let cy = sy + 20.0;
-        fill_rrect(pm, sx, sy, 360.0, 40.0, 20.0, rgba([255, 255, 255], 0.08 * a));
-        stroke_rrect(pm, sx + 0.5, sy + 0.5, 359.0, 39.0, 20.0, 1.0, rgba([255, 255, 255], 0.04 * a));
-        stroke_rrect(pm, sx + 16.0, cy - 6.0, 10.0, 10.0, 5.0, 1.5, rgba(th.c[8], a));
-        line(pm, sx + 25.0, cy + 3.0, sx + 29.0, cy + 7.0, 1.5, rgba(th.c[8], a));
+        fill_rrect(
+            pm,
+            sx,
+            sy,
+            360.0,
+            40.0,
+            20.0,
+            rgba([255, 255, 255], 0.08 * a),
+        );
+        stroke_rrect(
+            pm,
+            sx + 0.5,
+            sy + 0.5,
+            359.0,
+            39.0,
+            20.0,
+            1.0,
+            rgba([255, 255, 255], 0.04 * a),
+        );
+        stroke_rrect(
+            pm,
+            sx + 16.0,
+            cy - 6.0,
+            10.0,
+            10.0,
+            5.0,
+            1.5,
+            rgba(th.c[8], a),
+        );
+        line(
+            pm,
+            sx + 25.0,
+            cy + 3.0,
+            sx + 29.0,
+            cy + 7.0,
+            1.5,
+            rgba(th.c[8], a),
+        );
         let tx = sx + 16.0 + 14.0 + 10.0;
         let max_w = 360.0 - 16.0 - 14.0 - 10.0 - 16.0;
         if l.query.is_empty() {
-            draw_text(pm, &cx.fonts.regular, 14.0, tx, cy, th.c[8], a, "Search apps...");
-            line(pm, tx - 1.0, cy - 8.0, tx - 1.0, cy + 8.0, 1.2, rgba(th.c[15], a * 0.8));
+            draw_text(
+                pm,
+                &cx.fonts.regular,
+                14.0,
+                tx,
+                cy,
+                th.c[8],
+                a,
+                "Search apps...",
+            );
+            line(
+                pm,
+                tx - 1.0,
+                cy - 8.0,
+                tx - 1.0,
+                cy + 8.0,
+                1.2,
+                rgba(th.c[15], a * 0.8),
+            );
         } else {
             // keep the tail visible when the query is longer than the field
             let mut shown: String = l.query.clone();
@@ -1769,21 +2378,46 @@ impl Island {
                 shown.remove(0);
             }
             let w = draw_text(pm, &cx.fonts.regular, 14.0, tx, cy, th.c[15], a, &shown);
-            line(pm, tx + w + 1.0, cy - 8.0, tx + w + 1.0, cy + 8.0, 1.2, rgba(th.c[15], a * 0.8));
+            line(
+                pm,
+                tx + w + 1.0,
+                cy - 8.0,
+                tx + w + 1.0,
+                cy + 8.0,
+                1.2,
+                rgba(th.c[15], a * 0.8),
+            );
         }
 
         // carousel
         let n = l.results.len();
         let top = iy + 84.0;
         if n == 0 {
-            let msg = if l.query.is_empty() { "Type to search • Ctrl+F stars an app" } else { "No apps found" };
-            text_centered(pm, &cx.fonts.regular, 13.0, ix + iw / 2.0, top + 40.0, th.c[8], a, msg);
+            let msg = if l.query.is_empty() {
+                "Type to search • Ctrl+F stars an app"
+            } else {
+                "No apps found"
+            };
+            text_centered(
+                pm,
+                &cx.fonts.regular,
+                13.0,
+                ix + iw / 2.0,
+                top + 40.0,
+                th.c[8],
+                a,
+                msg,
+            );
             return;
         }
         let vis = n.min(MAX_VISIBLE);
         let first = l.first_visible();
         let row_w = vis as f32 * 110.0 + (vis as f32 - 1.0) * 12.0;
-        let start_x = if l.query.trim().is_empty() { ix + 20.0 } else { ix + (iw - row_w) / 2.0 };
+        let start_x = if l.query.trim().is_empty() {
+            ix + 20.0
+        } else {
+            ix + (iw - row_w) / 2.0
+        };
         for k in 0..vis {
             let idx = first + k;
             let app = &l.results[idx];
@@ -1791,31 +2425,98 @@ impl Island {
             let cur = idx == l.cur;
             let tile_x = x + 23.0;
             let tile_y = top + 8.0;
-            fill_rrect(pm, tile_x, tile_y, 64.0, 64.0, 16.0, rgba([255, 255, 255], 0.05 * a));
+            fill_rrect(
+                pm,
+                tile_x,
+                tile_y,
+                64.0,
+                64.0,
+                16.0,
+                rgba([255, 255, 255], 0.05 * a),
+            );
             match l.icon_for(&app.icon) {
-                Some(ic) => draw_art(pm, Some(ic), tile_x + 8.0, tile_y + 8.0, 48.0, 10.0, a, th.c[8]),
+                Some(ic) => draw_art(
+                    pm,
+                    Some(ic),
+                    tile_x + 8.0,
+                    tile_y + 8.0,
+                    48.0,
+                    10.0,
+                    a,
+                    th.c[8],
+                ),
                 None => {
-                    let letter: String = app.name.chars().next().map(|c| c.to_uppercase().to_string()).unwrap_or_default();
-                    text_centered(pm, &cx.fonts.bold, 26.0, tile_x + 32.0, tile_y + 32.0, th.c[8], a, &letter);
+                    let letter: String = app
+                        .name
+                        .chars()
+                        .next()
+                        .map(|c| c.to_uppercase().to_string())
+                        .unwrap_or_default();
+                    text_centered(
+                        pm,
+                        &cx.fonts.bold,
+                        26.0,
+                        tile_x + 32.0,
+                        tile_y + 32.0,
+                        th.c[8],
+                        a,
+                        &letter,
+                    );
                 }
             }
             if cur {
-                stroke_rrect(pm, tile_x + 1.0, tile_y + 1.0, 62.0, 62.0, 15.0, 2.0, rgba(th.c[4], a));
+                stroke_rrect(
+                    pm,
+                    tile_x + 1.0,
+                    tile_y + 1.0,
+                    62.0,
+                    62.0,
+                    15.0,
+                    2.0,
+                    rgba(th.c[4], a),
+                );
             }
             if l.is_fav(&app.name) {
                 star(pm, tile_x + 54.0, tile_y + 10.0, 5.0, rgba(th.c[3], a));
             }
             let name = elide(&cx.fonts.regular, 12.0, &app.name, 104.0);
-            text_centered(pm, &cx.fonts.regular, 12.0, x + 55.0, tile_y + 64.0 + 16.0, if cur { th.c[15] } else { th.c[8] }, a, &name);
-            hits.push(Hit { x, y: top, w: 110.0, h: 116.0, act: Act::AppPick(idx as u16) });
+            text_centered(
+                pm,
+                &cx.fonts.regular,
+                12.0,
+                x + 55.0,
+                tile_y + 64.0 + 16.0,
+                if cur { th.c[15] } else { th.c[8] },
+                a,
+                &name,
+            );
+            hits.push(Hit {
+                x,
+                y: top,
+                w: 110.0,
+                h: 116.0,
+                act: Act::AppPick(idx as u16),
+            });
         }
     }
 
-
-    fn draw_timer_compact(&self, pm: &mut Pixmap, cx: &Ctx, ix: f32, iy: f32, iw: f32, a: f32, hits: &mut Vec<Hit>) {
+    fn draw_timer_compact(
+        &self,
+        pm: &mut Pixmap,
+        cx: &Ctx,
+        ix: f32,
+        iy: f32,
+        iw: f32,
+        a: f32,
+        hits: &mut Vec<Hit>,
+    ) {
         let th = cx.theme;
         let t = cx.timer;
-        let txt = if t.finished { "Time's up".to_string() } else { fmt_clock(cx.timer_rem) };
+        let txt = if t.finished {
+            "Time's up".to_string()
+        } else {
+            fmt_clock(cx.timer_rem)
+        };
         let tw = ui::width(cx.fonts, &ui::CLOCK, &txt);
         let total = 14.0 + 8.0 + tw;
         let x0 = ix + (iw - total) / 2.0;
@@ -1823,10 +2524,25 @@ impl Island {
         let col = if t.finished { th.c[1] } else { th.c[4] };
         clock_icon(pm, x0 + 7.0, cy, 6.0, rgba(col, a));
         ui::draw(pm, cx.fonts, &ui::CLOCK, x0 + 22.0, cy, th.c[15], a, &txt);
-        hits.push(Hit { x: ix, y: iy, w: iw, h: 40.0, act: Act::TimerExpand });
+        hits.push(Hit {
+            x: ix,
+            y: iy,
+            w: iw,
+            h: 40.0,
+            act: Act::TimerExpand,
+        });
     }
 
-    fn draw_timer_expanded(&self, pm: &mut Pixmap, cx: &Ctx, ix: f32, iy: f32, iw: f32, a: f32, hits: &mut Vec<Hit>) {
+    fn draw_timer_expanded(
+        &self,
+        pm: &mut Pixmap,
+        cx: &Ctx,
+        ix: f32,
+        iy: f32,
+        iw: f32,
+        a: f32,
+        hits: &mut Vec<Hit>,
+    ) {
         let th = cx.theme;
         let t = cx.timer;
         let x0 = ix + 18.0;
@@ -1834,14 +2550,42 @@ impl Island {
         let red = th.c[1];
         // header
         let hy = iy + 26.0;
-        let (title, tcol) = if t.finished { ("Time's up", red) } else { ("Timer", th.c[8]) };
+        let (title, tcol) = if t.finished {
+            ("Time's up", red)
+        } else {
+            ("Timer", th.c[8])
+        };
         draw_text(pm, &cx.fonts.regular, 13.0, x0, hy, tcol, a, title);
         draw_x(pm, x0 + w - 7.0, hy, 4.5, rgba(th.c[8], a));
-        hits.push(Hit { x: x0 + w - 22.0, y: hy - 15.0, w: 30.0, h: 30.0, act: Act::TimerClose });
+        hits.push(Hit {
+            x: x0 + w - 22.0,
+            y: hy - 15.0,
+            w: 30.0,
+            h: 30.0,
+            act: Act::TimerClose,
+        });
         // big time
         let big = fmt_clock(cx.timer_rem);
-        text_centered(pm, &cx.fonts.bold, 40.0, ix + iw / 2.0, iy + 78.0, th.c[15], a, &big);
-        text_centered(pm, &cx.fonts.bold, 40.0, ix + iw / 2.0 + 0.4, iy + 78.0, th.c[15], if cx.fonts.fake_bold { a } else { 0.0 }, &big);
+        text_centered(
+            pm,
+            &cx.fonts.bold,
+            40.0,
+            ix + iw / 2.0,
+            iy + 78.0,
+            th.c[15],
+            a,
+            &big,
+        );
+        text_centered(
+            pm,
+            &cx.fonts.bold,
+            40.0,
+            ix + iw / 2.0 + 0.4,
+            iy + 78.0,
+            th.c[15],
+            if cx.fonts.fake_bold { a } else { 0.0 },
+            &big,
+        );
         // progress
         let by = iy + 118.0;
         fill_rrect(pm, x0, by, w, 4.0, 2.0, rgba([255, 255, 255], 0.05 * a));
@@ -1855,20 +2599,74 @@ impl Island {
         let bw = (w - 16.0) / 3.0;
         let y = iy + 156.0;
         fill_rrect(pm, x0, y, bw, 36.0, 10.0, rgba([255, 255, 255], 0.05 * a));
-        text_centered(pm, &cx.fonts.regular, 12.0, x0 + bw / 2.0, y + 18.0, th.c[15], a, "+1m");
-        hits.push(Hit { x: x0, y, w: bw, h: 36.0, act: Act::TimerAddMin });
+        text_centered(
+            pm,
+            &cx.fonts.regular,
+            12.0,
+            x0 + bw / 2.0,
+            y + 18.0,
+            th.c[15],
+            a,
+            "+1m",
+        );
+        hits.push(Hit {
+            x: x0,
+            y,
+            w: bw,
+            h: 36.0,
+            act: Act::TimerAddMin,
+        });
         let x1 = x0 + bw + 8.0;
         fill_rrect(pm, x1, y, bw, 36.0, 10.0, rgba(th.c[4], a));
         let lbl = if t.running { "Pause" } else { "Resume" };
-        Self::bold(pm, cx, 12.0, x1 + bw / 2.0 - text_width(&cx.fonts.bold, 12.0, lbl) / 2.0, y + 18.0, [0, 0, 0], a, lbl);
-        hits.push(Hit { x: x1, y, w: bw, h: 36.0, act: Act::TimerPause });
+        Self::bold(
+            pm,
+            cx,
+            12.0,
+            x1 + bw / 2.0 - text_width(&cx.fonts.bold, 12.0, lbl) / 2.0,
+            y + 18.0,
+            [0, 0, 0],
+            a,
+            lbl,
+        );
+        hits.push(Hit {
+            x: x1,
+            y,
+            w: bw,
+            h: 36.0,
+            act: Act::TimerPause,
+        });
         let x2 = x1 + bw + 8.0;
         fill_rrect(pm, x2, y, bw, 36.0, 10.0, rgba(red, 0.15 * a));
-        text_centered(pm, &cx.fonts.regular, 12.0, x2 + bw / 2.0, y + 18.0, red, a, "Cancel");
-        hits.push(Hit { x: x2, y, w: bw, h: 36.0, act: Act::TimerCancel });
+        text_centered(
+            pm,
+            &cx.fonts.regular,
+            12.0,
+            x2 + bw / 2.0,
+            y + 18.0,
+            red,
+            a,
+            "Cancel",
+        );
+        hits.push(Hit {
+            x: x2,
+            y,
+            w: bw,
+            h: 36.0,
+            act: Act::TimerCancel,
+        });
     }
 
-    fn draw_timer_setup(&self, pm: &mut Pixmap, cx: &Ctx, ix: f32, iy: f32, iw: f32, a: f32, hits: &mut Vec<Hit>) {
+    fn draw_timer_setup(
+        &self,
+        pm: &mut Pixmap,
+        cx: &Ctx,
+        ix: f32,
+        iy: f32,
+        iw: f32,
+        a: f32,
+        hits: &mut Vec<Hit>,
+    ) {
         let th = cx.theme;
         let t = cx.timer;
         let x0 = ix + 16.0;
@@ -1877,7 +2675,13 @@ impl Island {
         let ty = iy + 16.0 + 10.0;
         Self::bold(pm, cx, 16.0, x0, ty, th.c[15], a, "Set Timer");
         draw_x(pm, x0 + w - 7.0, ty, 4.5, rgba(th.c[8], a));
-        hits.push(Hit { x: x0 + w - 22.0, y: ty - 15.0, w: 30.0, h: 30.0, act: Act::TimerClose });
+        hits.push(Hit {
+            x: x0 + w - 22.0,
+            y: ty - 15.0,
+            w: 30.0,
+            h: 30.0,
+            act: Act::TimerClose,
+        });
         // presets
         let presets = [1, 5, 10, 15, 20, 30];
         let pw = (w - 8.0 * 5.0) / 6.0;
@@ -1885,52 +2689,175 @@ impl Island {
         for (i, m) in presets.iter().enumerate() {
             let x = x0 + i as f32 * (pw + 8.0);
             let sel = t.total == *m as i64 * 60;
-            fill_rrect(pm, x, py, pw, 34.0, 10.0, if sel { rgba(th.c[4], a) } else { rgba([255, 255, 255], 0.05 * a) });
+            fill_rrect(
+                pm,
+                x,
+                py,
+                pw,
+                34.0,
+                10.0,
+                if sel {
+                    rgba(th.c[4], a)
+                } else {
+                    rgba([255, 255, 255], 0.05 * a)
+                },
+            );
             let lbl = format!("{m}m");
             let col = if sel { [0, 0, 0] } else { th.c[15] };
-            text_centered(pm, &cx.fonts.regular, 12.0, x + pw / 2.0, py + 17.0, col, a, &lbl);
-            hits.push(Hit { x, y: py, w: pw, h: 34.0, act: Act::TimerPreset(i as u8) });
+            text_centered(
+                pm,
+                &cx.fonts.regular,
+                12.0,
+                x + pw / 2.0,
+                py + 17.0,
+                col,
+                a,
+                &lbl,
+            );
+            hits.push(Hit {
+                x,
+                y: py,
+                w: pw,
+                h: 34.0,
+                act: Act::TimerPreset(i as u8),
+            });
         }
         // custom row
         let ry = iy + 98.0;
-        draw_text(pm, &cx.fonts.regular, 12.0, x0, ry + 17.0, th.c[8], a, "Custom");
+        draw_text(
+            pm,
+            &cx.fonts.regular,
+            12.0,
+            x0,
+            ry + 17.0,
+            th.c[8],
+            a,
+            "Custom",
+        );
         let set_x = x0 + w - 46.0;
         let min_x = set_x - 8.0 - 54.0;
         let hr_x = min_x - 8.0 - 54.0;
         for (bx, field, unit, which) in [(hr_x, &t.h, "h", 1u8), (min_x, &t.m, "m", 2u8)] {
-            fill_rrect(pm, bx, ry, 54.0, 34.0, 10.0, rgba([255, 255, 255], 0.05 * a));
+            fill_rrect(
+                pm,
+                bx,
+                ry,
+                54.0,
+                34.0,
+                10.0,
+                rgba([255, 255, 255], 0.05 * a),
+            );
             let focused = t.focus == which;
             if focused {
-                stroke_rrect(pm, bx + 0.5, ry + 0.5, 53.0, 33.0, 10.0, 1.0, rgba(th.c[4], a));
+                stroke_rrect(
+                    pm,
+                    bx + 0.5,
+                    ry + 0.5,
+                    53.0,
+                    33.0,
+                    10.0,
+                    1.0,
+                    rgba(th.c[4], a),
+                );
             }
             let uw = text_width(&cx.fonts.regular, 11.0, unit);
             let content = 16.0 + 3.0 + uw;
             let sx = bx + (54.0 - content) / 2.0;
             let dw = text_width(&cx.fonts.regular, 13.0, field);
-            draw_text(pm, &cx.fonts.regular, 13.0, sx + 16.0 - dw, ry + 17.0, th.c[15], a, field);
+            draw_text(
+                pm,
+                &cx.fonts.regular,
+                13.0,
+                sx + 16.0 - dw,
+                ry + 17.0,
+                th.c[15],
+                a,
+                field,
+            );
             if focused {
-                line(pm, sx + 17.0, ry + 9.0, sx + 17.0, ry + 25.0, 1.2, rgba(th.c[15], a * 0.8));
+                line(
+                    pm,
+                    sx + 17.0,
+                    ry + 9.0,
+                    sx + 17.0,
+                    ry + 25.0,
+                    1.2,
+                    rgba(th.c[15], a * 0.8),
+                );
             }
-            draw_text(pm, &cx.fonts.regular, 11.0, sx + 19.0, ry + 17.0, th.c[8], a, unit);
-            hits.push(Hit { x: bx, y: ry, w: 54.0, h: 34.0, act: Act::TimerFocus(which) });
+            draw_text(
+                pm,
+                &cx.fonts.regular,
+                11.0,
+                sx + 19.0,
+                ry + 17.0,
+                th.c[8],
+                a,
+                unit,
+            );
+            hits.push(Hit {
+                x: bx,
+                y: ry,
+                w: 54.0,
+                h: 34.0,
+                act: Act::TimerFocus(which),
+            });
         }
         fill_rrect(pm, set_x, ry, 46.0, 34.0, 10.0, rgba(th.c[4], a));
         let sw = text_width(&cx.fonts.bold, 12.0, "Set");
-        Self::bold(pm, cx, 12.0, set_x + 23.0 - sw / 2.0, ry + 17.0, [0, 0, 0], a, "Set");
-        hits.push(Hit { x: set_x, y: ry, w: 46.0, h: 34.0, act: Act::TimerSet });
+        Self::bold(
+            pm,
+            cx,
+            12.0,
+            set_x + 23.0 - sw / 2.0,
+            ry + 17.0,
+            [0, 0, 0],
+            a,
+            "Set",
+        );
+        hits.push(Hit {
+            x: set_x,
+            y: ry,
+            w: 46.0,
+            h: 34.0,
+            act: Act::TimerSet,
+        });
         // start
         let sy = iy + 254.0 - 16.0 - 40.0;
         fill_rrect(pm, x0, sy, w, 40.0, 12.0, rgba(th.c[4], a));
         let lbl = format!("Start {}", fmt_clock(t.total));
         let lw = text_width(&cx.fonts.bold, 14.0, &lbl);
-        Self::bold(pm, cx, 14.0, ix + iw / 2.0 - lw / 2.0, sy + 20.0, [0, 0, 0], a, &lbl);
-        hits.push(Hit { x: x0, y: sy, w, h: 40.0, act: Act::TimerStart });
+        Self::bold(
+            pm,
+            cx,
+            14.0,
+            ix + iw / 2.0 - lw / 2.0,
+            sy + 20.0,
+            [0, 0, 0],
+            a,
+            &lbl,
+        );
+        hits.push(Hit {
+            x: x0,
+            y: sy,
+            w,
+            h: 40.0,
+            act: Act::TimerStart,
+        });
     }
-
 
     // ======================= DASHBOARD =======================
 
-    fn draw_dashboard(&mut self, pm: &mut Pixmap, cx: &Ctx, ix: f32, iy: f32, iw: f32, a: f32, hits: &mut Vec<Hit>) {
+    fn draw_dashboard(
+        &mut self,
+        pm: &mut Pixmap,
+        cx: &Ctx,
+        ix: f32,
+        iy: f32,
+        iw: f32,
+        a: f32,
+        hits: &mut Vec<Hit>,
+    ) {
         let a = a * self.pulse.value();
         match cx.dash.view {
             DView::Main => self.dash_main(pm, cx, ix, iy, iw, a, hits),
@@ -1943,15 +2870,53 @@ impl Island {
         }
     }
 
-    fn dash_header(pm: &mut Pixmap, cx: &Ctx, ix: f32, iy: f32, title: &str, a: f32, hits: &mut Vec<Hit>) {
+    fn dash_header(
+        pm: &mut Pixmap,
+        cx: &Ctx,
+        ix: f32,
+        iy: f32,
+        title: &str,
+        a: f32,
+        hits: &mut Vec<Hit>,
+    ) {
         let th = cx.theme;
-        fill_circle(pm, ix + 32.0, iy + 32.0, 16.0, rgba([255, 255, 255], 0.1 * a));
+        fill_circle(
+            pm,
+            ix + 32.0,
+            iy + 32.0,
+            16.0,
+            rgba([255, 255, 255], 0.1 * a),
+        );
         chevron(pm, ix + 32.0, iy + 32.0, 5.0, true, rgba(th.c[15], a));
-        Self::bold(pm, cx, 16.0, ix + 16.0 + 32.0 + 8.0, iy + 32.0, th.c[15], a, title);
-        hits.push(Hit { x: ix + 12.0, y: iy + 12.0, w: 40.0, h: 40.0, act: Act::DashBack });
+        Self::bold(
+            pm,
+            cx,
+            16.0,
+            ix + 16.0 + 32.0 + 8.0,
+            iy + 32.0,
+            th.c[15],
+            a,
+            title,
+        );
+        hits.push(Hit {
+            x: ix + 12.0,
+            y: iy + 12.0,
+            w: 40.0,
+            h: 40.0,
+            act: Act::DashBack,
+        });
     }
 
-    fn dash_main(&self, pm: &mut Pixmap, cx: &Ctx, ix: f32, iy: f32, iw: f32, a: f32, hits: &mut Vec<Hit>) {
+    fn dash_main(
+        &self,
+        pm: &mut Pixmap,
+        cx: &Ctx,
+        ix: f32,
+        iy: f32,
+        iw: f32,
+        a: f32,
+        hits: &mut Vec<Hit>,
+    ) {
         let th = cx.theme;
         let d = cx.dash;
         let blue = th.c[4];
@@ -1967,13 +2932,26 @@ impl Island {
             crate::timeinfo::MONTHS_SHORT[cx.now.mon as usize],
             cx.now.mday
         );
-        draw_text(pm, &cx.fonts.regular, 13.0, ix + 16.0 + tw + 8.0, tcy + 3.0, th.c[8], a, &date);
+        draw_text(
+            pm,
+            &cx.fonts.regular,
+            13.0,
+            ix + 16.0 + tw + 8.0,
+            tcy + 3.0,
+            th.c[8],
+            a,
+            &date,
+        );
         let gear_left = ix + iw - 16.0 - 28.0;
         if let Some(b) = cx.batt {
             let txt = format!("{}%", b.pct);
             let w2 = text_width(&cx.fonts.bold, 12.0, &txt);
             let rx = gear_left - 10.0;
-            let col = if b.pct <= 20 && !b.charging { th.c[1] } else { th.c[15] };
+            let col = if b.pct <= 20 && !b.charging {
+                th.c[1]
+            } else {
+                th.c[15]
+            };
             Self::bold(pm, cx, 12.0, rx - w2, tcy, col, a, &txt);
             draw_battery(pm, rx - w2 - 6.0 - 20.0, tcy, b.pct, b.charging, col, a);
         }
@@ -1983,25 +2961,59 @@ impl Island {
         let ic = rgba(th.c[15], a);
         for i in 0..8 {
             let (sn, cs) = (i as f32 * 45.0_f32).to_radians().sin_cos();
-            line(pm, gcx + 6.0 * cs, gcy + 6.0 * sn, gcx + 8.6 * cs, gcy + 8.6 * sn, 2.4, ic);
+            line(
+                pm,
+                gcx + 6.0 * cs,
+                gcy + 6.0 * sn,
+                gcx + 8.6 * cs,
+                gcy + 8.6 * sn,
+                2.4,
+                ic,
+            );
         }
         fill_circle(pm, gcx, gcy, 6.2, ic);
         fill_circle(pm, gcx, gcy, 2.4, rgba(th.c[0], a));
-        hits.push(Hit { x: gcx - 16.0, y: gcy - 16.0, w: 32.0, h: 32.0, act: Act::DashSettings });
+        hits.push(Hit {
+            x: gcx - 16.0,
+            y: gcy - 16.0,
+            w: 32.0,
+            h: 32.0,
+            act: Act::DashSettings,
+        });
 
         // cards
         let cy0 = iy + 54.0;
         let cw = (iw - 32.0 - 16.0) / 2.0;
         for (i, (title, on, sub)) in [
-            ("Wi-Fi", d.wifi_enabled, if d.wifi_enabled { d.wifi_ssid.clone() } else { "Off".to_string() }),
-            ("Bluetooth", d.bt_powered, if d.bt_powered { d.bt_summary() } else { "Off".to_string() }),
+            (
+                "Wi-Fi",
+                d.wifi_enabled,
+                if d.wifi_enabled {
+                    d.wifi_ssid.clone()
+                } else {
+                    "Off".to_string()
+                },
+            ),
+            (
+                "Bluetooth",
+                d.bt_powered,
+                if d.bt_powered {
+                    d.bt_summary()
+                } else {
+                    "Off".to_string()
+                },
+            ),
         ]
         .iter()
         .enumerate()
         {
             let x = ix + 16.0 + i as f32 * (cw + 16.0);
             fill_rrect(pm, x, cy0, cw, 92.0, 18.0, rgba([255, 255, 255], 0.08 * a));
-            let ic = if *on { rgba(blue, a) } else { rgba([255, 255, 255], 0.2 * a) };
+            let ic = if *on {
+                rgba(blue, a)
+            } else {
+                rgba([255, 255, 255], 0.2 * a)
+            };
             fill_circle(pm, x + 14.0 + 14.0, cy0 + 14.0 + 14.0, 14.0, ic);
             let white = rgba([255, 255, 255], a);
             if i == 0 {
@@ -2012,28 +3024,96 @@ impl Island {
             // toggle
             let tx = x + cw - 14.0 - 38.0;
             draw_toggle(pm, tx, cy0 + 17.0, self.toggles[i].value(), green, a);
-            hits.push(Hit { x: tx - 6.0, y: cy0 + 11.0, w: 50.0, h: 34.0, act: if i == 0 { Act::WifiToggle } else { Act::BtToggle } });
+            hits.push(Hit {
+                x: tx - 6.0,
+                y: cy0 + 11.0,
+                w: 50.0,
+                h: 34.0,
+                act: if i == 0 {
+                    Act::WifiToggle
+                } else {
+                    Act::BtToggle
+                },
+            });
             // labels
             Self::bold(pm, cx, 13.0, x + 14.0, cy0 + 56.0, th.c[15], a, title);
             let sub = elide(&cx.fonts.regular, 11.0, sub, cw - 14.0 - 14.0 - 14.0);
-            draw_text(pm, &cx.fonts.regular, 11.0, x + 14.0, cy0 + 72.0, th.c[8], a, &sub);
+            draw_text(
+                pm,
+                &cx.fonts.regular,
+                11.0,
+                x + 14.0,
+                cy0 + 72.0,
+                th.c[8],
+                a,
+                &sub,
+            );
             chevron(pm, x + cw - 18.0, cy0 + 66.0, 4.0, false, rgba(th.c[8], a));
-            hits.push(Hit { x, y: cy0, w: cw, h: 92.0, act: if i == 0 { Act::DashWifi } else { Act::DashBt } });
+            hits.push(Hit {
+                x,
+                y: cy0,
+                w: cw,
+                h: 92.0,
+                act: if i == 0 { Act::DashWifi } else { Act::DashBt },
+            });
         }
 
         // handle
-        fill_rrect(pm, ix + iw / 2.0 - 16.0, iy + 158.0, 32.0, 4.0, 2.0, rgba([255, 255, 255], 0.2 * a));
+        fill_rrect(
+            pm,
+            ix + iw / 2.0 - 16.0,
+            iy + 158.0,
+            32.0,
+            4.0,
+            2.0,
+            rgba([255, 255, 255], 0.2 * a),
+        );
 
         // sliders
         let sy1 = iy + 174.0;
         let sy2 = iy + 252.0;
-        slider(pm, cx, ix + 16.0, sy1, iw - 32.0, self.sl_bright.value(), 0, a, hits);
-        slider(pm, cx, ix + 16.0, sy2, iw - 32.0, self.sl_vol.value(), 1, a, hits);
+        slider(
+            pm,
+            cx,
+            ix + 16.0,
+            sy1,
+            iw - 32.0,
+            self.sl_bright.value(),
+            0,
+            a,
+            hits,
+        );
+        slider(
+            pm,
+            cx,
+            ix + 16.0,
+            sy2,
+            iw - 32.0,
+            self.sl_vol.value(),
+            1,
+            a,
+            hits,
+        );
         // background click closes
-        hits.push(Hit { x: ix, y: iy, w: iw, h: 336.0, act: Act::DashClose });
+        hits.push(Hit {
+            x: ix,
+            y: iy,
+            w: iw,
+            h: 336.0,
+            act: Act::DashClose,
+        });
     }
 
-    fn dash_wifi(&mut self, pm: &mut Pixmap, cx: &Ctx, ix: f32, iy: f32, iw: f32, a: f32, hits: &mut Vec<Hit>) {
+    fn dash_wifi(
+        &mut self,
+        pm: &mut Pixmap,
+        cx: &Ctx,
+        ix: f32,
+        iy: f32,
+        iw: f32,
+        a: f32,
+        hits: &mut Vec<Hit>,
+    ) {
         let th = cx.theme;
         let d = cx.dash;
         let blue = th.c[4];
@@ -2044,8 +3124,18 @@ impl Island {
         if !d.wifi_enabled || n == 0 {
             let mx = ix + iw / 2.0;
             let my = iy + 64.0 + view_h / 2.0;
-            wifi_icon(pm, mx, my - 18.0, 30.0, rgba(th.c[8], a * if d.wifi_enabled { 0.35 } else { 1.0 }));
-            let msg = if !d.wifi_enabled { "Wi-Fi is Off" } else { "No Networks Found" };
+            wifi_icon(
+                pm,
+                mx,
+                my - 18.0,
+                30.0,
+                rgba(th.c[8], a * if d.wifi_enabled { 0.35 } else { 1.0 }),
+            );
+            let msg = if !d.wifi_enabled {
+                "Wi-Fi is Off"
+            } else {
+                "No Networks Found"
+            };
             text_centered(pm, &cx.fonts.regular, 13.0, mx, my + 22.0, th.c[8], a, msg);
         } else {
             let content = n as f32 * 44.0 + (n as f32 - 1.0) * 8.0;
@@ -2055,16 +3145,56 @@ impl Island {
             let mut y = top - self.dash_scroll_a.value().clamp(0.0, max_scroll);
             for (i, net) in d.wifi_list.iter().enumerate() {
                 if y + 44.0 > top - 4.0 && y < top + view_h {
-                    let bg = if net.inuse { rgba(th.c[4], 0.2 * a) } else { rgba([255, 255, 255], 0.05 * a) };
+                    let bg = if net.inuse {
+                        rgba(th.c[4], 0.2 * a)
+                    } else {
+                        rgba([255, 255, 255], 0.05 * a)
+                    };
                     fill_rrect(pm, ix + 16.0, y, iw - 32.0, 44.0, 12.0, bg);
                     let col = if net.inuse { blue } else { th.c[15] };
-                    let sig_a = if net.signal >= 80 { 1.0 } else if net.signal >= 55 { 0.75 } else if net.signal >= 30 { 0.5 } else { 0.3 };
-                    wifi_icon(pm, ix + 16.0 + 12.0 + 8.0, y + 22.0, 15.0, rgba(col, a * sig_a));
-                    let name = elide(&cx.fonts.bold, 13.0, &net.ssid, iw - 32.0 - 12.0 - 26.0 - 10.0 - 50.0);
-                    Self::bold(pm, cx, 13.0, ix + 16.0 + 12.0 + 26.0 + 4.0, y + 22.0, col, a, &name);
+                    let sig_a = if net.signal >= 80 {
+                        1.0
+                    } else if net.signal >= 55 {
+                        0.75
+                    } else if net.signal >= 30 {
+                        0.5
+                    } else {
+                        0.3
+                    };
+                    wifi_icon(
+                        pm,
+                        ix + 16.0 + 12.0 + 8.0,
+                        y + 22.0,
+                        15.0,
+                        rgba(col, a * sig_a),
+                    );
+                    let name = elide(
+                        &cx.fonts.bold,
+                        13.0,
+                        &net.ssid,
+                        iw - 32.0 - 12.0 - 26.0 - 10.0 - 50.0,
+                    );
+                    Self::bold(
+                        pm,
+                        cx,
+                        13.0,
+                        ix + 16.0 + 12.0 + 26.0 + 4.0,
+                        y + 22.0,
+                        col,
+                        a,
+                        &name,
+                    );
                     let rx = ix + iw - 16.0 - 12.0;
                     if net.inuse {
-                        line(pm, rx - 12.0, y + 22.0, rx - 8.0, y + 26.0, 2.0, rgba(blue, a));
+                        line(
+                            pm,
+                            rx - 12.0,
+                            y + 22.0,
+                            rx - 8.0,
+                            y + 26.0,
+                            2.0,
+                            rgba(blue, a),
+                        );
                         line(pm, rx - 8.0, y + 26.0, rx, y + 17.0, 2.0, rgba(blue, a));
                     } else {
                         chevron(pm, rx - 4.0, y + 22.0, 4.0, false, rgba(th.c[8], a));
@@ -2073,7 +3203,13 @@ impl Island {
                         }
                     }
                     if y > top - 20.0 {
-                        hits.push(Hit { x: ix + 16.0, y, w: iw - 32.0, h: 44.0, act: Act::WifiRow(i as u16) });
+                        hits.push(Hit {
+                            x: ix + 16.0,
+                            y,
+                            w: iw - 32.0,
+                            h: 44.0,
+                            act: Act::WifiRow(i as u16),
+                        });
                     }
                 }
                 y += 52.0;
@@ -2084,30 +3220,113 @@ impl Island {
         fill_rect(pm, ix, iy, iw, 64.0, rgba(cover, a));
         Self::dash_header(pm, cx, ix, iy, "Wi-Fi Networks", a, hits);
         if d.wifi_scanning {
-            arc_stroke(pm, ix + iw - 16.0 - 7.0, iy + 32.0, 6.0, cx.vis_phase * 160.0, cx.vis_phase * 160.0 + 270.0, 2.0, rgba(th.c[8], a));
+            arc_stroke(
+                pm,
+                ix + iw - 16.0 - 7.0,
+                iy + 32.0,
+                6.0,
+                cx.vis_phase * 160.0,
+                cx.vis_phase * 160.0 + 270.0,
+                2.0,
+                rgba(th.c[8], a),
+            );
         }
     }
 
-    fn dash_wifi_detail(&self, pm: &mut Pixmap, cx: &Ctx, ix: f32, iy: f32, iw: f32, a: f32, hits: &mut Vec<Hit>) {
+    fn dash_wifi_detail(
+        &self,
+        pm: &mut Pixmap,
+        cx: &Ctx,
+        ix: f32,
+        iy: f32,
+        iw: f32,
+        a: f32,
+        hits: &mut Vec<Hit>,
+    ) {
         let th = cx.theme;
         let d = cx.dash;
         Self::dash_header(pm, cx, ix, iy, "Network Info", a, hits);
         let mx = ix + iw / 2.0;
         wifi_icon(pm, mx, iy + 110.0, 34.0, rgba(th.c[4], a));
-        text_centered(pm, &cx.fonts.bold, 16.0, mx, iy + 148.0, th.c[15], a, &elide(&cx.fonts.bold, 16.0, &d.target_ssid, iw - 48.0));
-        text_centered(pm, &cx.fonts.regular, 12.0, mx, iy + 170.0, th.c[8], a, "Connected");
+        text_centered(
+            pm,
+            &cx.fonts.bold,
+            16.0,
+            mx,
+            iy + 148.0,
+            th.c[15],
+            a,
+            &elide(&cx.fonts.bold, 16.0, &d.target_ssid, iw - 48.0),
+        );
+        text_centered(
+            pm,
+            &cx.fonts.regular,
+            12.0,
+            mx,
+            iy + 170.0,
+            th.c[8],
+            a,
+            "Connected",
+        );
         let bw = iw - 32.0;
         let y1 = iy + 336.0 - 16.0 - 44.0 - 16.0 - 44.0;
-        fill_rrect(pm, ix + 16.0, y1, bw, 44.0, 12.0, rgba([255, 255, 255], 0.08 * a));
-        text_centered(pm, &cx.fonts.regular, 14.0, mx, y1 + 22.0, th.c[15], a, "Disconnect");
-        hits.push(Hit { x: ix + 16.0, y: y1, w: bw, h: 44.0, act: Act::WifiDisconnect });
+        fill_rrect(
+            pm,
+            ix + 16.0,
+            y1,
+            bw,
+            44.0,
+            12.0,
+            rgba([255, 255, 255], 0.08 * a),
+        );
+        text_centered(
+            pm,
+            &cx.fonts.regular,
+            14.0,
+            mx,
+            y1 + 22.0,
+            th.c[15],
+            a,
+            "Disconnect",
+        );
+        hits.push(Hit {
+            x: ix + 16.0,
+            y: y1,
+            w: bw,
+            h: 44.0,
+            act: Act::WifiDisconnect,
+        });
         let y2 = iy + 336.0 - 16.0 - 44.0;
         fill_rrect(pm, ix + 16.0, y2, bw, 44.0, 12.0, rgba(th.c[1], 0.15 * a));
-        text_centered(pm, &cx.fonts.regular, 14.0, mx, y2 + 22.0, th.c[1], a, "Forget This Network");
-        hits.push(Hit { x: ix + 16.0, y: y2, w: bw, h: 44.0, act: Act::WifiForget });
+        text_centered(
+            pm,
+            &cx.fonts.regular,
+            14.0,
+            mx,
+            y2 + 22.0,
+            th.c[1],
+            a,
+            "Forget This Network",
+        );
+        hits.push(Hit {
+            x: ix + 16.0,
+            y: y2,
+            w: bw,
+            h: 44.0,
+            act: Act::WifiForget,
+        });
     }
 
-    fn dash_wifi_password(&self, pm: &mut Pixmap, cx: &Ctx, ix: f32, iy: f32, iw: f32, a: f32, hits: &mut Vec<Hit>) {
+    fn dash_wifi_password(
+        &self,
+        pm: &mut Pixmap,
+        cx: &Ctx,
+        ix: f32,
+        iy: f32,
+        iw: f32,
+        a: f32,
+        hits: &mut Vec<Hit>,
+    ) {
         let th = cx.theme;
         let d = cx.dash;
         let mx = ix + iw / 2.0;
@@ -2115,37 +3334,131 @@ impl Island {
             Flow::Password => {
                 Self::dash_header(pm, cx, ix, iy, "Enter Password", a, hits);
                 let net = format!("Network: {}", d.target_ssid);
-                draw_text(pm, &cx.fonts.regular, 13.0, ix + 20.0, iy + 78.0, th.c[8], a, &elide(&cx.fonts.regular, 13.0, &net, iw - 40.0));
+                draw_text(
+                    pm,
+                    &cx.fonts.regular,
+                    13.0,
+                    ix + 20.0,
+                    iy + 78.0,
+                    th.c[8],
+                    a,
+                    &elide(&cx.fonts.regular, 13.0, &net, iw - 40.0),
+                );
                 let fy = iy + 96.0;
-                fill_rrect(pm, ix + 20.0, fy, iw - 40.0, 44.0, 12.0, rgba([255, 255, 255], 0.08 * a));
-                stroke_rrect(pm, ix + 20.5, fy + 0.5, iw - 41.0, 43.0, 12.0, 1.0, rgba([255, 255, 255], 0.2 * a));
+                fill_rrect(
+                    pm,
+                    ix + 20.0,
+                    fy,
+                    iw - 40.0,
+                    44.0,
+                    12.0,
+                    rgba([255, 255, 255], 0.08 * a),
+                );
+                stroke_rrect(
+                    pm,
+                    ix + 20.5,
+                    fy + 0.5,
+                    iw - 41.0,
+                    43.0,
+                    12.0,
+                    1.0,
+                    rgba([255, 255, 255], 0.2 * a),
+                );
                 let dots: String = "•".repeat(d.password.chars().count());
                 if d.password.is_empty() {
-                    draw_text(pm, &cx.fonts.regular, 14.0, ix + 32.0, fy + 22.0, th.c[8], a, "Enter network password...");
-                    line(pm, ix + 32.0, fy + 13.0, ix + 32.0, fy + 31.0, 1.2, rgba(th.c[15], a * 0.8));
+                    draw_text(
+                        pm,
+                        &cx.fonts.regular,
+                        14.0,
+                        ix + 32.0,
+                        fy + 22.0,
+                        th.c[8],
+                        a,
+                        "Enter network password...",
+                    );
+                    line(
+                        pm,
+                        ix + 32.0,
+                        fy + 13.0,
+                        ix + 32.0,
+                        fy + 31.0,
+                        1.2,
+                        rgba(th.c[15], a * 0.8),
+                    );
                 } else {
                     let mut shown = dots;
-                    while text_width(&cx.fonts.regular, 14.0, &shown) > iw - 40.0 - 24.0 && !shown.is_empty() {
+                    while text_width(&cx.fonts.regular, 14.0, &shown) > iw - 40.0 - 24.0
+                        && !shown.is_empty()
+                    {
                         shown.remove(0);
                     }
-                    let w = draw_text(pm, &cx.fonts.regular, 14.0, ix + 32.0, fy + 22.0, th.c[15], a, &shown);
-                    line(pm, ix + 33.0 + w, fy + 13.0, ix + 33.0 + w, fy + 31.0, 1.2, rgba(th.c[15], a * 0.8));
+                    let w = draw_text(
+                        pm,
+                        &cx.fonts.regular,
+                        14.0,
+                        ix + 32.0,
+                        fy + 22.0,
+                        th.c[15],
+                        a,
+                        &shown,
+                    );
+                    line(
+                        pm,
+                        ix + 33.0 + w,
+                        fy + 13.0,
+                        ix + 33.0 + w,
+                        fy + 31.0,
+                        1.2,
+                        rgba(th.c[15], a * 0.8),
+                    );
                 }
                 let by = iy + 336.0 - 20.0 - 44.0;
                 fill_rrect(pm, ix + 20.0, by, iw - 40.0, 44.0, 12.0, rgba(th.c[4], a));
                 let lw = text_width(&cx.fonts.bold, 14.0, "Connect");
-                Self::bold(pm, cx, 14.0, mx - lw / 2.0, by + 22.0, [255, 255, 255], a, "Connect");
-                hits.push(Hit { x: ix + 20.0, y: by, w: iw - 40.0, h: 44.0, act: Act::WifiConnectBtn });
+                Self::bold(
+                    pm,
+                    cx,
+                    14.0,
+                    mx - lw / 2.0,
+                    by + 22.0,
+                    [255, 255, 255],
+                    a,
+                    "Connect",
+                );
+                hits.push(Hit {
+                    x: ix + 20.0,
+                    y: by,
+                    w: iw - 40.0,
+                    h: 44.0,
+                    act: Act::WifiConnectBtn,
+                });
             }
             _ => {
                 let cy = iy + 336.0 / 2.0 - 12.0;
                 match d.flow {
                     Flow::Connecting => {
-                        arc_stroke(pm, mx, cy, 13.0, cx.vis_phase * 200.0, cx.vis_phase * 200.0 + 270.0, 3.0, rgba(th.c[4], a));
+                        arc_stroke(
+                            pm,
+                            mx,
+                            cy,
+                            13.0,
+                            cx.vis_phase * 200.0,
+                            cx.vis_phase * 200.0 + 270.0,
+                            3.0,
+                            rgba(th.c[4], a),
+                        );
                     }
                     Flow::Success => {
                         line(pm, mx - 9.0, cy, mx - 3.0, cy + 7.0, 3.0, rgba(th.c[2], a));
-                        line(pm, mx - 3.0, cy + 7.0, mx + 10.0, cy - 8.0, 3.0, rgba(th.c[2], a));
+                        line(
+                            pm,
+                            mx - 3.0,
+                            cy + 7.0,
+                            mx + 10.0,
+                            cy - 8.0,
+                            3.0,
+                            rgba(th.c[2], a),
+                        );
                     }
                     _ => {
                         line(pm, mx, cy - 10.0, mx, cy + 2.0, 3.0, rgba(th.c[1], a));
@@ -2159,16 +3472,46 @@ impl Island {
                 };
                 text_centered(pm, &cx.fonts.bold, 14.0, mx, cy + 36.0, th.c[15], a, msg);
                 if d.flow == Flow::Error {
-                    text_centered(pm, &cx.fonts.regular, 12.0, mx, cy + 58.0, th.c[8], a, "Tap back to try again");
-                    fill_circle(pm, ix + 32.0, iy + 32.0, 16.0, rgba([255, 255, 255], 0.1 * a));
+                    text_centered(
+                        pm,
+                        &cx.fonts.regular,
+                        12.0,
+                        mx,
+                        cy + 58.0,
+                        th.c[8],
+                        a,
+                        "Tap back to try again",
+                    );
+                    fill_circle(
+                        pm,
+                        ix + 32.0,
+                        iy + 32.0,
+                        16.0,
+                        rgba([255, 255, 255], 0.1 * a),
+                    );
                     chevron(pm, ix + 32.0, iy + 32.0, 5.0, true, rgba(th.c[15], a));
-                    hits.push(Hit { x: ix + 12.0, y: iy + 12.0, w: 40.0, h: 40.0, act: Act::DashBack });
+                    hits.push(Hit {
+                        x: ix + 12.0,
+                        y: iy + 12.0,
+                        w: 40.0,
+                        h: 40.0,
+                        act: Act::DashBack,
+                    });
                 }
             }
         }
     }
 
-    fn dash_bt(&mut self, pm: &mut Pixmap, cx: &Ctx, ix: f32, iy: f32, iw: f32, a: f32, hits: &mut Vec<Hit>) {
+    fn dash_bt(
+        &mut self,
+        pm: &mut Pixmap,
+        cx: &Ctx,
+        ix: f32,
+        iy: f32,
+        iw: f32,
+        a: f32,
+        hits: &mut Vec<Hit>,
+    ) {
         let th = cx.theme;
         let d = cx.dash;
         let top = iy + 64.0;
@@ -2177,7 +3520,20 @@ impl Island {
         if !d.bt_available || !d.bt_powered || d.bt_devices.is_empty() {
             let mx = ix + iw / 2.0;
             let my = iy + 64.0 + view_h / 2.0;
-            bt_icon(pm, mx, my - 18.0, 30.0, rgba(th.c[8], a * if d.bt_available && d.bt_powered { 0.35 } else { 1.0 }));
+            bt_icon(
+                pm,
+                mx,
+                my - 18.0,
+                30.0,
+                rgba(
+                    th.c[8],
+                    a * if d.bt_available && d.bt_powered {
+                        0.35
+                    } else {
+                        1.0
+                    },
+                ),
+            );
             let msg = if !d.bt_available {
                 "Bluetooth Unavailable"
             } else if !d.bt_powered {
@@ -2193,18 +3549,31 @@ impl Island {
             let mut items: Vec<(Option<usize>, &str)> = Vec::new();
             let mut last_rank = 9;
             for (i, dev) in d.bt_devices.iter().enumerate() {
-                let rank = if dev.connected { 0 } else if dev.paired { 1 } else { 2 };
+                let rank = if dev.connected {
+                    0
+                } else if dev.paired {
+                    1
+                } else {
+                    2
+                };
                 if rank != last_rank {
                     last_rank = rank;
                     items.push((None, ["CONNECTED", "MY DEVICES", "OTHER DEVICES"][rank]));
                 }
                 items.push((Some(i), ""));
             }
-            let content: f32 = items.iter().map(|(i, _)| if i.is_some() { 48.0 } else { 14.0 }).sum::<f32>()
+            let content: f32 = items
+                .iter()
+                .map(|(i, _)| if i.is_some() { 48.0 } else { 14.0 })
+                .sum::<f32>()
                 + 8.0 * (items.len() as f32 - 1.0);
             self.dash_scroll = self.dash_scroll.clamp(0.0, (content - view_h).max(0.0));
             self.dash_scroll_a.set(self.dash_scroll);
-            let mut y = top - self.dash_scroll_a.value().clamp(0.0, (content - view_h).max(0.0));
+            let mut y = top
+                - self
+                    .dash_scroll_a
+                    .value()
+                    .clamp(0.0, (content - view_h).max(0.0));
             for (idx, label) in &items {
                 match idx {
                     None => {
@@ -2216,20 +3585,56 @@ impl Island {
                     Some(i) => {
                         if y + 48.0 > top - 4.0 && y < top + view_h {
                             let dev = &d.bt_devices[*i];
-                            let bg = if dev.connected { rgba(th.c[4], 0.2 * a) } else { rgba([255, 255, 255], 0.05 * a) };
+                            let bg = if dev.connected {
+                                rgba(th.c[4], 0.2 * a)
+                            } else {
+                                rgba([255, 255, 255], 0.05 * a)
+                            };
                             fill_rrect(pm, ix + 16.0, y, iw - 32.0, 48.0, 12.0, bg);
                             let col = if dev.connected { th.c[4] } else { th.c[15] };
                             bt_icon(pm, ix + 16.0 + 20.0, y + 24.0, 15.0, rgba(col, a));
-                            let nm = elide(&cx.fonts.bold, 13.0, &dev.name, iw - 32.0 - 36.0 - 12.0 - 40.0);
+                            let nm = elide(
+                                &cx.fonts.bold,
+                                13.0,
+                                &dev.name,
+                                iw - 32.0 - 36.0 - 12.0 - 40.0,
+                            );
                             Self::bold(pm, cx, 13.0, ix + 16.0 + 36.0, y + 17.0, col, a, &nm);
-                            let status = if dev.connected { "Connected" } else if dev.paired { "Paired" } else { "Not Paired" };
-                            draw_text(pm, &cx.fonts.regular, 11.0, ix + 16.0 + 36.0, y + 33.0, th.c[8], a, status);
+                            let status = if dev.connected {
+                                "Connected"
+                            } else if dev.paired {
+                                "Paired"
+                            } else {
+                                "Not Paired"
+                            };
+                            draw_text(
+                                pm,
+                                &cx.fonts.regular,
+                                11.0,
+                                ix + 16.0 + 36.0,
+                                y + 33.0,
+                                th.c[8],
+                                a,
+                                status,
+                            );
                             let bx = ix + iw - 16.0 - 12.0 - 14.0;
                             fill_circle(pm, bx, y + 24.0, 14.0, rgba([255, 255, 255], 0.08 * a));
                             chevron(pm, bx + 1.0, y + 24.0, 4.0, false, rgba(th.c[15], a));
                             if y > top - 24.0 {
-                                hits.push(Hit { x: bx - 14.0, y: y + 10.0, w: 28.0, h: 28.0, act: Act::BtInfo(*i as u16) });
-                                hits.push(Hit { x: ix + 16.0, y, w: iw - 32.0, h: 48.0, act: Act::BtRow(*i as u16) });
+                                hits.push(Hit {
+                                    x: bx - 14.0,
+                                    y: y + 10.0,
+                                    w: 28.0,
+                                    h: 28.0,
+                                    act: Act::BtInfo(*i as u16),
+                                });
+                                hits.push(Hit {
+                                    x: ix + 16.0,
+                                    y,
+                                    w: iw - 32.0,
+                                    h: 48.0,
+                                    act: Act::BtRow(*i as u16),
+                                });
                             }
                         }
                         y += 48.0 + 8.0;
@@ -2241,23 +3646,75 @@ impl Island {
         fill_rect(pm, ix, iy, iw, 64.0, rgba(cover, a));
         Self::dash_header(pm, cx, ix, iy, "Bluetooth", a, hits);
         if d.bt_scanning {
-            arc_stroke(pm, ix + iw - 16.0 - 7.0, iy + 32.0, 6.0, cx.vis_phase * 160.0, cx.vis_phase * 160.0 + 270.0, 2.0, rgba(th.c[8], a));
+            arc_stroke(
+                pm,
+                ix + iw - 16.0 - 7.0,
+                iy + 32.0,
+                6.0,
+                cx.vis_phase * 160.0,
+                cx.vis_phase * 160.0 + 270.0,
+                2.0,
+                rgba(th.c[8], a),
+            );
         }
     }
 
-    fn dash_bt_detail(&self, pm: &mut Pixmap, cx: &Ctx, ix: f32, iy: f32, iw: f32, a: f32, hits: &mut Vec<Hit>) {
+    fn dash_bt_detail(
+        &self,
+        pm: &mut Pixmap,
+        cx: &Ctx,
+        ix: f32,
+        iy: f32,
+        iw: f32,
+        a: f32,
+        hits: &mut Vec<Hit>,
+    ) {
         let th = cx.theme;
         Self::dash_header(pm, cx, ix, iy, "Device Info", a, hits);
-        let Some(dev) = cx.dash.bt_selected() else { return };
+        let Some(dev) = cx.dash.bt_selected() else {
+            return;
+        };
         let mx = ix + iw / 2.0;
         bt_icon(pm, mx - 0.0, iy + 78.0, 20.0, rgba(th.c[4], a));
-        text_centered(pm, &cx.fonts.bold, 15.0, mx, iy + 104.0, th.c[15], a, &elide(&cx.fonts.bold, 15.0, &dev.name, iw - 48.0));
-        let status = if dev.connected { "Connected" } else if dev.paired { "Paired" } else { "Not Paired" };
-        text_centered(pm, &cx.fonts.regular, 12.0, mx, iy + 124.0, th.c[8], a, status);
+        text_centered(
+            pm,
+            &cx.fonts.bold,
+            15.0,
+            mx,
+            iy + 104.0,
+            th.c[15],
+            a,
+            &elide(&cx.fonts.bold, 15.0, &dev.name, iw - 48.0),
+        );
+        let status = if dev.connected {
+            "Connected"
+        } else if dev.paired {
+            "Paired"
+        } else {
+            "Not Paired"
+        };
+        text_centered(
+            pm,
+            &cx.fonts.regular,
+            12.0,
+            mx,
+            iy + 124.0,
+            th.c[8],
+            a,
+            status,
+        );
 
         let mut y = iy + 142.0;
         if let Some(b) = dev.battery {
-            fill_rrect(pm, ix + 16.0, y, iw - 32.0, 44.0, 14.0, rgba([255, 255, 255], 0.06 * a));
+            fill_rrect(
+                pm,
+                ix + 16.0,
+                y,
+                iw - 32.0,
+                44.0,
+                14.0,
+                rgba([255, 255, 255], 0.06 * a),
+            );
             Self::bold(pm, cx, 13.0, ix + 32.0, y + 22.0, th.c[15], a, "Battery");
             let t = format!("{b}%");
             let tw = text_width(&cx.fonts.bold, 13.0, &t);
@@ -2265,34 +3722,108 @@ impl Island {
             y += 50.0;
         }
         if dev.paired {
-            fill_rrect(pm, ix + 16.0, y, iw - 32.0, 44.0, 14.0, rgba([255, 255, 255], 0.06 * a));
+            fill_rrect(
+                pm,
+                ix + 16.0,
+                y,
+                iw - 32.0,
+                44.0,
+                14.0,
+                rgba([255, 255, 255], 0.06 * a),
+            );
             Self::bold(pm, cx, 13.0, ix + 32.0, y + 22.0, th.c[15], a, "Trusted");
             let tx = ix + iw - 32.0 - 38.0;
             draw_toggle(pm, tx, y + 11.0, self.toggles[2].value(), th.c[2], a);
-            hits.push(Hit { x: tx - 6.0, y: y + 2.0, w: 50.0, h: 40.0, act: Act::BtTrust });
+            hits.push(Hit {
+                x: tx - 6.0,
+                y: y + 2.0,
+                w: 50.0,
+                h: 40.0,
+                act: Act::BtTrust,
+            });
         }
         let bw = iw - 32.0;
         let yb = iy + 336.0 - 16.0 - 44.0;
-        let (conn_y, forget) = if dev.paired { (yb - 8.0 - 44.0, true) } else { (yb, false) };
-        fill_rrect(pm, ix + 16.0, conn_y, bw, 44.0, 12.0, rgba([255, 255, 255], 0.08 * a));
-        let lbl = if dev.connected { "Disconnect" } else if dev.paired { "Connect" } else { "Pair" };
-        text_centered(pm, &cx.fonts.regular, 14.0, mx, conn_y + 22.0, th.c[15], a, lbl);
-        hits.push(Hit { x: ix + 16.0, y: conn_y, w: bw, h: 44.0, act: Act::BtConnToggle });
+        let (conn_y, forget) = if dev.paired {
+            (yb - 8.0 - 44.0, true)
+        } else {
+            (yb, false)
+        };
+        fill_rrect(
+            pm,
+            ix + 16.0,
+            conn_y,
+            bw,
+            44.0,
+            12.0,
+            rgba([255, 255, 255], 0.08 * a),
+        );
+        let lbl = if dev.connected {
+            "Disconnect"
+        } else if dev.paired {
+            "Connect"
+        } else {
+            "Pair"
+        };
+        text_centered(
+            pm,
+            &cx.fonts.regular,
+            14.0,
+            mx,
+            conn_y + 22.0,
+            th.c[15],
+            a,
+            lbl,
+        );
+        hits.push(Hit {
+            x: ix + 16.0,
+            y: conn_y,
+            w: bw,
+            h: 44.0,
+            act: Act::BtConnToggle,
+        });
         if forget {
             fill_rrect(pm, ix + 16.0, yb, bw, 44.0, 12.0, rgba(th.c[1], 0.15 * a));
-            text_centered(pm, &cx.fonts.regular, 14.0, mx, yb + 22.0, th.c[1], a, "Forget This Device");
-            hits.push(Hit { x: ix + 16.0, y: yb, w: bw, h: 44.0, act: Act::BtForget });
+            text_centered(
+                pm,
+                &cx.fonts.regular,
+                14.0,
+                mx,
+                yb + 22.0,
+                th.c[1],
+                a,
+                "Forget This Device",
+            );
+            hits.push(Hit {
+                x: ix + 16.0,
+                y: yb,
+                w: bw,
+                h: 44.0,
+                act: Act::BtForget,
+            });
         }
     }
 
-    fn dash_settings(&mut self, pm: &mut Pixmap, cx: &Ctx, ix: f32, iy: f32, iw: f32, a: f32, hits: &mut Vec<Hit>) {
+    fn dash_settings(
+        &mut self,
+        pm: &mut Pixmap,
+        cx: &Ctx,
+        ix: f32,
+        iy: f32,
+        iw: f32,
+        a: f32,
+        hits: &mut Vec<Hit>,
+    ) {
         let th = cx.theme;
         let green = th.c[2];
         let top = iy + 64.0;
         let view_h = 336.0 - 64.0 - 16.0;
 
         let rows = &crate::config::ROWS;
-        let content: f32 = rows.iter().map(|r| crate::config::row_height(r.kind)).sum::<f32>()
+        let content: f32 = rows
+            .iter()
+            .map(|r| crate::config::row_height(r.kind))
+            .sum::<f32>()
             + 8.0 * (rows.len().saturating_sub(1)) as f32;
         let max_scroll = (content - view_h).max(0.0);
         self.dash_scroll = self.dash_scroll.clamp(0.0, max_scroll);
@@ -2311,7 +3842,16 @@ impl Island {
                         let x = ix + 16.0;
                         let w = iw - 32.0;
                         fill_rrect(pm, x, y, w, 44.0, 12.0, rgba([255, 255, 255], 0.05 * a));
-                        draw_text(pm, &cx.fonts.regular, 13.0, x + 14.0, y + 22.0, th.c[15], a, row.label);
+                        draw_text(
+                            pm,
+                            &cx.fonts.regular,
+                            13.0,
+                            x + 14.0,
+                            y + 22.0,
+                            th.c[15],
+                            a,
+                            row.label,
+                        );
                         let knob = self
                             .knob_set
                             .get(row.id as usize)
@@ -2322,32 +3862,79 @@ impl Island {
                         let hy = y.max(top);
                         let hb = (y + 44.0).min(top + view_h);
                         if hb > hy {
-                            hits.push(Hit { x, y: hy, w, h: hb - hy, act: Act::SetToggle(row.id) });
+                            hits.push(Hit {
+                                x,
+                                y: hy,
+                                w,
+                                h: hb - hy,
+                                act: Act::SetToggle(row.id),
+                            });
                         }
                     }
                     crate::config::RowKind::Choice => {
                         let x = ix + 16.0;
                         let w = iw - 32.0;
                         fill_rrect(pm, x, y, w, 44.0, 12.0, rgba([255, 255, 255], 0.05 * a));
-                        draw_text(pm, &cx.fonts.regular, 13.0, x + 14.0, y + 22.0, th.c[15], a, row.label);
+                        draw_text(
+                            pm,
+                            &cx.fonts.regular,
+                            13.0,
+                            x + 14.0,
+                            y + 22.0,
+                            th.c[15],
+                            a,
+                            row.label,
+                        );
                         let val = crate::config::choice_get(cx.cfg, row.id);
                         let vw = text_width(&cx.fonts.bold, 12.0, &val);
                         let bw = vw + 28.0;
                         let bx = x + w - 14.0 - bw;
-                        fill_rrect(pm, bx, y + 10.0, bw, 24.0, 12.0, rgba([255, 255, 255], 0.08 * a));
-                        stroke_rrect(pm, bx + 0.5, y + 10.5, bw - 1.0, 23.0, 12.0, 1.0, rgba([255, 255, 255], 0.12 * a));
+                        fill_rrect(
+                            pm,
+                            bx,
+                            y + 10.0,
+                            bw,
+                            24.0,
+                            12.0,
+                            rgba([255, 255, 255], 0.08 * a),
+                        );
+                        stroke_rrect(
+                            pm,
+                            bx + 0.5,
+                            y + 10.5,
+                            bw - 1.0,
+                            23.0,
+                            12.0,
+                            1.0,
+                            rgba([255, 255, 255], 0.12 * a),
+                        );
                         Self::bold(pm, cx, 12.0, bx + 10.0, y + 22.0, th.c[15], a, &val);
                         chevron(pm, bx + bw - 9.0, y + 22.0, 3.0, false, rgba(th.c[8], a));
                         let hy = y.max(top);
                         let hb = (y + 44.0).min(top + view_h);
                         if hb > hy {
-                            hits.push(Hit { x, y: hy, w, h: hb - hy, act: Act::SetChoice(row.id) });
+                            hits.push(Hit {
+                                x,
+                                y: hy,
+                                w,
+                                h: hb - hy,
+                                act: Act::SetChoice(row.id),
+                            });
                         }
                     }
                     crate::config::RowKind::Text => {
                         let x = ix + 16.0;
                         let w = iw - 32.0;
-                        draw_text(pm, &cx.fonts.regular, 11.0, x + 14.0, y + 10.0, th.c[8], a, row.label);
+                        draw_text(
+                            pm,
+                            &cx.fonts.regular,
+                            11.0,
+                            x + 14.0,
+                            y + 10.0,
+                            th.c[8],
+                            a,
+                            row.label,
+                        );
                         let bx = x + 14.0;
                         let bw = w - 28.0;
                         let by = y + 20.0;
@@ -2355,25 +3942,68 @@ impl Island {
                         let editing = cx.dash.set_edit == Some(row.id);
                         let border = if editing { th.c[4] } else { [255, 255, 255] };
                         let ba = if editing { a } else { 0.12 * a };
-                        stroke_rrect(pm, bx + 0.5, by + 0.5, bw - 1.0, 27.0, 8.0, 1.0, rgba(border, ba));
+                        stroke_rrect(
+                            pm,
+                            bx + 0.5,
+                            by + 0.5,
+                            bw - 1.0,
+                            27.0,
+                            8.0,
+                            1.0,
+                            rgba(border, ba),
+                        );
                         let tx = bx + 10.0;
                         let max_w = bw - 20.0;
                         if editing {
                             let mut shown = cx.dash.set_buf.clone();
-                            while !shown.is_empty() && text_width(&cx.fonts.regular, 12.0, &shown) > max_w - 2.0 {
+                            while !shown.is_empty()
+                                && text_width(&cx.fonts.regular, 12.0, &shown) > max_w - 2.0
+                            {
                                 shown.remove(0);
                             }
-                            let tw = draw_text(pm, &cx.fonts.regular, 12.0, tx, by + 14.0, th.c[15], a, &shown);
-                            line(pm, tx + tw + 1.0, by + 7.0, tx + tw + 1.0, by + 21.0, 1.2, rgba(th.c[15], a * 0.8));
+                            let tw = draw_text(
+                                pm,
+                                &cx.fonts.regular,
+                                12.0,
+                                tx,
+                                by + 14.0,
+                                th.c[15],
+                                a,
+                                &shown,
+                            );
+                            line(
+                                pm,
+                                tx + tw + 1.0,
+                                by + 7.0,
+                                tx + tw + 1.0,
+                                by + 21.0,
+                                1.2,
+                                rgba(th.c[15], a * 0.8),
+                            );
                         } else {
                             let val = crate::config::text_get(cx.cfg, row.id);
                             let shown = elide_start(&cx.fonts.regular, 12.0, &val, max_w);
-                            draw_text(pm, &cx.fonts.regular, 12.0, tx, by + 14.0, th.c[15], a, &shown);
+                            draw_text(
+                                pm,
+                                &cx.fonts.regular,
+                                12.0,
+                                tx,
+                                by + 14.0,
+                                th.c[15],
+                                a,
+                                &shown,
+                            );
                         }
                         let hy = y.max(top);
                         let hb = (y + 58.0).min(top + view_h);
                         if hb > hy {
-                            hits.push(Hit { x, y: hy, w, h: hb - hy, act: Act::SetText(row.id) });
+                            hits.push(Hit {
+                                x,
+                                y: hy,
+                                w,
+                                h: hb - hy,
+                                act: Act::SetText(row.id),
+                            });
                         }
                     }
                 }
@@ -2386,23 +4016,54 @@ impl Island {
         fill_rect(pm, ix, iy, iw, 64.0, rgba(cover, a));
         Self::dash_header(pm, cx, ix, iy, "Settings", a, hits);
     }
-
 }
 
 fn draw_battery(pm: &mut Pixmap, x: f32, cy: f32, pct: u32, charging: bool, col: [u8; 3], a: f32) {
     let (w, h) = (17.0, 9.0);
     let top = cy - h / 2.0;
-    stroke_rrect(pm, x + 0.5, top + 0.5, w - 1.0, h - 1.0, 2.0, 1.0, rgba(col, a));
+    stroke_rrect(
+        pm,
+        x + 0.5,
+        top + 0.5,
+        w - 1.0,
+        h - 1.0,
+        2.0,
+        1.0,
+        rgba(col, a),
+    );
     fill_rrect(pm, x + w + 0.5, cy - 2.0, 2.0, 4.0, 1.0, rgba(col, a));
     let fw = ((w - 4.0) * (pct.min(100) as f32 / 100.0)).max(1.0);
     fill_rrect(pm, x + 2.0, top + 2.0, fw, h - 4.0, 1.0, rgba(col, a));
     if charging {
-        line(pm, x + 9.0, top + 1.0, x + 6.0, cy + 0.5, 1.5, rgba([0, 0, 0], a));
-        line(pm, x + 6.0, cy + 0.5, x + 11.0, cy - 0.5, 1.5, rgba([0, 0, 0], a));
-        line(pm, x + 11.0, cy - 0.5, x + 8.0, top + h - 1.0, 1.5, rgba([0, 0, 0], a));
+        line(
+            pm,
+            x + 9.0,
+            top + 1.0,
+            x + 6.0,
+            cy + 0.5,
+            1.5,
+            rgba([0, 0, 0], a),
+        );
+        line(
+            pm,
+            x + 6.0,
+            cy + 0.5,
+            x + 11.0,
+            cy - 0.5,
+            1.5,
+            rgba([0, 0, 0], a),
+        );
+        line(
+            pm,
+            x + 11.0,
+            cy - 0.5,
+            x + 8.0,
+            top + h - 1.0,
+            1.5,
+            rgba([0, 0, 0], a),
+        );
     }
 }
-
 
 // ---------- notification layout helpers ----------
 
@@ -2422,8 +4083,16 @@ fn primary_text(n: &Notif) -> &str {
 
 fn pill_width(cx: &Ctx) -> f32 {
     let Some(n) = cx.latest else { return 180.0 };
-    let app = if n.app.is_empty() { "Notification" } else { n.app.as_str() };
-    let cw = text_width(&cx.fonts.bold, 11.0, app).max(text_width(&cx.fonts.bold, 14.0, primary_text(n)));
+    let app = if n.app.is_empty() {
+        "Notification"
+    } else {
+        n.app.as_str()
+    };
+    let cw = text_width(&cx.fonts.bold, 11.0, app).max(text_width(
+        &cx.fonts.bold,
+        14.0,
+        primary_text(n),
+    ));
     (36.0 + 30.0 + 12.0 + cw).clamp(180.0, 400.0)
 }
 
@@ -2496,15 +4165,51 @@ fn draw_card(pm: &mut Pixmap, cx: &Ctx, n: &Notif, x: f32, y: f32, w: f32, a: f3
     let card = mix_rgb(base, [255, 255, 255], 0.04);
     let tile = mix_rgb(base, [255, 255, 255], 0.08);
     fill_rrect(pm, x, y, w, h, 16.0, rgba(card, a));
-    stroke_rrect(pm, x + 0.5, y + 0.5, w - 1.0, h - 1.0, 16.0, 1.0, rgba([255, 255, 255], 0.12 * a));
+    stroke_rrect(
+        pm,
+        x + 0.5,
+        y + 0.5,
+        w - 1.0,
+        h - 1.0,
+        16.0,
+        1.0,
+        rgba([255, 255, 255], 0.12 * a),
+    );
     // icon tile
     fill_rrect(pm, x + 14.0, y + 14.0, 32.0, 32.0, 8.0, rgba(tile, a));
     bell(pm, x + 30.0, y + 29.0, 1.0, rgba(th.c[15], a));
-    let app = if n.app.is_empty() { "Application" } else { n.app.as_str() };
-    let app = elide(&cx.fonts.bold, 13.0, app, w - 14.0 - 32.0 - 10.0 - 26.0 - 14.0 - 10.0);
-    draw_text(pm, &cx.fonts.bold, 13.0, x + 14.0 + 32.0 + 10.0, y + 30.0, th.c[15], a, &app);
+    let app = if n.app.is_empty() {
+        "Application"
+    } else {
+        n.app.as_str()
+    };
+    let app = elide(
+        &cx.fonts.bold,
+        13.0,
+        app,
+        w - 14.0 - 32.0 - 10.0 - 26.0 - 14.0 - 10.0,
+    );
+    draw_text(
+        pm,
+        &cx.fonts.bold,
+        13.0,
+        x + 14.0 + 32.0 + 10.0,
+        y + 30.0,
+        th.c[15],
+        a,
+        &app,
+    );
     if cx.fonts.fake_bold {
-        draw_text(pm, &cx.fonts.bold, 13.0, x + 14.0 + 32.0 + 10.4, y + 30.0, th.c[15], a, &app);
+        draw_text(
+            pm,
+            &cx.fonts.bold,
+            13.0,
+            x + 14.0 + 32.0 + 10.4,
+            y + 30.0,
+            th.c[15],
+            a,
+            &app,
+        );
     }
     draw_x(pm, x + w - 14.0 - 13.0, y + 30.0, 3.5, rgba(th.c[8], a));
 
@@ -2523,14 +4228,17 @@ fn draw_card(pm: &mut Pixmap, cx: &Ctx, n: &Notif, x: f32, y: f32, w: f32, a: f3
     }
 }
 
-
 // ---------- media helpers ----------
 
 fn music_strings(cx: &Ctx) -> (String, String) {
     match cx.music {
         Some(m) => (
             m.title.clone(),
-            if m.artist.trim().is_empty() { "Unknown Artist".to_string() } else { m.artist.clone() },
+            if m.artist.trim().is_empty() {
+                "Unknown Artist".to_string()
+            } else {
+                m.artist.clone()
+            },
         ),
         None => ("Unknown Track".into(), "Unknown Artist".into()),
     }
@@ -2570,18 +4278,58 @@ fn poly(pm: &mut Pixmap, pts: &[(f32, f32)], color: Color) {
 fn icon(pm: &mut Pixmap, kind: Icon, cx: f32, cy: f32, s: f32, c: Color) {
     let h = s * 0.5;
     match kind {
-        Icon::Play => poly(pm, &[(cx - h * 0.55 + 1.0, cy - h * 0.8), (cx - h * 0.55 + 1.0, cy + h * 0.8), (cx + h * 0.75 + 1.0, cy)], c),
+        Icon::Play => poly(
+            pm,
+            &[
+                (cx - h * 0.55 + 1.0, cy - h * 0.8),
+                (cx - h * 0.55 + 1.0, cy + h * 0.8),
+                (cx + h * 0.75 + 1.0, cy),
+            ],
+            c,
+        ),
         Icon::Pause => {
             fill_rrect(pm, cx - h * 0.6, cy - h * 0.7, h * 0.4, h * 1.4, h * 0.1, c);
             fill_rrect(pm, cx + h * 0.2, cy - h * 0.7, h * 0.4, h * 1.4, h * 0.1, c);
         }
         Icon::Next => {
-            poly(pm, &[(cx - h * 0.6, cy - h * 0.6), (cx - h * 0.6, cy + h * 0.6), (cx + h * 0.35, cy)], c);
-            fill_rrect(pm, cx + h * 0.45, cy - h * 0.6, h * 0.2, h * 1.2, h * 0.05, c);
+            poly(
+                pm,
+                &[
+                    (cx - h * 0.6, cy - h * 0.6),
+                    (cx - h * 0.6, cy + h * 0.6),
+                    (cx + h * 0.35, cy),
+                ],
+                c,
+            );
+            fill_rrect(
+                pm,
+                cx + h * 0.45,
+                cy - h * 0.6,
+                h * 0.2,
+                h * 1.2,
+                h * 0.05,
+                c,
+            );
         }
         Icon::Prev => {
-            poly(pm, &[(cx + h * 0.6, cy - h * 0.6), (cx + h * 0.6, cy + h * 0.6), (cx - h * 0.35, cy)], c);
-            fill_rrect(pm, cx - h * 0.65, cy - h * 0.6, h * 0.2, h * 1.2, h * 0.05, c);
+            poly(
+                pm,
+                &[
+                    (cx + h * 0.6, cy - h * 0.6),
+                    (cx + h * 0.6, cy + h * 0.6),
+                    (cx - h * 0.35, cy),
+                ],
+                c,
+            );
+            fill_rrect(
+                pm,
+                cx - h * 0.65,
+                cy - h * 0.6,
+                h * 0.2,
+                h * 1.2,
+                h * 0.05,
+                c,
+            );
         }
     }
 }
@@ -2589,6 +4337,7 @@ fn icon(pm: &mut Pixmap, kind: Icon, cx: f32, cy: f32, s: f32, c: Color) {
 /// Tide visualizer: 5 bars, 3 px wide with 3 px gaps. Expanded 6..22 px, compact 5..16 px.
 /// While playing the bars follow staggered phase offsets (deterministic, no randomness);
 /// `mix` (0 paused .. 1 playing, animated by the island) blends to the balanced paused pattern.
+/// `band` caps the tallest bar: a row inside a pill uses the pill's inner height.
 #[allow(clippy::too_many_arguments)]
 fn draw_visualizer(
     pm: &mut Pixmap,
@@ -2600,16 +4349,19 @@ fn draw_visualizer(
     a: f32,
     active: [u8; 3],
     idle: [u8; 3],
+    band: f32,
 ) {
     const OMEGA: [f32; 5] = [9.0, 11.5, 8.0, 12.5, 10.0];
     const PHASE: [f32; 5] = [0.0, 1.3, 2.6, 0.7, 1.9];
     const PAUSED: [f32; 5] = [0.35, 0.65, 1.0, 0.65, 0.35];
     let (min, max) = if compact { (5.0, 16.0) } else { (6.0, 22.0) };
+    let max = (max as f32).min((band as f32).max(min as f32));
     let t = phase / 4.0; // seconds
     let mix = mix.clamp(0.0, 1.0);
     let x0 = cx - 13.5;
     for i in 0..5 {
-        let w = 0.7 * (OMEGA[i] * t + PHASE[i]).sin() + 0.3 * (OMEGA[i] * 1.7 * t + PHASE[i] * 2.0).sin();
+        let w = 0.7 * (OMEGA[i] * t + PHASE[i]).sin()
+            + 0.3 * (OMEGA[i] * 1.7 * t + PHASE[i] * 2.0).sin();
         let wave = (0.5 + 0.5 * w).clamp(0.0, 1.0);
         let f = PAUSED[i] + (wave - PAUSED[i]) * mix;
         let h = min + (max - min) * f;
@@ -2618,7 +4370,15 @@ fn draw_visualizer(
             (idle[1] as f32 + (active[1] as f32 - idle[1] as f32) * mix) as u8,
             (idle[2] as f32 + (active[2] as f32 - idle[2] as f32) * mix) as u8,
         ];
-        fill_rrect(pm, x0 + i as f32 * 6.0, cy - h / 2.0, 3.0, h, 1.5, rgba(col, a));
+        fill_rrect(
+            pm,
+            x0 + i as f32 * 6.0,
+            cy - h / 2.0,
+            3.0,
+            h,
+            1.5,
+            rgba(col, a),
+        );
     }
 }
 
@@ -2653,7 +4413,11 @@ fn poly_round(pm: &mut Pixmap, pts: &[(f32, f32)], c: Color) {
         let mut paint = Paint::default();
         paint.set_color(c);
         paint.anti_alias = true;
-        let stroke = Stroke { width: 2.0, line_join: LineJoin::Round, ..Stroke::default() };
+        let stroke = Stroke {
+            width: 2.0,
+            line_join: LineJoin::Round,
+            ..Stroke::default()
+        };
         pm.stroke_path(&p, &paint, &stroke, tf(), None);
     }
 }
@@ -2705,7 +4469,16 @@ thread_local! {
 /// album art with pattern opacity left a bright 1 px outline of the thumbnail
 /// (most visible while the expanded player collapses). Fading the pixmap's own
 /// premultiplied pixels and drawing the pattern at full opacity has no such edge.
-fn draw_art(pm: &mut Pixmap, art: Option<&Pixmap>, x: f32, y: f32, size: f32, radius: f32, a: f32, subtle: [u8; 3]) {
+fn draw_art(
+    pm: &mut Pixmap,
+    art: Option<&Pixmap>,
+    x: f32,
+    y: f32,
+    size: f32,
+    radius: f32,
+    a: f32,
+    subtle: [u8; 3],
+) {
     if let (Some(art), Some(path)) = (art, rrect_path(x, y, size, size, radius)) {
         let s = size / art.width() as f32;
         if a >= 0.999 {
@@ -2725,7 +4498,11 @@ fn draw_art(pm: &mut Pixmap, art: Option<&Pixmap>, x: f32, y: f32, size: f32, ra
                 if k == 0 {
                     return; // fully transparent: drawing it would only hurt (the AA edge bug)
                 }
-                for (dst, src) in faded.data_mut().chunks_exact_mut(4).zip(art.data().chunks_exact(4)) {
+                for (dst, src) in faded
+                    .data_mut()
+                    .chunks_exact_mut(4)
+                    .zip(art.data().chunks_exact(4))
+                {
                     for c in 0..4 {
                         dst[c] = ((src[c] as u32 * k + 127) / 255) as u8;
                     }
@@ -2736,16 +4513,39 @@ fn draw_art(pm: &mut Pixmap, art: Option<&Pixmap>, x: f32, y: f32, size: f32, ra
         }
         return;
     }
-    fill_rrect(pm, x, y, size, size, radius.max(size * 0.2), rgba([255, 255, 255], 0.06 * a));
+    fill_rrect(
+        pm,
+        x,
+        y,
+        size,
+        size,
+        radius.max(size * 0.2),
+        rgba([255, 255, 255], 0.06 * a),
+    );
     // music note
     let (cx, cy) = (x + size / 2.0, y + size / 2.0);
     let u = size / 26.0;
     let col = rgba(subtle, a);
     fill_circle(pm, cx - 2.0 * u, cy + 4.0 * u, 2.6 * u, col);
-    line(pm, cx + 0.2 * u, cy + 3.5 * u, cx + 0.2 * u, cy - 6.0 * u, 1.4 * u, col);
-    line(pm, cx + 0.2 * u, cy - 6.0 * u, cx + 4.0 * u, cy - 3.5 * u, 1.4 * u, col);
+    line(
+        pm,
+        cx + 0.2 * u,
+        cy + 3.5 * u,
+        cx + 0.2 * u,
+        cy - 6.0 * u,
+        1.4 * u,
+        col,
+    );
+    line(
+        pm,
+        cx + 0.2 * u,
+        cy - 6.0 * u,
+        cx + 4.0 * u,
+        cy - 3.5 * u,
+        1.4 * u,
+        col,
+    );
 }
-
 
 // ---------- OSD / power / launcher icon helpers ----------
 
@@ -2766,14 +4566,28 @@ fn arc_stroke(pm: &mut Pixmap, cx: f32, cy: f32, r: f32, a0: f32, a1: f32, w: f3
         let mut paint = Paint::default();
         paint.set_color(color);
         paint.anti_alias = true;
-        let stroke = Stroke { width: w, line_cap: LineCap::Round, line_join: LineJoin::Round, ..Stroke::default() };
+        let stroke = Stroke {
+            width: w,
+            line_cap: LineCap::Round,
+            line_join: LineJoin::Round,
+            ..Stroke::default()
+        };
         pm.stroke_path(&p, &paint, &stroke, tf(), None);
     }
 }
 
 fn draw_speaker(pm: &mut Pixmap, cx: f32, cy: f32, level: f32, muted: bool, c: Color) {
     fill_rrect(pm, cx - 9.0, cy - 3.0, 5.0, 6.0, 1.0, c);
-    poly(pm, &[(cx - 4.5, cy - 3.0), (cx + 1.0, cy - 8.0), (cx + 1.0, cy + 8.0), (cx - 4.5, cy + 3.0)], c);
+    poly(
+        pm,
+        &[
+            (cx - 4.5, cy - 3.0),
+            (cx + 1.0, cy - 8.0),
+            (cx + 1.0, cy + 8.0),
+            (cx - 4.5, cy + 3.0),
+        ],
+        c,
+    );
     if muted || level <= 0.0 {
         line(pm, cx + 4.0, cy - 4.0, cx + 10.0, cy + 4.0, 1.8, c);
         line(pm, cx + 4.0, cy + 4.0, cx + 10.0, cy - 4.0, 1.8, c);
@@ -2790,7 +4604,15 @@ fn draw_sun(pm: &mut Pixmap, cx: f32, cy: f32, level: f32, c: Color) {
     let (r0, r1) = if level < 0.5 { (6.0, 8.0) } else { (6.0, 9.5) };
     for i in 0..8 {
         let (sn, cs) = (i as f32 * 45.0_f32).to_radians().sin_cos();
-        line(pm, cx + r0 * cs, cy + r0 * sn, cx + r1 * cs, cy + r1 * sn, 1.6, c);
+        line(
+            pm,
+            cx + r0 * cs,
+            cy + r0 * sn,
+            cx + r1 * cs,
+            cy + r1 * sn,
+            1.6,
+            c,
+        );
     }
 }
 
@@ -2809,8 +4631,24 @@ fn power_icon(pm: &mut Pixmap, which: usize, x: f32, cy: f32, s: f32, c: Color, 
         0 => {
             fill_rrect(pm, x - 6.0 * s, cy - 1.0 * s, 12.0 * s, 9.0 * s, 2.0 * s, c);
             arc_stroke(pm, x, cy - 3.5 * s, 3.5 * s, 180.0, 360.0, 1.8 * s, c);
-            line(pm, x - 3.5 * s, cy - 3.5 * s, x - 3.5 * s, cy - 0.5 * s, 1.8 * s, c);
-            line(pm, x + 3.5 * s, cy - 3.5 * s, x + 3.5 * s, cy - 0.5 * s, 1.8 * s, c);
+            line(
+                pm,
+                x - 3.5 * s,
+                cy - 3.5 * s,
+                x - 3.5 * s,
+                cy - 0.5 * s,
+                1.8 * s,
+                c,
+            );
+            line(
+                pm,
+                x + 3.5 * s,
+                cy - 3.5 * s,
+                x + 3.5 * s,
+                cy - 0.5 * s,
+                1.8 * s,
+                c,
+            );
         }
         1 => {
             fill_circle(pm, x, cy, 7.5 * s, c);
@@ -2821,7 +4659,15 @@ fn power_icon(pm: &mut Pixmap, which: usize, x: f32, cy: f32, s: f32, c: Color, 
             // arrow head at the start of the arc (top right)
             let (sn, cs) = (-50.0_f32).to_radians().sin_cos();
             let (ax, ay) = (x + 7.0 * s * cs, cy + 7.0 * s * sn);
-            poly(pm, &[(ax - 1.0 * s, ay - 5.0 * s), (ax + 5.0 * s, ay - 1.5 * s), (ax - 2.0 * s, ay + 2.0 * s)], c);
+            poly(
+                pm,
+                &[
+                    (ax - 1.0 * s, ay - 5.0 * s),
+                    (ax + 5.0 * s, ay - 1.5 * s),
+                    (ax - 2.0 * s, ay + 2.0 * s),
+                ],
+                c,
+            );
         }
         _ => {
             arc_stroke(pm, x, cy + 1.0 * s, 7.0 * s, -60.0, 240.0, 2.0 * s, c);
@@ -2829,7 +4675,6 @@ fn power_icon(pm: &mut Pixmap, which: usize, x: f32, cy: f32, s: f32, c: Color, 
         }
     }
 }
-
 
 // ---------- timer helpers ----------
 
@@ -2844,18 +4689,39 @@ fn draw_timer_bubble(pm: &mut Pixmap, cx: &Ctx, x: f32, y: f32) {
     let t = cx.timer;
     let (mx, my) = (x + 16.0, y + 16.0);
     fill_circle(pm, mx, my, 16.0, rgba(th.c[0], 1.0));
-    stroke_rrect(pm, x + 0.5, y + 0.5, 31.0, 31.0, 15.5, 1.0, rgba([255, 255, 255], 0.08));
+    stroke_rrect(
+        pm,
+        x + 0.5,
+        y + 0.5,
+        31.0,
+        31.0,
+        15.5,
+        1.0,
+        rgba([255, 255, 255], 0.08),
+    );
     let r = 13.0 - 1.25;
     arc_stroke(pm, mx, my, r, 0.0, 360.0, 2.5, rgba([255, 255, 255], 0.12));
-    let prog = if t.total > 0 { (cx.timer_rem as f32 / t.total as f32).clamp(0.0, 1.0) } else { 0.0 };
+    let prog = if t.total > 0 {
+        (cx.timer_rem as f32 / t.total as f32).clamp(0.0, 1.0)
+    } else {
+        0.0
+    };
     if prog > 0.0 {
         let col = if t.running { th.c[3] } else { th.c[8] };
-        arc_stroke(pm, mx, my, r, -90.0, -90.0 + 360.0 * prog, 2.5, rgba(col, 1.0));
+        arc_stroke(
+            pm,
+            mx,
+            my,
+            r,
+            -90.0,
+            -90.0 + 360.0 * prog,
+            2.5,
+            rgba(col, 1.0),
+        );
     }
     let fr = r * 0.42;
     clock_icon(pm, mx, my, fr, rgba(th.c[15], 1.0));
 }
-
 
 // ---------- dashboard helpers ----------
 
@@ -2873,7 +4739,16 @@ fn wifi_icon(pm: &mut Pixmap, cx: f32, cy: f32, s: f32, c: Color) {
     let oy = cy + s * 0.32;
     fill_circle(pm, cx, oy, (s * 0.07).max(1.2), c);
     for k in 1..=3 {
-        arc_stroke(pm, cx, oy, s * 0.22 * k as f32, -135.0, -45.0, (s * 0.1).max(1.4), c);
+        arc_stroke(
+            pm,
+            cx,
+            oy,
+            s * 0.22 * k as f32,
+            -135.0,
+            -45.0,
+            (s * 0.1).max(1.4),
+            c,
+        );
     }
 }
 
@@ -2888,7 +4763,15 @@ fn bt_icon(pm: &mut Pixmap, cx: f32, cy: f32, h: f32, c: Color) {
         (cx - w, cy + hh * 0.5),
     ];
     for i in 0..pts.len() - 1 {
-        line(pm, pts[i].0, pts[i].1, pts[i + 1].0, pts[i + 1].1, (h * 0.1).max(1.4), c);
+        line(
+            pm,
+            pts[i].0,
+            pts[i].1,
+            pts[i + 1].0,
+            pts[i + 1].1,
+            (h * 0.1).max(1.4),
+            c,
+        );
     }
 }
 
@@ -2913,7 +4796,17 @@ fn mix_rgb(a: [u8; 3], b: [u8; 3], t: f32) -> [u8; 3] {
     [f(a[0], b[0]), f(a[1], b[1]), f(a[2], b[2])]
 }
 
-fn slider(pm: &mut Pixmap, cx: &Ctx, x: f32, y: f32, w: f32, value: f32, kind: u8, a: f32, hits: &mut Vec<Hit>) {
+fn slider(
+    pm: &mut Pixmap,
+    cx: &Ctx,
+    x: f32,
+    y: f32,
+    w: f32,
+    value: f32,
+    kind: u8,
+    a: f32,
+    hits: &mut Vec<Hit>,
+) {
     let th = cx.theme;
     fill_rrect(pm, x, y, w, 68.0, 18.0, rgba([255, 255, 255], 0.08 * a));
     let (tx, ty, tw, tH) = (x + 4.0, y + 4.0, w - 8.0, 60.0);
@@ -2925,7 +4818,13 @@ fn slider(pm: &mut Pixmap, cx: &Ctx, x: f32, y: f32, w: f32, value: f32, kind: u
     } else {
         draw_speaker(pm, tx + 30.0, ty + 30.0, value, cx.muted, ic);
     }
-    hits.push(Hit { x, y, w, h: 68.0, act: Act::Slider(kind) });
+    hits.push(Hit {
+        x,
+        y,
+        w,
+        h: 68.0,
+        act: Act::Slider(kind),
+    });
 }
 
 #[cfg(test)]
@@ -3041,7 +4940,10 @@ mod tests {
         isl.target_cache = Some((140.0, 40.0, 20.0));
         let n = timeinfo::now();
         isl.set_state(St::Dashboard, &n);
-        assert!(isl.target_cache.is_none(), "a new state must re-measure its destination");
+        assert!(
+            isl.target_cache.is_none(),
+            "a new state must re-measure its destination"
+        );
     }
 
     #[test]
@@ -3052,7 +4954,10 @@ mod tests {
         let mut isl = Island::new();
         assert!(!isl.animating());
         isl.remeasure = true;
-        assert!(isl.animating(), "the settle frame must re-measure the destination");
+        assert!(
+            isl.animating(),
+            "the settle frame must re-measure the destination"
+        );
         // a model change mid-morph drops the cached destination and re-measures immediately
         isl.target_cache = Some((420.0, 280.0, 28.0));
         isl.invalidate_target();
@@ -3216,8 +5121,15 @@ mod tests {
         let mut drew = 0;
         let mut heights = Vec::new();
         // 4 px is the smallest the island gets; 44 px is its settled pill height
-        for ih in [4.0, 6.0, 10.0, 13.0, 16.0, 19.0, 20.0, 24.0, 30.0, 36.0, 40.0, 44.0] {
-            for iw in [VIS_PILL_W, VIS_PILL_W + 10.0, VIS_PILL_W + 60.0, VIS_PILL_W + 180.0] {
+        for ih in [
+            4.0, 6.0, 10.0, 13.0, 16.0, 19.0, 20.0, 24.0, 30.0, 36.0, 40.0, 44.0,
+        ] {
+            for iw in [
+                VIS_PILL_W,
+                VIS_PILL_W + 10.0,
+                VIS_PILL_W + 60.0,
+                VIS_PILL_W + 180.0,
+            ] {
                 let band = ih - 16.0;
                 // same gate as the draw code
                 if band < 4.0 || VIS_PAD + bar_span > iw {
@@ -3236,7 +5148,8 @@ mod tests {
                     heights.push(bhh);
                 }
                 // the last bar's right edge stays inside the pill
-                let right = VIS_PAD + (crate::vis::BARS - 1) as f32 * (VIS_BAR_W + VIS_BAR_GAP) + VIS_BAR_W;
+                let right =
+                    VIS_PAD + (crate::vis::BARS - 1) as f32 * (VIS_BAR_W + VIS_BAR_GAP) + VIS_BAR_W;
                 assert!(right <= iw, "w={iw}: bars run {right} px wide");
             }
         }
@@ -3369,17 +5282,34 @@ mod tests {
             .expect("seekable track must expose the timeline hit");
         assert!(bar.w > 20.0 && bar.h >= 20.0, "{bar:?}");
         // the hit sits inside the island so the press can reach it at all
-        assert!(bar.x >= ix && bar.x + bar.w <= ix + iw, "hit {bar:?} outside the island");
-        assert!(bar.y >= iy && bar.y + bar.h <= iy + ih, "hit {bar:?} outside the island");
+        assert!(
+            bar.x >= ix && bar.x + bar.w <= ix + iw,
+            "hit {bar:?} outside the island"
+        );
+        assert!(
+            bar.y >= iy && bar.y + bar.h <= iy + ih,
+            "hit {bar:?} outside the island"
+        );
 
         // scrubbing draws the fill at the finger and the handle on it, never past the bar's ends
         for frac in [0.0f32, 0.005, 0.25, 0.5, 0.75, 0.995, 1.0] {
             let hits = isl.render(&mut pm, &fx.ctx(60.0, Some(frac)));
-            let again = hits.iter().find(|h| h.act == Act::SeekBar).copied().unwrap();
-            assert_eq!((again.x, again.w), (bar.x, bar.w), "bar moved while scrubbing to {frac}");
+            let again = hits
+                .iter()
+                .find(|h| h.act == Act::SeekBar)
+                .copied()
+                .unwrap();
+            assert_eq!(
+                (again.x, again.w),
+                (bar.x, bar.w),
+                "bar moved while scrubbing to {frac}"
+            );
             // the 12 px handle straddles the fill end; both stay inside the island's content box
             let hx = bar.x + bar.w * frac;
-            assert!(hx - 6.0 >= ix && hx + 6.0 <= ix + iw, "handle leaves the island at {frac}");
+            assert!(
+                hx - 6.0 >= ix && hx + 6.0 <= ix + iw,
+                "handle leaves the island at {frac}"
+            );
         }
 
         // a track that cannot be seeked exposes no hit at all
@@ -3399,7 +5329,16 @@ mod tests {
             px.copy_from_slice(&[255, 0, 255, 255]);
         }
         let mut pm = Pixmap::new(120, 120).unwrap();
-        draw_art(&mut pm, Some(&art), 20.0, 20.0, 60.0, 10.0, 0.05, [255, 255, 255]);
+        draw_art(
+            &mut pm,
+            Some(&art),
+            20.0,
+            20.0,
+            60.0,
+            10.0,
+            0.05,
+            [255, 255, 255],
+        );
         let max = pm.data().chunks_exact(4).map(|p| p[0]).max().unwrap_or(0);
         assert!(max <= 16, "faded art still has an opaque edge: {max}");
     }
@@ -3424,7 +5363,10 @@ mod tests {
         for y in zone..SURF_H {
             for x in 0..SURF_W {
                 let i = ((y * SURF_W + x) * 4 + 3) as usize;
-                assert_eq!(data[i], 0, "resting notch paints at ({x}, {y}) below the {zone} px zone");
+                assert_eq!(
+                    data[i], 0,
+                    "resting notch paints at ({x}, {y}) below the {zone} px zone"
+                );
             }
         }
         let mid = (((zone / 4) * SURF_W + SURF_W / 2) * 4 + 3) as usize;
@@ -3457,20 +5399,140 @@ mod tests {
                 isl.agent_appear.jump(1.0);
                 let hits = isl.render(&mut pm, &f.ctx());
                 // the ring is a hit on the panel's right corner, and the panel is a dashboard hit
-                let ring = hits.iter().find(|h| h.act == Act::AgentBubble).expect("ring hit");
+                let ring = hits
+                    .iter()
+                    .find(|h| h.act == Act::AgentBubble)
+                    .expect("ring hit");
                 let (ax, ay, aw, _) = isl.rect();
                 let tw = ui::width(&f.fonts, &ui::CLOCK, s);
                 let left = ax + aw / 2.0 - tw / 2.0;
                 let right = ax + aw / 2.0 + tw / 2.0;
                 let rx = ring.x;
-                assert!(rx - right >= 6.0 - 1e-3, "{s}: clock ends {right}, ring starts {rx}");
+                assert!(
+                    rx - right >= 6.0 - 1e-3,
+                    "{s}: clock ends {right}, ring starts {rx}"
+                );
                 assert!(ring.y >= ay, "{s}: ring leaves the panel");
-                assert!(ring.y + ring.h <= ay + 40.0, "{s}: ring taller than the notch");
-                assert!(left >= ax + 10.0, "{s}: clock starts {left} inside the {ax} edge");
+                assert!(
+                    ring.y + ring.h <= ay + 40.0,
+                    "{s}: ring taller than the notch"
+                );
+                assert!(
+                    left >= ax + 10.0,
+                    "{s}: clock starts {left} inside the {ax} edge"
+                );
             }
         }
         crate::timeinfo::set_24h(false);
     }
 
-}
+    /// The lyrics pill: the line starts after the 24 px artwork and never runs under the bars, in
+    /// both presets (the reported bug was the text drawn on top of the album art).
+    #[test]
+    fn the_lyric_line_starts_after_the_artwork() {
+        let _g = crate::gfx::lock_render();
+        for preset in [
+            crate::appearance::Appearance::Classic,
+            crate::appearance::Appearance::Notch,
+        ] {
+            let fx = Fx::new(preset);
+            let mut isl = Island::new();
+            let text = "and we'll keep on fighting till the end";
+            let mut lyr = crate::lyrics::Lyrics::new();
+            lyr.has = true;
+            lyr.line = text.into();
+            let ctx = Ctx {
+                lyrics: &lyr,
+                ..fx.ctx()
+            };
+            isl.sel = Sel::Lyrics;
+            isl.has_track = true;
+            isl.has_lyrics = true;
+            isl.set_state(St::Lyrics, &ctx.now);
+            for _ in 0..3 {
+                isl.retarget(&ctx);
+                isl.step(1.0 / 60.0);
+            }
+            let (w, h, r) = isl.target_cache.unwrap();
+            isl.w.jump(w);
+            isl.h.jump(h);
+            isl.r.jump(r);
+            isl.trans = MORPH;
+            isl.lyr_cur = text.into();
+            isl.lyr_y.jump(1.0);
+            isl.lyr_a.jump(1.0);
+            // the text starts `art + gap` right of the pill's left edge, whatever the row width
+            let sx = 14.0 + 24.0 + 16.0;
+            let final_iw = crate::appearance::content_width(preset, w);
+            let room = final_iw - sx - (16.0 + 32.0 + 14.0);
+            let drawn = ui::elide_to(&fx.fonts, &ui::LYRIC, text, room);
+            // a centred line would start under the art: `sx + width` must still fit the room
+            assert!(
+                ui::width(&fx.fonts, &ui::LYRIC, &drawn) <= room + 0.5,
+                "{preset:?}: {drawn:?}"
+            );
+            assert!(
+                sx + ui::width(&fx.fonts, &ui::LYRIC, &drawn)
+                    <= final_iw - (16.0 + 32.0 + 14.0) + 0.5
+            );
+        }
+    }
 
+    /// The visualizer pill: the Notch pads an expanded panel, and the pill is exactly as tall as
+    /// its own layout, so a padded content box squeezed the bars to a zero-height band and the
+    /// pill came out empty. The bars are drawn across the pill itself, whatever the preset.
+    #[test]
+    fn the_visualizer_bars_are_drawn_in_both_presets() {
+        let _g = crate::gfx::lock_render();
+        for preset in [
+            crate::appearance::Appearance::Classic,
+            crate::appearance::Appearance::Notch,
+        ] {
+            let fx = Fx::new(preset);
+            let mut vis = crate::vis::Vis::new();
+            vis.bars = [crate::vis::MAX; crate::vis::BARS];
+            let ctx = Ctx {
+                vis: &vis,
+                ..fx.ctx()
+            };
+            let mut isl = Island::new();
+            isl.sel = Sel::Visualizer;
+            isl.has_track = true;
+            isl.set_state(St::Visualizer, &ctx.now);
+            for _ in 0..3 {
+                isl.retarget(&ctx);
+                isl.step(1.0 / 60.0);
+            }
+            let (w, h, r) = isl.target_cache.unwrap();
+            isl.w.jump(w);
+            isl.h.jump(h);
+            isl.r.jump(r);
+            isl.trans = MORPH;
+            isl.vis_mix.jump(1.0);
+            let mut pm = Pixmap::new(SURF_W, SURF_H).unwrap();
+            isl.render(&mut pm, &ctx);
+            // the pill is centred; count rows inside it that carry bar colour (lighter than the
+            // near-black panel) and keep clear of the status ring in the top-right corner
+            let (px, py, pw, _ph) = crate::appearance::to_screen_rect(
+                preset,
+                ((SURF_W as f32 - w) / 2.0, 0.0, w, h),
+                SURF_W as f32,
+            );
+            let gs = gscale();
+            let mut rows = std::collections::BTreeSet::new();
+            for y in 0..((py + 40.0) * gs) as i32 {
+                for x in ((px + 20.0) * gs) as i32..((px + pw - 40.0) * gs) as i32 {
+                    let p = pm.pixel(x as u32, y as u32).unwrap();
+                    if p.alpha() > 0 && p.red() as u32 + p.green() as u32 + p.blue() as u32 > 60 {
+                        rows.insert(y);
+                    }
+                }
+            }
+            assert!(
+                rows.len() > 6,
+                "{preset:?}: the pill drew {} bright rows",
+                rows.len()
+            );
+        }
+    }
+}
