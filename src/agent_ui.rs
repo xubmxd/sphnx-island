@@ -110,26 +110,57 @@ pub fn draw_bubble(pm: &mut Pixmap, cx: &Ctx, x: f32, y: f32, t: f32, hits: &mut
     let (mx, my) = (x + BUBBLE / 2.0, y + BUBBLE / 2.0);
     set_local_transform(0.5 + 0.5 * a, mx, my, 0.0);
     fill_circle(pm, mx, my, 16.0, rgba(th.c[0], a));
-
-    let col = status_color(m.status, th);
-    arc(pm, mx, my, 15.0, 0.0, 360.0, 1.0, rgba([255, 255, 255], 0.08 * a));
-    if m.status.busy() {
-        // rotating accent arc while the agent works
-        let start = (cx.vis_phase * 220.0) % 360.0;
-        arc(pm, mx, my, 15.0, start, 250.0, 2.5, rgba(col, a));
-    } else {
-        arc(pm, mx, my, 15.0, 0.0, 360.0, 2.5, rgba(col, a * 0.85));
-    }
-
+    draw_ring(pm, cx, mx, my, 15.0, 2.5, a);
     sparkle(pm, mx, my, 7.5, rgba(th.c[15], a));
-
     if m.approval.is_some() || (m.unread && !m.status.busy()) {
         fill_circle(pm, x + BUBBLE - 4.0, y + 4.0, 4.5, rgba(th.c[0], a));
-        fill_circle(pm, x + BUBBLE - 4.0, y + 4.0, 3.5, rgba(if m.approval.is_some() { th.c[1] } else { th.c[6] }, a));
     }
+    draw_badge(pm, cx, x + BUBBLE - 4.0, y + 4.0, a);
     reset_local_transform();
     if t > 0.2 {
         hits.push(Hit { x, y, w: BUBBLE, h: BUBBLE, act: Act::AgentBubble });
+    }
+}
+
+/// The status indicator resting in the notch's corner: a `size` wide ring on the panel's own
+/// surface (the notch is already black, so there is no extra disc), plus the shared badge. Sized
+/// by its box instead of the 32 px bubble, which is too large for the half-height notch.
+pub fn draw_status(pm: &mut Pixmap, cx: &Ctx, x: f32, y: f32, size: f32, t: f32, hits: &mut Vec<Hit>) {
+    let th = cx.theme;
+    let a = t.clamp(0.0, 1.0);
+    let k = size / BUBBLE;
+    let (mx, my) = (x + size / 2.0, y + size / 2.0);
+    set_local_transform(0.5 + 0.5 * a, mx, my, 0.0);
+    draw_ring(pm, cx, mx, my, 15.0 * k, (2.5f32 * k).max(1.0), a);
+    sparkle(pm, mx, my, 7.5 * k, rgba(th.c[15], a));
+    draw_badge(pm, cx, x + size - 4.0 * k, y + 4.0 * k, a);
+    reset_local_transform();
+    if t > 0.2 {
+        hits.push(Hit { x, y, w: size, h: size, act: Act::AgentBubble });
+    }
+}
+
+/// Status ring around `(mx, my)`: neutral track, accent (or rotating arc while busy) progress.
+fn draw_ring(pm: &mut Pixmap, cx: &Ctx, mx: f32, my: f32, r: f32, lw: f32, a: f32) {
+    let th = cx.theme;
+    let m = cx.agent;
+    let col = status_color(m.status, th);
+    arc(pm, mx, my, r, 0.0, 360.0, lw * 0.4, rgba([255, 255, 255], 0.08 * a));
+    if m.status.busy() {
+        // rotating accent arc while the agent works
+        let start = (cx.vis_phase * 220.0) % 360.0;
+        arc(pm, mx, my, r, start, 250.0, lw, rgba(col, a));
+    } else {
+        arc(pm, mx, my, r, 0.0, 360.0, lw, rgba(col, a * 0.85));
+    }
+}
+
+/// Unread / approval dot.
+fn draw_badge(pm: &mut Pixmap, cx: &Ctx, x: f32, y: f32, a: f32) {
+    let th = cx.theme;
+    let m = cx.agent;
+    if m.approval.is_some() || (m.unread && !m.status.busy()) {
+        fill_circle(pm, x, y, 3.5, rgba(if m.approval.is_some() { th.c[1] } else { th.c[6] }, a));
     }
 }
 

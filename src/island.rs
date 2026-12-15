@@ -6,6 +6,8 @@
 //! content fades/scales between 0.45 and 1.0 about the island center.
 
 use crate::gfx::*;
+use crate::agent_ui;
+use crate::appearance;
 use crate::apps::{Launcher, MAX_VISIBLE};
 use crate::dash::{DView, Dash, Flow};
 use crate::cal::CalModel;
@@ -128,6 +130,7 @@ pub enum Act {
     DashBack,
     DashSettings,
     SetToggle(u8),
+    SetChoice(u8),
     SetText(u8),
     DashWifi,
     DashBt,
@@ -327,6 +330,8 @@ pub struct Island {
     pub agent_follow: bool,
     pub agent_bubble: Option<(f32, f32, f32, f32)>,
     pub timer_bubble: Option<(f32, f32, f32, f32)>,
+    /// Current frame draws the status bubble inside the resting notch instead of outside it.
+    embed_agent: bool,
     pub agent_input_rect: Option<(f32, f32, f32, f32)>,
     pub agent_transcript_rect: Option<(f32, f32, f32, f32)>,
     mask: Mask,
@@ -371,7 +376,8 @@ fn z_rank(st: St) -> u8 {
 }
 
 /// QML uses `transformOrigin: Item.Center`, except omni-expanded which unfolds
-/// from the island's top edge.
+/// from the island's top edge. `h` is the *content* height (logical), so scaling content about
+/// its centre keeps it on the panel.
 fn content_origin_y(st: St, h: f32) -> f32 {
     match st {
         St::OmniExpanded => 0.0,
@@ -452,6 +458,7 @@ impl Island {
             agent_follow: true,
             agent_bubble: None,
             timer_bubble: None,
+            embed_agent: false,
             agent_input_rect: None,
             agent_transcript_rect: None,
             tray_bar: None,
@@ -705,8 +712,40 @@ impl Island {
         (dots + 14.0 + ui::width(cx.fonts, &ui::WORKSPACE, &label) + 40.0).max(260.0)
     }
 
+    /// Destination of the active state, measured from its Classic geometry and then shaped by
+    /// the appearance preset (the Notch hosts Classic's geometry in a black panel).
     fn targets(&self, cx: &Ctx) -> (f32, f32, f32) {
-        match self.state {
+        let (w, h, r) = self.base_targets(cx);
+        crate::appearance::metrics(cx.cfg.appearance, w, h, r, appearance::own_surface(self.state))
+    }
+
+    /// Content rect for `st` inside the animating panel rect: Classic lays content out at
+    /// anchors.fill, the Notch insets an expanded panel by one padding on every side.
+    fn state_content_rect(&self, cx: &Ctx, st: St, ax: f32, ay: f32, aw: f32, ah: f32) -> (f32, f32, f32, f32) {
+        let preset = cx.cfg.appearance;
+        let expanded = self.panel_targets(cx, st).1 > appearance::NOTCH_H + 1e-3;
+        appearance::content_rect(preset, ax, ay, aw, ah, expanded)
+    }
+
+    /// Destination `(w, h, r)` of `st`, from the cached one when it is the current state.
+    fn panel_targets(&self, cx: &Ctx, st: St) -> (f32, f32, f32) {
+        if st == self.state {
+            if let Some(t) = self.target_cache {
+                return t;
+            }
+            return self.targets(cx);
+        }
+        let (w, h, r) = self.base_targets_of(cx, st);
+        appearance::metrics(cx.cfg.appearance, w, h, r, appearance::own_surface(st))
+    }
+
+    fn base_targets(&self, cx: &Ctx) -> (f32, f32, f32) {
+        self.base_targets_of(cx, self.state)
+    }
+
+    /// Classic geometry of `st`: the island this state has without an appearance preset.
+    fn base_targets_of(&self, cx: &Ctx, st: St) -> (f32, f32, f32) {
+        match st {
             St::Idle => (140.0, 40.0, 20.0),
             St::Omni => (Self::omni_parts(cx).4, 40.0, 20.0),
             // Tide expanded player: 410 x 165, radius 32
@@ -980,6 +1019,15 @@ impl Island {
         }
     }
 
+    /// Bottom edge of the tray bar in logical layout coordinates (the screen projection is
+    /// applied by the caller, which needs it in screen rows for the damage band).
+    pub fn tray_bottom_rect(&self) -> (f32, f32, f32, f32) {
+        match self.tray_bar {
+            Some((x, _, w, _)) => (x, 0.0, w, self.tray_bottom),
+            None => (0.0, 0.0, 0.0, 0.0),
+        }
+    }
+
     pub fn cal_ym(&self) -> (i32, u32) {
         (self.cal_year, self.cal_mon)
     }
@@ -1067,55 +1115,86 @@ impl Island {
 
     pub fn render(&mut self, pm: &mut Pixmap, cx: &Ctx) -> Vec<Hit> {
         let (ax, ay, aw, ah) = self.rect();
-        // QML content is `anchors.fill: parent`: it is laid out in the
-        // *animating* island and scales about that island's center.
-        let (x, y, w, h) = (ax, ay, aw, ah);
+        // Content is laid out in the *animating* panel rect and scales about that content rect's
+        // centre, so positions follow the morph.
         let r = self.r.value();
         let th = cx.theme;
+        // The appearance projection (Notch: 1:1 about the top centre) is one scene transform:
+        // layout keeps its logical coordinates and the renderer draws the panel, its content,
+        // bubbles and tray through it.
+        let preset = cx.cfg.appearance;
+        set_scene_scale(crate::appearance::scale(preset), SURF_W as f32 / 2.0, 0.0);
 
-        // QML: the island is transparent in calendar mode (the cards draw their own surfaces)
-        if self.state != St::OmniCalendar {
-            fill_rrect(pm, ax, ay, aw, ah, r, rgba(th.c[0], 1.0));
-            stroke_rrect(pm, ax + 0.5, ay + 0.5, aw - 1.0, ah - 1.0, r, 1.0, rgba([255, 255, 255], 0.08));
+        // QML: the island is transparent in calendar mode (the cards draw their own surfaces).
+        // The Notch keeps its shared black panel in every state, including the calendar.
+        if self.state != St::OmniCalendar || preset == crate::appearance::Appearance::Notch {
+            crate::appearance::draw_surface(preset, pm, ax, ay, aw, ah, r, th.c[0]);
         }
 
-        let out_first = z_rank(self.prev_state) < z_rank(self.state);
-        let mut hits = self.draw_content_pair(pm, cx, x, y, w, h, out_first);
+        // The Notch's resting state embeds the status indicator in its corner and clips it to the
+        // panel; an expanded panel gets the full bubble just inside its top-right, after the mask.
+        // Classic keeps the indicator floating outside the island.
+        self.embed_agent = preset == crate::appearance::Appearance::Notch && self.state == St::Idle;
+        self.agent_bubble = None;
+        self.timer_bubble = None;
 
-        // clip everything to the island shape
+        let out_first = z_rank(self.prev_state) < z_rank(self.state);
+        let mut hits = self.draw_content_pair(pm, cx, ax, ay, aw, ah, out_first);
+
+        // clip everything to the island shape (the notch panel is top-attached with rounded
+        // bottom corners only)
         self.mask.clear();
-        if let Some(p) = rrect_path(ax, ay, aw, ah, r) {
+        if let Some(p) = crate::appearance::clip_path(preset, ax, ay, aw, ah, r) {
             self.mask.fill_path(&p, FillRule::Winding, true, tf());
         }
         // only the island's bbox needs the mask multiply: nothing is drawn outside it before
-        // this point (the bubbles and tray are drawn after, unclipped). Both helpers work in
-        // pixmap (device) pixels, so the logical rect goes through gscale().
+        // this point (the bubbles and tray are drawn after, unclipped). The mask is rendered
+        // through the same projection as the tint, and both helpers work in pixmap (device)
+        // pixels, so the projected rect goes through gscale().
+        let (sx, sy, sw, sh) = crate::appearance::to_screen_rect(preset, (ax, ay, aw, ah), SURF_W as f32);
         let gs = gscale();
-        apply_mask_rect(pm, &self.mask, ax * gs, ay * gs, (ax + aw) * gs, (ay + ah) * gs);
+        apply_mask_rect(pm, &self.mask, sx * gs, sy * gs, (sx + sw) * gs, (sy + sh) * gs);
         // the mask used to cover the whole surface and wipe anything drawn outside the island
         // (an outgoing tall panel keeps drawing at its own y offsets while the pill collapses)
-        clear_outside_rect(pm, ax * gs, ay * gs, (ax + aw) * gs, (ay + ah) * gs);
+        clear_outside_rect(pm, sx * gs, sy * gs, (sx + sw) * gs, (sy + sh) * gs);
 
-        // agent bubble: right edge of the island, outside the clip (never scaled)
-        self.agent_bubble = None;
-        self.timer_bubble = None;
+        // agent bubble: the Notch embeds it just inside an expanded panel's top-right corner;
+        // Classic keeps it floating at the right edge, outside the clip.
+        let in_notch = preset == crate::appearance::Appearance::Notch;
         let appear = self.agent_appear.value();
-        if appear > 0.002 {
-            let (bx, by) = (ax + aw + crate::agent_ui::BUBBLE_GAP, ay + ah / 2.0 - 16.0);
+        if !self.embed_agent && appear > 0.002 {
+            let (bx, by) = if in_notch {
+                crate::appearance::star_pos(ax, ay, aw, ah)
+            } else {
+                (ax + aw + crate::agent_ui::BUBBLE_GAP, ay + ah / 2.0 - 16.0)
+            };
             crate::agent_ui::draw_bubble(pm, cx, bx, by, appear, &mut hits);
-            self.agent_bubble = Some((bx, by, 32.0, 32.0));
+            self.agent_bubble = Some((bx, by, agent_ui::BUBBLE, agent_ui::BUBBLE));
         }
 
-        // timer bubble: floats at the island's right edge, outside the clip. When the agent
-        // bubble is visible the timer shifts 40 px further right so they never overlap.
+        // timer bubble: in the Notch it shares the expanded panel's right edge with the status
+        // bubble; Classic floats it at the island's right edge, outside the clip, shifting 40 px
+        // when the external agent bubble is visible so the two never overlap.
         if cx.timer.has_session()
             && !matches!(self.state, St::TimerSetup | St::TimerCompact | St::TimerExpanded)
         {
-            let shift = if self.agent_bubble.is_some() { 40.0 } else { 0.0 };
-            let (bx, by) = (ax + aw + 10.0 + shift, ay + ah / 2.0 - 16.0);
+            let (bx, by) = if in_notch {
+                let (sx, sy) = crate::appearance::star_pos(ax, ay, aw, ah);
+                let star_visible = self.agent_bubble.is_some();
+                (if star_visible { sx - 8.0 - agent_ui::BUBBLE } else { sx }, sy)
+            } else {
+                let shift = if self.agent_bubble.is_some() { 40.0 } else { 0.0 };
+                (ax + aw + 10.0 + shift, ay + ah / 2.0 - 16.0)
+            };
             draw_timer_bubble(pm, cx, bx, by);
-            self.timer_bubble = Some((bx, by, 32.0, 32.0));
-            hits.push(Hit { x: bx, y: by, w: 32.0, h: 32.0, act: Act::TimerExpand });
+            self.timer_bubble = Some((bx, by, agent_ui::BUBBLE, agent_ui::BUBBLE));
+            let hit = Hit { x: bx, y: by, w: agent_ui::BUBBLE, h: agent_ui::BUBBLE, act: Act::TimerExpand };
+            if in_notch {
+                // It is drawn in the panel's content area; let its click win over a panel-wide hit.
+                hits.insert(0, hit);
+            } else {
+                hits.push(hit);
+            }
         }
 
         // system tray: bubbles pinned to the island's left edge (follows the animating island)
@@ -1134,8 +1213,11 @@ impl Island {
                         .unwrap_or(1.0)
                 })
                 .collect();
+            // Both presets hang the bar 10 px off the island's left edge. The resting notch is
+            // the same height as Classic's pill, so the same gap centres a 32 px bubble in it.
+            let hug = 10.0;
             let p = tray_ui::TrayParams {
-                right: ax - 10.0,
+                right: ax - hug,
                 cy: ay + ah / 2.0,
                 appear: &appear,
                 tip_a: self.tray_tip.value(),
@@ -1151,24 +1233,25 @@ impl Island {
             // click anywhere else closes the menu
             hits.push(Hit { x: 0.0, y: 0.0, w: SURF_W as f32, h: SURF_H as f32, act: Act::TrayMenuClose });
         }
+        reset_scene_scale();
         hits
     }
 
-    fn draw_content_pair(&mut self, pm: &mut Pixmap, cx: &Ctx, x: f32, y: f32, w: f32, h: f32, out_first: bool) -> Vec<Hit> {
+    fn draw_content_pair(&mut self, pm: &mut Pixmap, cx: &Ctx, ax: f32, ay: f32, aw: f32, ah: f32, out_first: bool) -> Vec<Hit> {
         let mut hits = Vec::new();
         if out_first {
-            self.draw_outgoing(pm, cx, x, y, w, h);
-            self.draw_incoming(pm, cx, x, y, w, h, &mut hits);
+            self.draw_outgoing(pm, cx, ax, ay, aw, ah);
+            self.draw_incoming(pm, cx, ax, ay, aw, ah, &mut hits);
         } else {
-            self.draw_incoming(pm, cx, x, y, w, h, &mut hits);
-            self.draw_outgoing(pm, cx, x, y, w, h);
+            self.draw_incoming(pm, cx, ax, ay, aw, ah, &mut hits);
+            self.draw_outgoing(pm, cx, ax, ay, aw, ah);
         }
         hits
     }
 
     /// The state that is leaving: same 400 ms OutQuint fade, shrinking back
     /// toward its inactive scale while the incoming content grows out of it.
-    fn draw_outgoing(&mut self, pm: &mut Pixmap, cx: &Ctx, x: f32, y: f32, w: f32, h: f32) {
+    fn draw_outgoing(&mut self, pm: &mut Pixmap, cx: &Ctx, ax: f32, ay: f32, aw: f32, ah: f32) {
         if self.trans >= MORPH || self.prev_state == self.state {
             return;
         }
@@ -1176,18 +1259,26 @@ impl Island {
         if a_out <= 0.002 {
             return;
         }
-        let oy = content_origin_y(self.prev_state, h);
+        let st = self.prev_state;
+        let (x, y, w, h) = self.state_content_rect(cx, st, ax, ay, aw, ah);
+        let oy = content_origin_y(st, h);
         set_content_scale(s_out, x + w / 2.0, oy);
         let mut discard = Vec::new();
         let cur = self.state;
-        self.state = self.prev_state;
+        self.state = st;
+        // The outgoing idle draws no embedded status: the shared indicator is owned by the
+        // current state's frame while the panel expands/contracts, avoiding a double draw.
+        let embedded = self.embed_agent;
+        self.embed_agent = false;
         self.draw_state(pm, cx, x, y, w, h, a_out, &mut discard);
+        self.embed_agent = embedded;
         self.state = cur;
         reset_content_scale();
     }
 
-    fn draw_incoming(&mut self, pm: &mut Pixmap, cx: &Ctx, x: f32, y: f32, w: f32, h: f32, hits: &mut Vec<Hit>) {
+    fn draw_incoming(&mut self, pm: &mut Pixmap, cx: &Ctx, ax: f32, ay: f32, aw: f32, ah: f32, hits: &mut Vec<Hit>) {
         let (a_in, s_in) = self.content_anim();
+        let (x, y, w, h) = self.state_content_rect(cx, self.state, ax, ay, aw, ah);
         let oy = content_origin_y(self.state, h);
         set_content_scale(s_in, x + w / 2.0, oy);
         self.draw_state(pm, cx, x, y, w, h, a_in, hits);
@@ -1198,7 +1289,19 @@ impl Island {
         match self.state {
             St::Idle => {
                 let t = cx.now.time_string();
+                // The notch is the clock pill: the same time, in the same style, side by side.
                 ui::centered(pm, cx.fonts, &ui::CLOCK, x + w / 2.0, y + h / 2.0, cx.theme.c[15], a, &t);
+                // The resting status ring is part of the notch's own surface, clipped by its mask.
+                // Push its hit first so it wins over the panel-wide dashboard hit below.
+                if self.embed_agent && cx.cfg.agent_enabled {
+                    let appear = self.agent_appear.value();
+                    if appear > 0.002 {
+                        let size = crate::appearance::STATUS;
+                        let (bx, by) = crate::appearance::status_pos(x, y, w, h, size);
+                        crate::agent_ui::draw_status(pm, cx, bx, by, size, appear, hits);
+                        self.agent_bubble = Some((bx, by, size, size));
+                    }
+                }
                 hits.push(Hit { x, y, w, h, act: Act::OpenDashboard });
             }
             St::Omni => {
@@ -1331,7 +1434,8 @@ impl Island {
         let sw = iw - (14.0 + 24.0 + 16.0) - (16.0 + 32.0 + 14.0);
         // ellipsize only against the *final* width (the pill is still growing while a new line
         // slides in) and allow 6 px into the 16 px gap before the visualizer
-        let final_sw = self.w.to - (14.0 + 24.0 + 16.0) - (16.0 + 32.0 + 14.0);
+        let final_iw = crate::appearance::content_width(cx.cfg.appearance, self.w.to);
+        let final_sw = final_iw - (14.0 + 24.0 + 16.0) - (16.0 + 32.0 + 14.0);
         let limit = sw.max(final_sw).max(10.0) + 6.0;
         let (ly, la) = (self.lyr_y.value(), self.lyr_a.value());
         let mut line_at = |s: &str, y: f32, al: f32| {
@@ -1340,7 +1444,10 @@ impl Island {
             }
             let t = ui::elide_to(cx.fonts, &ui::LYRIC, s, limit);
             let tw = ui::width(cx.fonts, &ui::LYRIC, &t);
-            ui::draw(pm, cx.fonts, &ui::LYRIC, sx + (sw - tw) / 2.0, y, th.c[15], a * al, &t);
+            // a row only grows wider than the notch when its text needs the room, so the line is
+            // centred in the room the text may use
+            let room = final_sw.max(0.0);
+            ui::draw(pm, cx.fonts, &ui::LYRIC, sx + (room - tw) / 2.0, y, th.c[15], a * al, &t);
         };
         line_at(&self.lyr_prev, cy - 22.0 * ly, 1.0 - la);
         line_at(&self.lyr_cur, cy + 22.0 * (1.0 - ly), la);
@@ -1372,13 +1479,15 @@ impl Island {
     fn draw_visualizer_pill(&self, pm: &mut Pixmap, cx: &Ctx, ix: f32, iy: f32, iw: f32, ih: f32, a: f32, hits: &mut Vec<Hit>) {
         let th = cx.theme;
         let cy = iy + ih / 2.0;
-        let x0 = ix + VIS_PAD;
         // 8 px top/bottom margin at the settled 44 px height. While the pill morphs, the band
         // shrinks with it and the bars are skipped once it is too short for a 3 px dot: a bar
         // painted past the island box would survive, since the clip only covers that box.
         let band = ih - 16.0;
         let span = (crate::vis::BARS - 1) as f32 * (VIS_BAR_W + VIS_BAR_GAP) + VIS_BAR_W;
-        if band >= 4.0 && x0 + span <= ix + iw {
+        // Centered in the animating content width: identical to the 16 px padding in Classic's
+        // tight pill, and centered inside the notch's wider inset area.
+        let x0 = ix + (iw - span) / 2.0;
+        if band >= 4.0 && span + 2.0 * VIS_PAD <= iw {
             for (i, v) in cx.vis.bars.iter().enumerate() {
                 let f = *v as f32 / crate::vis::MAX as f32;
                 let bhh = 3.0 + (band - 3.0) * f;
@@ -1570,7 +1679,8 @@ impl Island {
         // header drawn last so scrolled cards slide under it
         // cover for scrolled cards: must fade with the content (alpha `a`), else it stays opaque
         // over the incoming state and pops off when the outgoing content ends
-        fill_rect(pm, ix, iy, CENTER_W, HEADER_H, rgba(th.c[0], a));
+        let cover = crate::appearance::surface_bg(cx.cfg.appearance, th.c[0]);
+        fill_rect(pm, ix, iy, CENTER_W, HEADER_H, rgba(cover, a));
         let title = if n > 0 { format!("Notifications ({n})") } else { "Notifications".to_string() };
         Self::bold(pm, cx, 18.0, ix + 16.0, iy + 16.0 + 12.0, th.c[15], a, &title);
         if n > 0 {
@@ -1970,7 +2080,8 @@ impl Island {
             }
         }
         // header covers scrolled rows
-        fill_rect(pm, ix, iy, iw, 64.0, rgba(th.c[0], a));
+        let cover = crate::appearance::surface_bg(cx.cfg.appearance, th.c[0]);
+        fill_rect(pm, ix, iy, iw, 64.0, rgba(cover, a));
         Self::dash_header(pm, cx, ix, iy, "Wi-Fi Networks", a, hits);
         if d.wifi_scanning {
             arc_stroke(pm, ix + iw - 16.0 - 7.0, iy + 32.0, 6.0, cx.vis_phase * 160.0, cx.vis_phase * 160.0 + 270.0, 2.0, rgba(th.c[8], a));
@@ -2126,7 +2237,8 @@ impl Island {
                 }
             }
         }
-        fill_rect(pm, ix, iy, iw, 64.0, rgba(th.c[0], a));
+        let cover = crate::appearance::surface_bg(cx.cfg.appearance, th.c[0]);
+        fill_rect(pm, ix, iy, iw, 64.0, rgba(cover, a));
         Self::dash_header(pm, cx, ix, iy, "Bluetooth", a, hits);
         if d.bt_scanning {
             arc_stroke(pm, ix + iw - 16.0 - 7.0, iy + 32.0, 6.0, cx.vis_phase * 160.0, cx.vis_phase * 160.0 + 270.0, 2.0, rgba(th.c[8], a));
@@ -2213,6 +2325,25 @@ impl Island {
                             hits.push(Hit { x, y: hy, w, h: hb - hy, act: Act::SetToggle(row.id) });
                         }
                     }
+                    crate::config::RowKind::Choice => {
+                        let x = ix + 16.0;
+                        let w = iw - 32.0;
+                        fill_rrect(pm, x, y, w, 44.0, 12.0, rgba([255, 255, 255], 0.05 * a));
+                        draw_text(pm, &cx.fonts.regular, 13.0, x + 14.0, y + 22.0, th.c[15], a, row.label);
+                        let val = crate::config::choice_get(cx.cfg, row.id);
+                        let vw = text_width(&cx.fonts.bold, 12.0, &val);
+                        let bw = vw + 28.0;
+                        let bx = x + w - 14.0 - bw;
+                        fill_rrect(pm, bx, y + 10.0, bw, 24.0, 12.0, rgba([255, 255, 255], 0.08 * a));
+                        stroke_rrect(pm, bx + 0.5, y + 10.5, bw - 1.0, 23.0, 12.0, 1.0, rgba([255, 255, 255], 0.12 * a));
+                        Self::bold(pm, cx, 12.0, bx + 10.0, y + 22.0, th.c[15], a, &val);
+                        chevron(pm, bx + bw - 9.0, y + 22.0, 3.0, false, rgba(th.c[8], a));
+                        let hy = y.max(top);
+                        let hb = (y + 44.0).min(top + view_h);
+                        if hb > hy {
+                            hits.push(Hit { x, y: hy, w, h: hb - hy, act: Act::SetChoice(row.id) });
+                        }
+                    }
                     crate::config::RowKind::Text => {
                         let x = ix + 16.0;
                         let w = iw - 32.0;
@@ -2251,7 +2382,8 @@ impl Island {
         }
 
         // header drawn last so scrolled rows slide under it
-        fill_rect(pm, ix, iy, iw, 64.0, rgba(th.c[0], a));
+        let cover = crate::appearance::surface_bg(cx.cfg.appearance, th.c[0]);
+        fill_rect(pm, ix, iy, iw, 64.0, rgba(cover, a));
         Self::dash_header(pm, cx, ix, iy, "Settings", a, hits);
     }
 
@@ -2360,8 +2492,9 @@ fn draw_x(pm: &mut Pixmap, cx: f32, cy: f32, r: f32, color: Color) {
 fn draw_card(pm: &mut Pixmap, cx: &Ctx, n: &Notif, x: f32, y: f32, w: f32, a: f32) {
     let th = cx.theme;
     let h = card_height(cx, n);
-    let card = mix_rgb(th.c[0], [255, 255, 255], 0.04);
-    let tile = mix_rgb(th.c[0], [255, 255, 255], 0.08);
+    let base = crate::appearance::surface_bg(cx.cfg.appearance, th.c[0]);
+    let card = mix_rgb(base, [255, 255, 255], 0.04);
+    let tile = mix_rgb(base, [255, 255, 255], 0.08);
     fill_rrect(pm, x, y, w, h, 16.0, rgba(card, a));
     stroke_rrect(pm, x + 0.5, y + 0.5, w - 1.0, h - 1.0, 16.0, 1.0, rgba([255, 255, 255], 0.12 * a));
     // icon tile
@@ -2799,6 +2932,106 @@ fn slider(pm: &mut Pixmap, cx: &Ctx, x: f32, y: f32, w: f32, value: f32, kind: u
 mod tests {
     use super::*;
 
+    /// Shared non-island models for tests that need a real `Ctx` (fonts, theme, a playing track).
+    struct Fx {
+        fonts: crate::gfx::Fonts,
+        theme: Theme,
+        cfg: crate::config::Config,
+        launcher: crate::apps::Launcher,
+        wall: crate::wallpaper::Wallpaper,
+        gif: crate::gifpicker::GifPicker,
+        timer: crate::timer::TimerModel,
+        dash: crate::dash::Dash,
+        cal: crate::cal::CalModel,
+        lyrics: crate::lyrics::Lyrics,
+        tray: crate::tray::TrayModel,
+        input: crate::editor::Editor,
+        agent: crate::agent::AgentModel,
+        vis: crate::vis::Vis,
+        music: PlayerState,
+        now: crate::timeinfo::Now,
+    }
+
+    impl Fx {
+        fn new(appearance: crate::appearance::Appearance) -> Self {
+            let mut cfg = crate::config::get();
+            cfg.appearance = appearance;
+            Fx {
+                fonts: crate::gfx::Fonts::load().expect("fonts"),
+                theme: Theme::new(),
+                cfg,
+                launcher: crate::apps::Launcher::new(),
+                wall: crate::wallpaper::Wallpaper::new(),
+                gif: crate::gifpicker::GifPicker::new(),
+                timer: crate::timer::TimerModel::new(),
+                dash: crate::dash::Dash::new(),
+                cal: crate::cal::CalModel::new(),
+                lyrics: crate::lyrics::Lyrics::new(),
+                tray: crate::tray::TrayModel::new(),
+                input: crate::editor::Editor::new(),
+                agent: crate::agent::AgentModel::new(),
+                vis: crate::vis::Vis::new(),
+                music: PlayerState {
+                    bus: "org.mpris.MediaPlayer2.test".into(),
+                    playing: true,
+                    title: "Midnight City".into(),
+                    artist: "M83".into(),
+                    art_url: String::new(),
+                    track_id: "/org/mpris/MediaPlayer2/test/Track1".into(),
+                    length_us: 240_000_000,
+                    position_us: 60_000_000,
+                    can_seek: true,
+                    can_prev: true,
+                    can_next: true,
+                    can_control: true,
+                },
+                now: crate::timeinfo::now(),
+            }
+        }
+
+        fn ctx(&self) -> Ctx<'_> {
+            Ctx {
+                fonts: &self.fonts,
+                theme: &self.theme,
+                cfg: &self.cfg,
+                ws_ids: &[1, 2, 3],
+                ws_active: 1,
+                ws_name: "2",
+                now: self.now,
+                batt: None,
+                notifs: &[],
+                latest: None,
+                music: Some(&self.music),
+                art: None,
+                pos_s: 60.0,
+                seek_preview: None,
+                vis_phase: 3.7,
+                vis: &self.vis,
+                osd_kind: OsdKind::Volume,
+                osd_value: 0.5,
+                muted: false,
+                power_idx: 0,
+                power_armed: None,
+                launcher: &self.launcher,
+                wall: &self.wall,
+                gif: &self.gif,
+                timer: &self.timer,
+                timer_rem: 0,
+                dash: &self.dash,
+                bright: 0.5,
+                vol: 0.5,
+                cal: &self.cal,
+                lyrics: &self.lyrics,
+                tray: &self.tray,
+                tray_hover: None,
+                agent: &self.agent,
+                agent_input: &self.input,
+                agent_caret: false,
+                hover: None,
+            }
+        }
+    }
+
     #[test]
     fn state_change_invalidates_the_cached_destination() {
         // Regression: the size cache is kept for the whole morph, so a state change has to drop
@@ -3170,4 +3403,74 @@ mod tests {
         let max = pm.data().chunks_exact(4).map(|p| p[0]).max().unwrap_or(0);
         assert!(max <= 16, "faded art still has an opaque edge: {max}");
     }
+
+    #[test]
+    fn the_resting_notch_stays_inside_classics_pill_height() {
+        let _g = crate::gfx::lock_render();
+        let fx = Fx::new(crate::appearance::Appearance::Notch);
+        let mut pm = Pixmap::new(SURF_W, SURF_H).unwrap();
+        let mut isl = Island::new();
+        isl.state = St::Idle;
+        isl.prev_state = St::Idle;
+        isl.retarget(&fx.ctx());
+        let (w, h, r) = isl.target_cache.unwrap_or((140.0, 40.0, 20.0));
+        isl.w.jump(w);
+        isl.h.jump(h);
+        isl.r.jump(r);
+        isl.trans = MORPH;
+        isl.render(&mut pm, &fx.ctx());
+        let zone = (crate::appearance::NOTCH_ZONE * gscale()).ceil() as u32;
+        let data = pm.data();
+        for y in zone..SURF_H {
+            for x in 0..SURF_W {
+                let i = ((y * SURF_W + x) * 4 + 3) as usize;
+                assert_eq!(data[i], 0, "resting notch paints at ({x}, {y}) below the {zone} px zone");
+            }
+        }
+        let mid = (((zone / 4) * SURF_W + SURF_W / 2) * 4 + 3) as usize;
+        assert_eq!(data[mid], 255, "the resting notch must paint its panel");
+    }
+
+    #[test]
+    fn the_resting_clock_and_ring_never_collide() {
+        // Wide and narrow times, 24 h and 12 h, with the status ring embedded: the two must stay
+        // 6 px apart inside the 140 px notch, which is why its cap is Classic's clock pill.
+        let _g = crate::gfx::lock_render();
+        let fx = Fx::new(crate::appearance::Appearance::Notch);
+        for twelve in [false, true] {
+            crate::timeinfo::set_24h(!twelve);
+            for s in ["00:00", "11:11", "23:59", "9:41"] {
+                let mut f = Fx::new(crate::appearance::Appearance::Notch);
+                // the ring is an opt-in bubble (settings), off in the default config
+                f.cfg.agent_enabled = true;
+                f.agent.status = crate::agent::Status::Idle;
+                let mut pm = Pixmap::new(SURF_W, SURF_H).unwrap();
+                let mut isl = Island::new();
+                isl.state = St::Idle;
+                isl.prev_state = St::Idle;
+                isl.retarget(&fx.ctx());
+                let (w, h, r) = isl.target_cache.unwrap_or((140.0, 40.0, 20.0));
+                isl.w.jump(w);
+                isl.h.jump(h);
+                isl.r.jump(r);
+                isl.trans = MORPH;
+                isl.agent_appear.jump(1.0);
+                let hits = isl.render(&mut pm, &f.ctx());
+                // the ring is a hit on the panel's right corner, and the panel is a dashboard hit
+                let ring = hits.iter().find(|h| h.act == Act::AgentBubble).expect("ring hit");
+                let (ax, ay, aw, _) = isl.rect();
+                let tw = ui::width(&f.fonts, &ui::CLOCK, s);
+                let left = ax + aw / 2.0 - tw / 2.0;
+                let right = ax + aw / 2.0 + tw / 2.0;
+                let rx = ring.x;
+                assert!(rx - right >= 6.0 - 1e-3, "{s}: clock ends {right}, ring starts {rx}");
+                assert!(ring.y >= ay, "{s}: ring leaves the panel");
+                assert!(ring.y + ring.h <= ay + 40.0, "{s}: ring taller than the notch");
+                assert!(left >= ax + 10.0, "{s}: clock starts {left} inside the {ax} edge");
+            }
+        }
+        crate::timeinfo::set_24h(false);
+    }
+
 }
+

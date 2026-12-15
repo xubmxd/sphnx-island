@@ -83,6 +83,40 @@ pub fn reset_content_scale() {
     CONTENT_BITS[0].store(1.0f32.to_bits(), std::sync::atomic::Ordering::Relaxed);
 }
 
+/// Presentation projection of the active appearance preset (e.g. the Notch's half-size pill),
+/// applied after the content scale. Layout keeps its logical coordinates; shapes and text are
+/// rendered through the projection and pointer positions are mapped back by `main.rs`, so one
+/// factor owns the whole presentation and nothing needs a second scale.
+static SCENE_BITS: [std::sync::atomic::AtomicU32; 3] = [
+    std::sync::atomic::AtomicU32::new(0x3f80_0000), // 1.0
+    std::sync::atomic::AtomicU32::new(0),
+    std::sync::atomic::AtomicU32::new(0),
+];
+
+pub fn set_scene_scale(scale: f32, px: f32, py: f32) {
+    use std::sync::atomic::Ordering::Relaxed;
+    SCENE_BITS[0].store(scale.to_bits(), Relaxed);
+    SCENE_BITS[1].store(px.to_bits(), Relaxed);
+    SCENE_BITS[2].store(py.to_bits(), Relaxed);
+}
+
+pub fn reset_scene_scale() {
+    use std::sync::atomic::Ordering::Relaxed;
+    SCENE_BITS[0].store(1.0f32.to_bits(), Relaxed);
+    SCENE_BITS[1].store(0, Relaxed);
+    SCENE_BITS[2].store(0, Relaxed);
+}
+
+/// `(scale, anchor x, anchor y)` of the active presentation projection, in logical px.
+pub fn scene_scale() -> (f32, f32, f32) {
+    use std::sync::atomic::Ordering::Relaxed;
+    (
+        f32::from_bits(SCENE_BITS[0].load(Relaxed)),
+        f32::from_bits(SCENE_BITS[1].load(Relaxed)),
+        f32::from_bits(SCENE_BITS[2].load(Relaxed)),
+    )
+}
+
 fn content_scale() -> f32 {
     f32::from_bits(CONTENT_BITS[0].load(std::sync::atomic::Ordering::Relaxed))
 }
@@ -111,17 +145,18 @@ fn eff_px(px: f32) -> f32 {
 }
 
 fn tf_content() -> Transform {
-    let s = gscale();
+    let gs = gscale();
     let cs = content_scale();
-    if (cs - 1.0).abs() < 1e-4 {
-        return Transform::from_scale(s, s);
+    let (sc, spx, spy) = scene_scale();
+    if (cs - 1.0).abs() < 1e-4 && (sc - 1.0).abs() < 1e-4 {
+        return Transform::from_scale(gs, gs);
     }
+    // Logical virtual point -> content scale about its centre -> scene scale about its anchor.
     let (cx, cy) = content_center();
-    let (cx, cy) = (cx * s, cy * s);
-    Transform::from_translate(cx, cy)
-        .pre_scale(cs, cs)
-        .pre_translate(-cx, -cy)
-        .pre_scale(s, s)
+    let a = cs * sc;
+    let tx = spx * (1.0 - sc) + sc * cx * (1.0 - cs);
+    let ty = spy * (1.0 - sc) + sc * cy * (1.0 - cs);
+    Transform::from_row(a * gs, 0.0, 0.0, a * gs, tx * gs, ty * gs)
 }
 
 pub fn tf() -> Transform {
@@ -594,7 +629,9 @@ pub fn rgba(rgb: [u8; 3], a: f32) -> Color {
 }
 
 pub fn text_width(font: &FontVec, px: f32, s: &str) -> f32 {
-    let px = eff_px(px);
+    // same glyph size `draw_text` uses: rounded in screen px, including the presentation
+    // projection, so a line's measured advance never drifts from the one that is drawn
+    let px = eff_px(px * scene_scale().0) / scene_scale().0;
     let tr = tracking();
     if needs_shaping(font, s) {
         return shaped_runs(font, s, px)
@@ -665,48 +702,56 @@ pub fn draw_text(
     let local_on = local_active();
     let x = if local_on { lox + lr * (x - lox) + ltx } else { x };
     let cy = if local_on { loy + lr * (cy - loy) } else { cy };
-    let px = eff_px(if local_on { px * lr } else { px });
     let gs = gscale();
     let cs = content_scale();
-    let scaled = (cs - 1.0).abs() > 1e-4 || local_on;
+    let (sc, spx, spy) = scene_scale();
+    // rounding happens in screen px, so the presentation projection belongs in the size too
+    let px = eff_px(if local_on { px * lr * sc } else { px * sc }) / sc;
+    // the presentation projection changes the glyph size too: snapping would jitter
+    let scaled = (cs - 1.0).abs() > 1e-4 || (sc - 1.0).abs() > 1e-4 || local_on;
     let snap = SNAP.load(std::sync::atomic::Ordering::Relaxed) && !scaled;
     let gamma = text_gamma();
-    // letter spacing in physical px (logical tracking * output scale * content scale)
-    let track_px = tracking() * gs * cs;
+    // letter spacing in physical px (logical tracking * output * content * scene scale)
+    let track_px = tracking() * gs * cs * sc;
     let base_scale = PxScale::from(px * gs);
-    let sf = font.as_scaled(PxScale::from(px * gs * cs));
+    let sf = font.as_scaled(PxScale::from(px * gs * cs * sc));
     // snap baseline to a whole pixel: horizontal strokes stay crisp
     let base = font.as_scaled(base_scale);
     let baseline0 = cy * gs + (base.ascent() + base.descent()) / 2.0;
     let (ccx, ccy) = content_center();
     let (ccx, ccy) = (ccx * gs, ccy * gs);
     let baseline_f = if scaled { ccy + (baseline0 - ccy) * cs } else { baseline0 };
+    // scene transform is applied in logical surface space, then mapped to device pixels
+    let scene_origin = spy * gs;
+    let baseline_f = scene_origin + sc * (baseline_f - scene_origin);
     let baseline = if snap { baseline_f.round() } else { baseline_f };
     let (pw, ph) = (pm.width() as i32, pm.height() as i32);
     let data = pm.data_mut();
     let x0 = if scaled { ccx + (x * gs - ccx) * cs } else { x * gs };
+    let scene_x = spx * gs;
+    let x0 = scene_x + sc * (x0 - scene_x);
     if needs_shaping(font, s) {
         let mut cx = x0;
         for run in shaped_runs(font, s, px) {
             let face: &FontVec = run.font.as_deref().unwrap_or(font);
             for g in &run.glyphs {
-                let gx = cx + g.x * gs * cs;
+                let gx = cx + g.x * gs * cs * sc;
                 // HarfBuzz offsets are y-up; the buffer is y-down
-                let gy = baseline - g.y * gs * cs;
+                let gy = baseline - g.y * gs * cs * sc;
                 // rasterize at exactly the size drawn: outlines are cached per outlined glyph and
                 // the regular/fallback faces packed into one shaped line were sharing 1:1 entries,
                 // so a face could outline at another face's size (advance ~4% too wide there)
                 let glyph = GlyphId(g.gid).with_scale_and_position(
-                    PxScale::from(px * gs * cs),
+                    PxScale::from(px * gs * cs * sc),
                     point(if snap { gx.round() } else { gx }, gy),
                 );
                 if let Some(og) = face.outline_glyph(glyph) {
                     blit_glyph(&og, data, pw, ph, color, alpha, gamma);
                 }
-                cx += g.adv * gs * cs + track_px;
+                cx += g.adv * gs * cs * sc + track_px;
             }
         }
-        let adv = (cx - x0) / (gs * cs);
+        let adv = (cx - x0) / (gs * cs * sc);
         return if local_on { adv / lr } else { adv };
     }
     let mut cx = x0;
@@ -718,14 +763,14 @@ pub fn draw_text(
         }
         // snap glyph origin to a whole pixel: vertical stems stay crisp
         let gx = if snap { cx.round() } else { cx };
-        let glyph = id.with_scale_and_position(PxScale::from(px * gs * cs), point(gx, baseline));
+        let glyph = id.with_scale_and_position(PxScale::from(px * gs * cs * sc), point(gx, baseline));
         if let Some(og) = font.outline_glyph(glyph) {
             blit_glyph(&og, data, pw, ph, color, alpha, gamma);
         }
         cx += sf.h_advance(id) + track_px;
         prev = Some(id);
     }
-    let adv = (cx - x0) / (gs * cs);
+    let adv = (cx - x0) / (gs * cs * sc);
     if local_on { adv / lr } else { adv }
 }
 

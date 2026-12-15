@@ -90,6 +90,33 @@ edge (`transformOrigin: Item.Top`).
 - Pre-existing warnings: unused `viewport` field (`main.rs`) and `tH` naming in
   `slider()` (`island.rs`).
 
+## Appearance presets (Classic / Notch)
+
+`src/appearance.rs` owns presentation only; `island.rs` still lays every state out in *logical*,
+unscaled pixels with Classic's own numbers. The config key is `appearance` (`"classic"` default,
+`"notch"`; the draft name `"capsule"` still loads and is written back as `"notch"`).
+
+- **The Notch is one projection, not a second layout.** `appearance::scale()` is applied by
+  `gfx::set_scene_scale(scale, SURF_W/2, 0)` around the whole island `render()`, so the panel, its
+  content, every glyph (re-rasterized at the projected size), the bubbles and the tray are all
+  drawn through that one transform. It is **1.0** (see below); the projection stays in place so the
+  rendered size is one constant, but never lay content out in a scaled space: a second layout
+  drifts and text ends up out of proportion with the components beside it.
+- Input goes the other way: `appearance::to_logical_point()` maps the pointer back, and
+  `to_screen_rect()` projects a logical rect for resize/hit/damage math (all in screen px).
+- Geometry (`metrics`): a state with its own padded surface (`own_surface`: dashboard, calendar,
+  wallpaper/GIF picker, chat, launcher, notification centre, timer setup) grows by one `PAD = 24`
+  on every side, so its content keeps Classic's size; every other state is a row of at least the
+  resting notch (`max(notch, w) x max(40, h)`) and gets `content_rect` = the panel itself.
+- The resting notch is **exactly Classic's clock pill, 1:1 on screen** (`140 x 40`, radius 20): the
+  resting notch reading as "small" was the bug that made `NOTCH_SCALE` 1.0. It draws only the time
+  (`ui::CLOCK`, no date) and the 20 px status ring, vertically centred in its top-right corner. It
+  is capped at 140 px on purpose: the time plus the ring must fit side by side.
+  Expanded panels sit below it (padding > notch height), centered under the ring.
+- The layer's exclusive zone is `NOTCH_ZONE` (40 px, the resting height, same as Classic), so a
+  resting island never overlays a window; tall panels are overlays, exactly like Classic's.
+  The resting notch must never be taller than Classic's pill: that height is the exclusive zone.
+
 ## Wallpaper thumbnails: memory (do not regress)
 
 Browsing wallpapers used to peak around 110 MB RSS because every 4K image was fully decoded.
@@ -471,6 +498,9 @@ Python sysadmin agent at `~/Desktop/personal/projects/custom-agent/agent.py`, wr
   closes or the island restarts. Worker thread -> calloop channel, like tray/lyrics/mpris.
 - `src/agent_ui.rs`: 32 px bubble on the **right** edge (`island.right + 10`), and the chat window
   (560 x 430, radius 28). The timer bubble shifts 40 px right when the agent bubble is visible.
+  In the Notch the resting ring is `draw_status` (20 px, inset from the notch's top-right, on the
+  panel itself, no disc) and an expanded panel embeds the full 32 px ring in its right edge
+  (`star_pos`). The bubble, tray bar and timer bubble all go through the appearance projection.
   The bubble is drawn after the island mask/`reset_content_scale()`, never clipped, entrance
   300 ms OutQuint scale 0.5 -> 1.0 (`Island::agent_appear`).
 - Chat is `St::AgentChat` (`z_rank` 11, default content scale). Motion is the normal island

@@ -1,6 +1,7 @@
 //! Calendar island content: three detached cards (QML `omni-calendar`):
 //!   [Today / Upcoming 300] [calendar 324] [note editor 300], 12 px gaps, transparent island.
 
+use crate::appearance;
 use crate::editor::{self, LINE_H};
 use crate::gfx::*;
 use crate::island::{Act, Ctx, Hit};
@@ -115,7 +116,13 @@ fn draw_calendar(pm: &mut Pixmap, cx: &Ctx, p: &CalParams, x: f32, card_y: f32, 
     let hover = cx.hover;
     let ch = 287.0;
     let cy0 = card_y + (card_h - ch) / 2.0;
-    fill_rrect(pm, x, cy0, CAL_W, ch, 24.0, rgba(th.c[0], a));
+    let notch = cx.cfg.appearance == appearance::Appearance::Notch;
+    let surface = if notch { appearance::card_bg(cx.cfg.appearance, th.c[0]) } else { th.c[0] };
+    fill_rrect(pm, x, cy0, CAL_W, ch, 24.0, rgba(surface, a));
+    if notch {
+        // cards sit on the black notch panel: a hairline keeps their edges readable
+        stroke_rrect(pm, x + 0.5, cy0 + 0.5, CAL_W - 1.0, ch - 1.0, 24.0, 1.0, rgba([255, 255, 255], 0.10 * a));
+    }
 
     let x0 = x + 12.0;
     let y0 = cy0 + 12.0;
@@ -290,7 +297,11 @@ fn draw_left(pm: &mut Pixmap, cx: &Ctx, p: &CalParams, x: f32, y: f32, h: f32, h
     let th = cx.theme;
     let cal = cx.cal;
     let a = p.a;
-    let surface = lighter(th.c[0]);
+    let surface = if cx.cfg.appearance == appearance::Appearance::Notch {
+        appearance::card_bg(cx.cfg.appearance, th.c[0])
+    } else {
+        lighter(th.c[0])
+    };
     fill_rrect(pm, x, y, CARD_W, h, 24.0, rgba(surface, a));
     stroke_rrect(pm, x + 0.5, y + 0.5, CARD_W - 1.0, h - 1.0, 24.0, 1.0, rgba([255, 255, 255], 0.10 * a));
 
@@ -356,7 +367,11 @@ fn draw_note(pm: &mut Pixmap, cx: &Ctx, p: &CalParams, x: f32, y: f32, h: f32, h
     if a <= 0.001 {
         return;
     }
-    let surface = lighter(th.c[0]);
+    let surface = if cx.cfg.appearance == appearance::Appearance::Notch {
+        appearance::card_bg(cx.cfg.appearance, th.c[0])
+    } else {
+        lighter(th.c[0])
+    };
     fill_rrect(pm, x, y, CARD_W, h, 24.0, rgba(surface, a));
     stroke_rrect(pm, x + 0.5, y + 0.5, CARD_W - 1.0, h - 1.0, 24.0, 1.0, rgba([255, 255, 255], 0.10 * a));
 

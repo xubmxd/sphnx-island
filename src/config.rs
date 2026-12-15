@@ -2,6 +2,7 @@
 //! One global (read from anywhere with `config::get()`), saved on every change from the settings
 //! screen, reloaded when the file changes on disk. Unknown / missing keys fall back to defaults.
 
+pub use crate::appearance::Appearance;
 use serde::{Deserialize, Serialize};
 use std::sync::{OnceLock, RwLock};
 use std::time::SystemTime;
@@ -29,6 +30,8 @@ pub struct Config {
     /// which islands take part in the swipe / nextIsland rotation (the clock is always there)
     pub islands: Islands,
     pub clock_24h: bool,
+    /// visual appearance preset (Classic = original pill, Notch = top-attached notch-style panel)
+    pub appearance: Appearance,
     /// use pywal's palette from ~/.cache/wal/colors.json; off = Tide fallback colours
     pub pywal: bool,
     pub tray_enabled: bool,
@@ -51,6 +54,7 @@ impl Default for Config {
         Config {
             islands: Islands::default(),
             clock_24h: false,
+            appearance: Appearance::Classic,
             pywal: true,
             tray_enabled: true,
             tray_hidden: vec!["nm-applet".to_string()],
@@ -129,6 +133,8 @@ pub enum RowKind {
     Section,
     Toggle,
     Text,
+    /// Cycles through a small set of named options (e.g. appearance presets).
+    Choice,
 }
 
 pub struct Row {
@@ -152,13 +158,14 @@ pub const TOGGLES: usize = 11;
 pub const X_WALLPAPER: u8 = 11;
 pub const X_GIF: u8 = 12;
 pub const X_AGENT_CMD: u8 = 13;
+pub const C_APPEARANCE: u8 = 0;
 
 const fn r(kind: RowKind, label: &'static str, id: u8) -> Row {
     Row { kind, label, id }
 }
 
 /// The settings screen, top to bottom. Add a row here + its getter/setter below.
-pub const ROWS: [Row; 21] = [
+pub const ROWS: [Row; 22] = [
     r(RowKind::Section, "ISLANDS", 0),
     r(RowKind::Toggle, "Omni pill", T_OMNI),
     r(RowKind::Toggle, "Music player", T_MUSIC),
@@ -166,6 +173,7 @@ pub const ROWS: [Row; 21] = [
     r(RowKind::Toggle, "Lyrics", T_LYRICS),
     r(RowKind::Toggle, "Timer", T_TIMER),
     r(RowKind::Section, "APPEARANCE", 0),
+    r(RowKind::Choice, "Appearance", C_APPEARANCE),
     r(RowKind::Toggle, "Pywal colors", T_PYWAL),
     r(RowKind::Section, "TIME", 0),
     r(RowKind::Toggle, "24-hour clock", T_24H),
@@ -225,6 +233,22 @@ pub fn text_get(c: &Config, id: u8) -> String {
     }
 }
 
+/// Current display label of a `RowKind::Choice` setting.
+pub fn choice_get(c: &Config, id: u8) -> String {
+    match id {
+        C_APPEARANCE => c.appearance.label().to_string(),
+        _ => String::new(),
+    }
+}
+
+/// Advance a `RowKind::Choice` setting to its next option.
+pub fn choice_cycle(c: &mut Config, id: u8) {
+    match id {
+        C_APPEARANCE => c.appearance = c.appearance.next(),
+        _ => {}
+    }
+}
+
 pub fn text_set(c: &mut Config, id: u8, v: String) {
     let v = v.trim().to_string();
     if v.is_empty() {
@@ -242,7 +266,7 @@ pub fn text_set(c: &mut Config, id: u8, v: String) {
 pub fn row_height(kind: RowKind) -> f32 {
     match kind {
         RowKind::Section => 22.0,
-        RowKind::Toggle => 44.0,
+        RowKind::Toggle | RowKind::Choice => 44.0,
         RowKind::Text => 58.0,
     }
 }
@@ -256,6 +280,7 @@ mod tests {
         let c: Config = serde_json::from_str(r#"{"clock_24h": true}"#).unwrap();
         assert!(c.clock_24h && c.tray_enabled && c.pywal && c.islands.omni);
         assert!(c.islands.visualizer, "the visualizer pill is on by default");
+        assert_eq!(c.appearance, Appearance::Classic);
         assert_eq!(c.gif_dir, "~/Pictures/gifs");
         assert!(c.agent_enabled && !c.agent_auto && !c.agent_full_access);
         assert!(c.agent_cmd.ends_with("--serve"));
@@ -271,6 +296,30 @@ mod tests {
             toggle_set(&mut c, id, !before);
             assert_eq!(toggle_value(&c, id), !before);
         }
+    }
+
+    #[test]
+    fn appearance_choice_persists_and_defaults_to_classic() {
+        let mut c = Config::default();
+        assert_eq!(choice_get(&c, C_APPEARANCE), "Classic");
+        choice_cycle(&mut c, C_APPEARANCE);
+        assert_eq!(c.appearance, Appearance::Notch);
+        assert_eq!(choice_get(&c, C_APPEARANCE), "Notch");
+        let json = serde_json::to_string(&c).unwrap();
+        let back: Config = serde_json::from_str(&json).unwrap();
+        assert_eq!(back.appearance, Appearance::Notch);
+        choice_cycle(&mut c, C_APPEARANCE);
+        assert_eq!(c.appearance, Appearance::Classic);
+    }
+
+    #[test]
+    fn the_notch_loads_from_its_draft_name_and_is_written_as_notch() {
+        // The preset was drafted as "capsule"; a config written back then must keep working and
+        // be normalised to "notch" the next time it is saved.
+        let c: Config = serde_json::from_str(r#"{"appearance":"capsule"}"#).unwrap();
+        assert_eq!(c.appearance, Appearance::Notch);
+        let json = serde_json::to_string(&c).unwrap();
+        assert!(json.contains(r#""appearance":"notch""#), "{json}");
     }
 
     #[test]

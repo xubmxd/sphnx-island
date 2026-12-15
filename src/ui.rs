@@ -30,6 +30,8 @@ pub const ARTIST: TextStyle = st(BODY - 2.0, Weight::Medium, 0.0);
 pub const TIMELINE: TextStyle = st(BODY - 4.0, Weight::Medium, 0.0);
 /// Clock and time labels: body + 1, Bold.
 pub const CLOCK: TextStyle = st(BODY + 1.0, Weight::Bold, -0.25);
+// The Notch has no type of its own: it draws the same styles (the clock uses CLOCK) through the
+// appearance projection, so text cannot end up out of proportion with the components beside it.
 /// OSD percentage (Hero role).
 pub const OSD_VALUE: TextStyle = st(20.0, Weight::Bold, -0.35);
 

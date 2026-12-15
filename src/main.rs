@@ -1,4 +1,5 @@
 mod apps;
+mod appearance;
 mod agent;
 mod agent_ui;
 mod cal;
@@ -588,7 +589,26 @@ impl App {
 
     fn apply_config(&mut self) {
         let c = config::get();
+        let appearance_changed = self.cfg.appearance != c.appearance;
         self.cfg = c.clone();
+        if appearance_changed {
+            // the cached destination carries the previous preset's dimensions/radius
+            self.island.invalidate_target();
+            if self.configured {
+                // The Notch attaches flush to the top edge; Classic keeps its 5 px float gap.
+                let top = if c.appearance.top_attached() { 0 } else { 5 };
+                self.layer.set_margin(top, 0, 0, 0);
+                // The Notch reserves exactly the resting notch, so a resting island never
+                // overlays windows; expanded panels are overlays, like Classic's.
+                let exclusive_zone = if c.appearance == appearance::Appearance::Notch {
+                    appearance::NOTCH_ZONE.ceil() as i32
+                } else {
+                    40
+                };
+                self.layer.set_exclusive_zone(exclusive_zone);
+                self.layer.commit();
+            }
+        }
         timeinfo::set_24h(c.clock_24h);
         self.theme.set_pywal(c.pywal);
         self.island.set_enabled(c.islands.omni, c.islands.music, c.islands.visualizer, c.islands.timer);
@@ -2209,9 +2229,11 @@ impl App {
     /// Rows (logical px) that everything drawn this frame can reach from the island's top edge:
     /// the island itself, and the tray tooltip / menu, which hang below it.
     fn full_frame_rows(&self) -> u32 {
-        let (_, _, _, h) = self.island.rect();
+        let preset = self.cfg.appearance;
+        let (_, _, _, h) = appearance::to_screen_rect(preset, self.island.rect(), SURF_W as f32);
+        let (_, _, _, tray_bottom) = appearance::to_screen_rect(preset, self.island.tray_bottom_rect(), SURF_W as f32);
         ((h.ceil() as u32) + 3)
-            .max(self.island.tray_bottom.ceil() as u32 + 3)
+            .max(tray_bottom.ceil() as u32 + 3)
             .min(SURF_H)
     }
 
@@ -2220,19 +2242,25 @@ impl App {
         if self.island.tray_menu_visible() {
             return (0.0, SURF_W as f32);
         }
-        let (ix, _, iw, _) = self.island.rect();
+        let preset = self.cfg.appearance;
+        let sc = appearance::scale(preset);
+        let sw = SURF_W as f32;
+        let (ix, _, iw, _) = appearance::to_screen_rect(preset, self.island.rect(), sw);
         let (mut x0, mut x1) = (ix, ix + iw);
-        if let Some((bx, _, bw, _)) = self.island.timer_bubble {
+        if let Some(r) = self.island.timer_bubble {
+            let (bx, _, bw, _) = appearance::to_screen_rect(preset, r, sw);
             x1 = x1.max(bx + bw);
         }
-        if let Some((bx, _, bw, _)) = self.island.agent_bubble {
+        if let Some(r) = self.island.agent_bubble {
+            let (bx, _, bw, _) = appearance::to_screen_rect(preset, r, sw);
             x1 = x1.max(bx + bw);
         }
-        if let Some((bx, _, bw, _)) = self.island.tray_bar {
-            x0 = x0.min(bx - 120.0); // tooltip hangs ~110 px to each side of its bubble
-            x1 = x1.max(bx + bw + 120.0);
+        if let Some(r) = self.island.tray_bar {
+            let (bx, _, bw, _) = appearance::to_screen_rect(preset, r, sw);
+            x0 = x0.min(bx - 120.0 * sc); // tooltip hangs ~110 px to each side of its bubble
+            x1 = x1.max(bx + bw + 120.0 * sc);
         }
-        ((x0 - 4.0).max(0.0), (x1 + 4.0).min(SURF_W as f32))
+        ((x0 - 4.0).max(0.0), (x1 + 4.0).min(sw))
     }
 
     fn draw_inner(&mut self) {
@@ -2322,16 +2350,21 @@ impl App {
         }
 
         // input region follows the island rect; everything else click-through
-        let (x, y, w, h) = self.island.rect();
+        let sw = SURF_W as f32;
+        let preset = self.cfg.appearance;
+        let (x, y, w, h) = appearance::to_screen_rect(preset, self.island.rect(), sw);
         if let Ok(region) = Region::new(&self.compositor) {
             region.add(x.floor() as i32, y.floor() as i32, w.ceil() as i32 + 1, h.ceil() as i32 + 1);
-            if let Some((bx, by, bw, bh)) = self.island.timer_bubble {
+            if let Some(r) = self.island.timer_bubble {
+                let (bx, by, bw, bh) = appearance::to_screen_rect(preset, r, sw);
                 region.add(bx.floor() as i32, by.floor() as i32, bw.ceil() as i32 + 1, bh.ceil() as i32 + 1);
             }
-            if let Some((bx, by, bw, bh)) = self.island.agent_bubble {
+            if let Some(r) = self.island.agent_bubble {
+                let (bx, by, bw, bh) = appearance::to_screen_rect(preset, r, sw);
                 region.add(bx.floor() as i32, by.floor() as i32, bw.ceil() as i32 + 1, bh.ceil() as i32 + 1);
             }
-            if let Some((bx, by, bw, bh)) = self.island.tray_bar {
+            if let Some(r) = self.island.tray_bar {
+                let (bx, by, bw, bh) = appearance::to_screen_rect(preset, r, sw);
                 region.add(bx.floor() as i32, by.floor() as i32, bw.ceil() as i32 + 1, bh.ceil() as i32 + 1);
             }
             if self.island.tray_menu_visible() {
@@ -2567,6 +2600,13 @@ impl App {
                 let mut c = config::get();
                 let v = !config::toggle_value(&c, id);
                 config::toggle_set(&mut c, id, v);
+                config::save(&c);
+                self.cfg_mtime = config::mtime();
+                self.apply_config();
+            }
+            Some(Act::SetChoice(id)) => {
+                let mut c = config::get();
+                config::choice_cycle(&mut c, id);
                 config::save(&c);
                 self.cfg_mtime = config::mtime();
                 self.apply_config();
@@ -3131,9 +3171,15 @@ impl SeatHandler for App {
 impl PointerHandler for App {
     fn pointer_frame(&mut self, _: &Connection, _: &QueueHandle<Self>, _: &wl_pointer::WlPointer, events: &[PointerEvent]) {
         for ev in events {
+            let pos = appearance::to_logical_point(
+                self.cfg.appearance,
+                ev.position.0,
+                ev.position.1,
+                SURF_W as f32,
+            );
             match ev.kind {
                 PointerEventKind::Enter { .. } | PointerEventKind::Motion { .. } => {
-                    self.ptr = ev.position;
+                    self.ptr = pos;
                     self.update_hover();
                     self.update_cursor(matches!(ev.kind, PointerEventKind::Enter { .. }));
                 }
@@ -3157,7 +3203,7 @@ impl PointerHandler for App {
                 _ => {}
             }
             match ev.kind {
-                PointerEventKind::Press { button, .. } if self.tray_press(button, ev.position) => {}
+                PointerEventKind::Press { button, .. } if self.tray_press(button, pos) => {}
                 PointerEventKind::Enter { .. } => {
                     self.hover = true;
                     self.hgen += 1;
@@ -3177,7 +3223,7 @@ impl PointerHandler for App {
                     }
                 }
                 PointerEventKind::Press { button, .. } if button == BTN_LEFT => {
-                    let hit = self.hits.iter().find(|h| h.contains(ev.position.0, ev.position.1)).copied();
+                    let hit = self.hits.iter().find(|h| h.contains(pos.0, pos.1)).copied();
                     if self.island.state == St::GifPicker && hit.map(|h| h.act) == Some(Act::GifCard(0)) {
                         self.island.set_gif_press(true);
                         self.redraw();
@@ -3200,7 +3246,7 @@ impl PointerHandler for App {
                         // press on the timeline grabs the playhead; the release seeks
                         if let Some(h) = hit {
                             if h.act == Act::SeekBar {
-                                let frac = ((ev.position.0 as f32 - h.x) / h.w).clamp(0.0, 1.0);
+                                let frac = ((pos.0 as f32 - h.x) / h.w).clamp(0.0, 1.0);
                                 self.seek_drag = Some((h.x, h.w, frac));
                                 self.press = None;
                                 self.redraw();
@@ -3212,7 +3258,7 @@ impl PointerHandler for App {
                         if let Act::Slider(k) = h.act {
                             let cur = if k == 0 { self.bright.max(0.0) } else { self.vol };
                             self.dash.drag = Some((k, h.x + 4.0, h.w - 8.0, cur));
-                            let v = self.slider_frac(k, ev.position.0);
+                            let v = self.slider_frac(k, pos.0);
                             self.set_slider(k, v);
                             self.press = None;
                             self.update_cursor(false);
@@ -3222,7 +3268,7 @@ impl PointerHandler for App {
                     if self.island.state == St::OmniCalendar {
                         if let Some(h) = hit {
                             if h.act == Act::CalEditor {
-                                self.editor_press(ev.position);
+                                self.editor_press(pos);
                                 self.press = None;
                                 continue;
                             }
@@ -3231,33 +3277,33 @@ impl PointerHandler for App {
                     if self.island.state == St::AgentChat {
                         if let Some(h) = hit {
                             if h.act == Act::AgentInput {
-                                self.agent_editor_press(ev.position);
+                                self.agent_editor_press(pos);
                                 self.press = None;
                                 continue;
                             }
                         }
                     }
-                    self.press = Some(ev.position);
+                    self.press = Some(pos);
                 }
                 PointerEventKind::Motion { .. } => {
                     if let Some((bx, bw, _)) = self.seek_drag {
-                        let frac = ((ev.position.0 as f32 - bx) / bw).clamp(0.0, 1.0);
+                        let frac = ((pos.0 as f32 - bx) / bw).clamp(0.0, 1.0);
                         self.seek_drag = Some((bx, bw, frac));
                         self.redraw();
                     }
                     if self.edit_drag {
-                        self.editor_drag(ev.position);
+                        self.editor_drag(pos);
                     }
                     if self.agent_drag {
-                        self.agent_editor_drag(ev.position);
+                        self.agent_editor_drag(pos);
                     }
                     if let Some((k, ..)) = self.dash.drag {
-                        let v = self.slider_frac(k, ev.position.0);
+                        let v = self.slider_frac(k, pos.0);
                         self.set_slider(k, v);
                     }
                 }
                 PointerEventKind::Press { button, .. } if button == BTN_RIGHT => {
-                    let hit = self.hits.iter().find(|h| h.contains(ev.position.0, ev.position.1)).copied();
+                    let hit = self.hits.iter().find(|h| h.contains(pos.0, pos.1)).copied();
                     match (self.island.state, hit.map(|h| h.act)) {
                         (St::AppLauncher, Some(Act::AppPick(i))) => {
                             self.launcher.toggle_fav_at(i as usize);
@@ -3287,10 +3333,10 @@ impl PointerHandler for App {
                 }
                 PointerEventKind::Release { button, .. } if button == BTN_LEFT => {
                     if let Some(p) = self.press.take() {
-                        let dx = ev.position.0 - p.0;
-                        let dy = ev.position.1 - p.1;
+                        let dx = pos.0 - p.0;
+                        let dy = pos.1 - p.1;
                         if dx.abs() < 6.0 && dy.abs() < 6.0 {
-                            self.click(ev.position.0, ev.position.1);
+                            self.click(pos.0, pos.1);
                         } else if dx.abs() >= 55.0 && dy.abs() < dx.abs() * 0.6 + 45.0 {
                             self.swipe(dx);
                         }
@@ -3490,6 +3536,7 @@ fn main() {
     let compositor = CompositorState::bind(&globals, &qh).expect("wl_compositor");
     let layer_shell = LayerShell::bind(&globals, &qh).expect("zwlr_layer_shell_v1");
     let shm = Shm::bind(&globals, &qh).expect("wl_shm");
+    let cfg = config::load();
 
     let surface = compositor.create_surface(&qh);
     // fractional scale + viewport: render at native resolution, display 1:1
@@ -3503,8 +3550,16 @@ fn main() {
     let layer = layer_shell.create_layer_surface(&qh, surface, Layer::Top, Some("custom-island"), None);
     layer.set_anchor(Anchor::TOP);
     layer.set_size(SURF_W, SURF_H);
-    layer.set_margin(5, 0, 0, 0);
-    layer.set_exclusive_zone(40);
+    // The Notch is flush with the top edge; Classic keeps the original 5 px float gap.
+    layer.set_margin(if cfg.appearance.top_attached() { 0 } else { 5 }, 0, 0, 0);
+    // Reserve vertical space for the resting notch so windows are not drawn under it. It equals
+    // Classic's 40 px pill, so a resting island never overlays window content in either preset.
+    let exclusive_zone = if cfg.appearance == appearance::Appearance::Notch {
+        appearance::NOTCH_ZONE.ceil() as i32
+    } else {
+        40
+    };
+    layer.set_exclusive_zone(exclusive_zone);
     layer.set_keyboard_interactivity(KeyboardInteractivity::None);
     layer.commit();
 
@@ -3522,7 +3577,6 @@ fn main() {
     let (gtx, grx) = channel::<GifMsg>();
     let (atx, arx) = channel::<AgentMsg>();
     let (agent_tx, agent_rx) = std::sync::mpsc::channel::<AgentCmd>();
-    let cfg = config::load();
     timeinfo::set_24h(cfg.clock_24h);
     let agent_enabled = cfg.agent_enabled;
     let agent_cmd = cfg.agent_cmd.clone();
