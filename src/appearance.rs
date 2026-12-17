@@ -72,9 +72,8 @@ pub const NOTCH_RADIUS: f32 = NOTCH_H / 2.0;
 /// hang below it while they are open, exactly like Classic's tall states do.
 pub const NOTCH_ZONE: f32 = NOTCH_H * NOTCH_SCALE;
 
-/// Padding of expanded content: one constant on every side, so Classic's content size is kept
-/// exactly and nothing ends up off centre.
-pub const PAD: f32 = 24.0;
+/// Maximum inset around expanded content: 5 px on every side.
+pub const PAD: f32 = 5.0;
 /// Opaque near-black panel colour.
 pub const NOTCH_BG: [u8; 3] = [6, 6, 8];
 /// Slightly raised neutral card colour used for content cards inside the notch.
@@ -374,13 +373,13 @@ mod tests {
 
     #[test]
     fn expanded_panels_keep_classics_content_size_below_the_notch() {
-        // Dashboard 380 x 336 hosted in one padding all round: its content keeps 380 x 336.
+        // Dashboard 380 x 336 with a 5 px inset on every side.
         let (w, h, r) = metrics(Appearance::Notch, 380.0, 336.0, 24.0, true);
-        assert_eq!((w, h), (428.0, 384.0));
-        assert_eq!(r, 48.0_f32); // 24 + PAD
-                                 // Calendar: the three 312 px cards plus one padding on each side.
+        assert_eq!((w, h), (390.0, 346.0));
+        assert_eq!(r, 29.0_f32); // 24 + PAD
+        // Calendar: the three 312 px cards plus the shared insets.
         let (w, h, r) = metrics(Appearance::Notch, 348.0, 312.0, 24.0, true);
-        assert_eq!((w, h, r), (396.0, 360.0, 48.0));
+        assert_eq!((w, h, r), (358.0, 322.0, 29.0));
         // Every "own surface" state is hosted, every row is not.
         for st in [
             St::Dashboard,
@@ -413,10 +412,10 @@ mod tests {
             content_rect(Appearance::Notch, 465.0, 0.0, 140.0, 40.0, false),
             (465.0, 0.0, 140.0, 40.0)
         );
-        // Expanded: one padding all round, so the content is Classic-sized and centred.
+        // Expanded: 5 px insets preserve Classic-sized content inside the panel.
         assert_eq!(
-            content_rect(Appearance::Notch, 481.0, 0.0, 428.0, 384.0, true),
-            (505.0, 24.0, 380.0, 336.0)
+            content_rect(Appearance::Notch, 481.0, 0.0, 390.0, 346.0, true),
+            (486.0, 5.0, 380.0, 336.0)
         );
         // Classic content still fills the animating island rect.
         assert_eq!(
@@ -424,16 +423,16 @@ mod tests {
             (10.0, 0.0, 140.0, 40.0)
         );
         // Inside a settled panel, the content is horizontally centred.
-        let (x, _, w, _) = content_rect(Appearance::Notch, 481.0, 0.0, 428.0, 384.0, true);
-        assert!((x - 481.0 - 24.0).abs() < 1e-4);
-        assert!((481.0 + 428.0 - x - w - 24.0).abs() < 1e-4);
+        let (x, _, w, _) = content_rect(Appearance::Notch, 481.0, 0.0, 390.0, 346.0, true);
+        assert!((x - 481.0 - 5.0).abs() < 1e-4);
+        assert!((481.0 + 390.0 - x - w - 5.0).abs() < 1e-4);
         // Inside a settled panel the content is also vertically centred in it.
-        let (_, y, _, ch) = content_rect(Appearance::Notch, 481.0, 0.0, 428.0, 384.0, true);
-        assert!((y - 24.0).abs() < 1e-4);
-        assert!((384.0 - y - ch - 24.0).abs() < 1e-4);
-        // Premium dynamic-island size, drawn 1:1: 428 x 384 on screen around Classic's 380 x 336.
+        let (_, y, _, ch) = content_rect(Appearance::Notch, 481.0, 0.0, 390.0, 346.0, true);
+        assert!((y - 5.0).abs() < 1e-4);
+        assert!((346.0 - y - ch - 5.0).abs() < 1e-4);
+        // The panel keeps Classic's 380 x 336 content with 5 px insets on every side.
         let (w, h, _) = metrics(Appearance::Notch, 380.0, 336.0, 24.0, true);
-        assert_eq!((w * NOTCH_SCALE, h * NOTCH_SCALE), (428.0, 384.0));
+        assert_eq!((w * NOTCH_SCALE, h * NOTCH_SCALE), (390.0, 346.0));
     }
 
     #[test]
@@ -453,8 +452,8 @@ mod tests {
         assert!((by + STATUS / 2.0 - NOTCH_H / 2.0).abs() < 1e-4);
         // The expanded star is embedded in the panel's right edge, vertically centred.
         assert_eq!(
-            star_pos(481.0, 0.0, 428.0, 384.0),
-            (481.0 + 428.0 - STAR_RIGHT - STAR, 176.0)
+            star_pos(481.0, 0.0, 390.0, 346.0),
+            (481.0 + 390.0 - STAR_RIGHT - STAR, 157.0)
         );
         // The time is not covered by the ring, but stays inside the notch.
         let time = 46.0; // ~ HH:MM at 17 px Bold
@@ -521,8 +520,8 @@ mod tests {
         assert_eq!(screen, (430.0, 0.0, 140.0, 40.0));
         assert_eq!(screen.3, NOTCH_ZONE);
         // An expanded dashboard hangs below the resting notch, like Classic's own panels.
-        let dash = to_screen_rect(Appearance::Notch, (481.0, 0.0, 428.0, 384.0), 1000.0);
-        assert_eq!((dash.2, dash.3), (428.0, 384.0));
+        let dash = to_screen_rect(Appearance::Notch, (481.0, 0.0, 390.0, 346.0), 1000.0);
+        assert_eq!((dash.2, dash.3), (390.0, 346.0));
         assert!(dash.3 > NOTCH_ZONE);
         // Pointer mapping is the exact inverse (the identity here, but it must stay paired with
         // `to_screen_rect` if the projection ever changes).
