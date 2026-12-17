@@ -142,7 +142,7 @@ fn draw_calendar(
     let hover = cx.hover;
     let ch = 287.0;
     let cy0 = card_y + (card_h - ch) / 2.0;
-    let notch = cx.cfg.appearance == appearance::Appearance::Notch;
+    let notch = cx.cfg.appearance.is_notch();
     let surface = if notch {
         appearance::card_bg(cx.cfg.appearance, th.c[0])
     } else {
@@ -484,7 +484,7 @@ fn draw_left(
     let th = cx.theme;
     let cal = cx.cal;
     let a = p.a;
-    let surface = if cx.cfg.appearance == appearance::Appearance::Notch {
+    let surface = if cx.cfg.appearance.is_notch() {
         appearance::card_bg(cx.cfg.appearance, th.c[0])
     } else {
         lighter(th.c[0])
@@ -597,7 +597,7 @@ fn draw_note(
     if a <= 0.001 {
         return;
     }
-    let surface = if cx.cfg.appearance == appearance::Appearance::Notch {
+    let surface = if cx.cfg.appearance.is_notch() {
         appearance::card_bg(cx.cfg.appearance, th.c[0])
     } else {
         lighter(th.c[0])

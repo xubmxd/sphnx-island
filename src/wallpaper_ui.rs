@@ -7,7 +7,7 @@ use crate::ui::{self, TextStyle};
 use crate::wallpaper::WView;
 use tiny_skia::*;
 
-pub const PICKER_H: f32 = 280.0;
+pub const PICKER_H: f32 = 260.0;
 
 fn bold(pm: &mut Pixmap, cx: &Ctx, px: f32, x: f32, cy: f32, col: [u8; 3], a: f32, s: &str) -> f32 {
     let w = draw_text(pm, &cx.fonts.bold, px, x, cy, col, a, s);
@@ -118,7 +118,7 @@ pub fn draw(
             let is_cur = *k == w.target_k();
             // inner card scale: current card grows 1.03 on hover, shrinks 0.95 while pressed
             let csc = sc * if is_cur { cur_scale } else { 1.0 };
-            let (cw, ch) = (220.0 * csc, 135.0 * csc);
+            let (cw, ch) = (200.0 * csc, 122.0 * csc);
             let ccx = ix + iw * xf;
             // wallpapers have a caption below the card, so their column sits 14 px higher
             let ccy = center_y
@@ -197,9 +197,9 @@ pub fn draw(
                     },
                     tracking: 0.0,
                 };
-                let name = elide_middle(cx, &st, &w.item_title(*idx), 190.0 * sc);
+                let name = elide_middle(cx, &st, &w.item_title(*idx), 174.0 * sc);
                 let col = if is_cur { th.c[15] } else { th.c[8] };
-                ui::centered(pm, cx.fonts, &st, ccx, center_y + 73.5 * sc, col, al, &name);
+                ui::centered(pm, cx.fonts, &st, ccx, center_y + 67.0 * sc, col, al, &name);
             }
             if op > 0.3 {
                 click.push((
@@ -221,25 +221,25 @@ pub fn draw(
     }
 
     // ---- search pill ----
-    let sx = ix + (iw - 360.0) / 2.0;
+    let sx = ix + (iw - 320.0) / 2.0;
     let sy = iy + 14.0;
-    let cy = sy + 20.0;
+    let cy = sy + 18.0;
     fill_rrect(
         pm,
         sx,
         sy,
-        360.0,
-        40.0,
-        20.0,
+        320.0,
+        36.0,
+        18.0,
         rgba([255, 255, 255], 0.08 * a),
     );
     stroke_rrect(
         pm,
         sx + 0.5,
         sy + 0.5,
-        359.0,
-        39.0,
-        20.0,
+        319.0,
+        35.0,
+        18.0,
         1.0,
         rgba([255, 255, 255], 0.04 * a),
     );
@@ -263,7 +263,7 @@ pub fn draw(
         rgba(th.c[8], a),
     );
     let tx = sx + 16.0 + 14.0 + 10.0;
-    let max_w = 360.0 - 16.0 - 14.0 - 10.0 - 16.0;
+    let max_w = 320.0 - 16.0 - 14.0 - 10.0 - 16.0;
     if w.query.is_empty() {
         let ph = if w.view == WView::Categories {
             "Search categories..."
@@ -307,7 +307,7 @@ pub fn draw(
             &cx.fonts.regular,
             14.0,
             &w.cat_name,
-            (iw - 360.0) / 2.0 - 60.0,
+            (iw - 320.0) / 2.0 - 60.0,
         );
         let nw = draw_text(
             pm,

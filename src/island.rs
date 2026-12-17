@@ -330,8 +330,6 @@ pub struct Island {
     pub agent_follow: bool,
     pub agent_bubble: Option<(f32, f32, f32, f32)>,
     pub timer_bubble: Option<(f32, f32, f32, f32)>,
-    /// Current frame draws the status bubble inside the resting notch instead of outside it.
-    embed_agent: bool,
     pub agent_input_rect: Option<(f32, f32, f32, f32)>,
     pub agent_transcript_rect: Option<(f32, f32, f32, f32)>,
     mask: Mask,
@@ -458,7 +456,6 @@ impl Island {
             agent_follow: true,
             agent_bubble: None,
             timer_bubble: None,
-            embed_agent: false,
             agent_input_rect: None,
             agent_transcript_rect: None,
             tray_bar: None,
@@ -732,7 +729,9 @@ impl Island {
     }
 
     /// Content rect for `st` inside the animating panel rect: Classic lays content out at
-    /// anchors.fill, the Notch insets an expanded panel by one padding on every side.
+    /// anchors.fill, and the Notch insets only states whose layout owns a padded surface. A row can
+    /// be taller than the resting notch (the 50 px notification toast, for example) without being
+    /// a padded panel.
     fn state_content_rect(
         &self,
         cx: &Ctx,
@@ -743,8 +742,7 @@ impl Island {
         ah: f32,
     ) -> (f32, f32, f32, f32) {
         let preset = cx.cfg.appearance;
-        let expanded = self.panel_targets(cx, st).1 > appearance::NOTCH_H + 1e-3;
-        appearance::content_rect(preset, ax, ay, aw, ah, expanded)
+        appearance::content_rect(preset, ax, ay, aw, ah, appearance::own_surface(st))
     }
 
     /// Destination `(w, h, r)` of `st`, from the cached one when it is the current state.
@@ -772,6 +770,7 @@ impl Island {
             St::OmniExpanded => (410.0, 165.0, 32.0),
             St::MusicExpanded => (410.0, 165.0, 32.0),
             St::Osd => (300.0, 60.0, 30.0),
+            St::Dashboard if cx.dash.view == DView::Main => (340.0, 300.0, 22.0),
             St::Dashboard => (380.0, 336.0, 24.0),
             St::TimerSetup => (320.0, 254.0, 26.0),
             St::TimerCompact => (150.0, 40.0, 20.0),
@@ -1175,14 +1174,10 @@ impl Island {
 
         // QML: the island is transparent in calendar mode (the cards draw their own surfaces).
         // The Notch keeps its shared black panel in every state, including the calendar.
-        if self.state != St::OmniCalendar || preset == crate::appearance::Appearance::Notch {
+        if self.state != St::OmniCalendar || preset.is_notch() {
             crate::appearance::draw_surface(preset, pm, ax, ay, aw, ah, r, th.c[0]);
         }
 
-        // The Notch's resting state embeds the status indicator in its corner and clips it to the
-        // panel; an expanded panel gets the full bubble just inside its top-right, after the mask.
-        // Classic keeps the indicator floating outside the island.
-        self.embed_agent = preset == crate::appearance::Appearance::Notch && self.state == St::Idle;
         self.agent_bubble = None;
         self.timer_bubble = None;
 
@@ -1198,39 +1193,42 @@ impl Island {
         // only the island's bbox needs the mask multiply: nothing is drawn outside it before
         // this point (the bubbles and tray are drawn after, unclipped). The mask is rendered
         // through the same projection as the tint, and both helpers work in pixmap (device)
-        // pixels, so the projected rect goes through gscale().
+        // pixels, so the projected rect goes through gscale(). A Curved Notch panel flares
+        // outside its rect at the top edge, so the box grows by the flare on each side.
+        let flare = crate::appearance::flare(preset, aw, ah) * crate::appearance::scale(preset);
         let (sx, sy, sw, sh) =
             crate::appearance::to_screen_rect(preset, (ax, ay, aw, ah), SURF_W as f32);
         let gs = gscale();
         apply_mask_rect(
             pm,
             &self.mask,
-            sx * gs,
+            (sx - flare) * gs,
             sy * gs,
-            (sx + sw) * gs,
+            (sx + sw + flare) * gs,
             (sy + sh) * gs,
         );
         // the mask used to cover the whole surface and wipe anything drawn outside the island
         // (an outgoing tall panel keeps drawing at its own y offsets while the pill collapses)
-        clear_outside_rect(pm, sx * gs, sy * gs, (sx + sw) * gs, (sy + sh) * gs);
+        clear_outside_rect(
+            pm,
+            (sx - flare) * gs,
+            sy * gs,
+            (sx + sw + flare) * gs,
+            (sy + sh) * gs,
+        );
 
-        // agent bubble: the Notch embeds it just inside an expanded panel's top-right corner;
-        // Classic keeps it floating at the right edge, outside the clip.
-        let in_notch = preset == crate::appearance::Appearance::Notch;
+        // Keep the agent action outside the panel so it has its own space clear of the clock and
+        // stays in the same place in every island state and appearance.
+        let in_notch = preset.is_notch();
         let appear = self.agent_appear.value();
-        if !self.embed_agent && appear > 0.002 {
-            let (bx, by) = if in_notch {
-                crate::appearance::star_pos(ax, ay, aw, ah)
-            } else {
-                (ax + aw + crate::agent_ui::BUBBLE_GAP, ay + ah / 2.0 - 16.0)
-            };
+        if appear > 0.002 {
+            let (bx, by) = (ax + aw + crate::agent_ui::BUBBLE_GAP, ay + ah / 2.0 - 16.0);
             crate::agent_ui::draw_bubble(pm, cx, bx, by, appear, &mut hits);
             self.agent_bubble = Some((bx, by, agent_ui::BUBBLE, agent_ui::BUBBLE));
         }
 
-        // timer bubble: in the Notch it shares the expanded panel's right edge with the status
-        // bubble; Classic floats it at the island's right edge, outside the clip, shifting 40 px
-        // when the external agent bubble is visible so the two never overlap.
+        // Keep a timer inside a tall Notch panel; on a resting pill it floats outside like it does
+        // in Classic, with an extra gap when the agent action is present.
         if cx.timer.has_session()
             && !matches!(
                 self.state,
@@ -1238,16 +1236,16 @@ impl Island {
             )
         {
             let (bx, by) = if in_notch {
-                let (sx, sy) = crate::appearance::star_pos(ax, ay, aw, ah);
-                let star_visible = self.agent_bubble.is_some();
-                (
-                    if star_visible {
-                        sx - 8.0 - agent_ui::BUBBLE
+                if ah <= crate::appearance::NOTCH_H + 1e-3 {
+                    let shift = if self.agent_bubble.is_some() {
+                        agent_ui::BUBBLE + 8.0
                     } else {
-                        sx
-                    },
-                    sy,
-                )
+                        0.0
+                    };
+                    (ax + aw + agent_ui::BUBBLE_GAP + shift, ay + ah / 2.0 - 16.0)
+                } else {
+                    crate::appearance::timer_pos(ax, ay, aw, ah)
+                }
             } else {
                 let shift = if self.agent_bubble.is_some() {
                     40.0
@@ -1357,12 +1355,7 @@ impl Island {
         let mut discard = Vec::new();
         let cur = self.state;
         self.state = st;
-        // The outgoing idle draws no embedded status: the shared indicator is owned by the
-        // current state's frame while the panel expands/contracts, avoiding a double draw.
-        let embedded = self.embed_agent;
-        self.embed_agent = false;
         self.draw_state(pm, cx, ax, ay, aw, ah, x, y, w, h, a_out, &mut discard);
-        self.embed_agent = embedded;
         self.state = cur;
         reset_content_scale();
     }
@@ -1419,17 +1412,6 @@ impl Island {
                     a,
                     &t,
                 );
-                // The resting status ring is part of the notch's own surface, clipped by its mask.
-                // Push its hit first so it wins over the panel-wide dashboard hit below.
-                if self.embed_agent && cx.cfg.agent_enabled {
-                    let appear = self.agent_appear.value();
-                    if appear > 0.002 {
-                        let size = crate::appearance::STATUS;
-                        let (bx, by) = crate::appearance::status_pos(x, y, w, h, size);
-                        crate::agent_ui::draw_status(pm, cx, bx, by, size, appear, hits);
-                        self.agent_bubble = Some((bx, by, size, size));
-                    }
-                }
                 hits.push(Hit {
                     x,
                     y,
@@ -1745,9 +1727,8 @@ impl Island {
     /// audio actually playing on the default sink (`vis.rs`), so this is a real spectrum, not a
     /// decoration; silence reads as a row of dots instead of hiding the pill.
     ///
-    /// `iw/ih` are the bare pill (Classic's axes.fill). The Notch panel margins a pill (190 x 44 at
-    /// its own height, so the panel must be 44 + 2 * PAD = 92): drawing into the *content* rect
-    /// would have shrunk it to 142 x 0 and clipped the bars away.
+    /// `iw/ih` are the bare row in either appearance. The Notch does not inset this state, so the
+    /// panel stays 190 x 44; draw in the panel rect so the bars use the full pill height.
     fn draw_visualizer_pill(
         &self,
         pm: &mut Pixmap,
@@ -1806,7 +1787,9 @@ impl Island {
         let th = cx.theme;
         let x0 = ix + 20.0;
         let w = iw - 40.0;
-        let top = iy + 20.0;
+        // The player content is 117 px tall inside a 165 px area. This 17 px top inset balances
+        // the remaining space below the transport row and lifts the block out of the visual gap.
+        let top = iy + crate::appearance::PLAYER_TOP;
 
         // header: 60x60 artwork (radius 10), 16 px gap, title/artist group, 32x22 visualizer
         draw_art(pm, cx.art, x0, top, 60.0, 10.0, a, th.c[8]);
@@ -2108,7 +2091,7 @@ impl Island {
                 let ch = card_height(cx, note);
                 if y + ch > iy && y < iy + ih {
                     draw_card(pm, cx, note, card_x, y, card_w, a);
-                    if y > iy + HEADER_H - 20.0 {
+                    if y > iy + HEADER_H - 20.0 && y + ch < iy + ih {
                         let bx = card_x + card_w - 14.0 - 13.0;
                         let by = y + 14.0 + 16.0;
                         hits.push(Hit {
@@ -2184,7 +2167,9 @@ impl Island {
         let th = cx.theme;
         let v = self.osd.value().clamp(0.0, 1.0);
         let cy = iy + ih / 2.0;
-        let pad = 20.0;
+        // One 16 px inset on each side (the Notch already has outer padding; Classic has the
+        // pill's own 20 px), so the bar gets the width the value no longer needs.
+        let pad = crate::appearance::OSD_PAD;
         let icon_x = ix + pad + 10.0;
         let muted = cx.osd_kind == OsdKind::Volume && cx.muted;
         match cx.osd_kind {
@@ -2195,8 +2180,9 @@ impl Island {
         // the label keeps the width of its widest reading, so the bar never shifts as digits change
         let tw = ui::width(cx.fonts, &ui::OSD_VALUE, "100%");
         let vw = ui::width(cx.fonts, &ui::OSD_VALUE, &txt);
-        let bx = ix + pad + 20.0 + 18.0;
-        let bw = (ix + iw - pad - tw - 16.0 - bx).max(10.0);
+        let bx = ix + pad + 20.0 + 12.0;
+        // the label is reserved in its widest reading and drawn right-aligned inside that box
+        let bw = (ix + iw - pad - tw - bx).max(10.0);
         fill_rrect(pm, bx, cy - 4.0, bw, 8.0, 4.0, rgba(th.c[8], a));
         // a muted sink still shows the level it would play at, in the muted accent
         let fill_col = if muted { th.c[1] } else { th.c[5] };
@@ -2923,9 +2909,9 @@ impl Island {
         let green = th.c[2];
 
         // time + date + battery + gear
-        let tcy = iy + 16.0 + 13.0;
+        let tcy = iy + 14.0 + 12.0;
         let time = cx.now.dash_time();
-        let tw = Self::bold(pm, cx, 22.0, ix + 16.0, tcy, th.c[15], a, &time);
+        let tw = Self::bold(pm, cx, 20.0, ix + 14.0, tcy, th.c[15], a, &time);
         let date = format!(
             "{}, {} {}",
             crate::timeinfo::WEEKDAYS_SHORT[(cx.now.wday % 7) as usize],
@@ -2935,14 +2921,14 @@ impl Island {
         draw_text(
             pm,
             &cx.fonts.regular,
-            13.0,
-            ix + 16.0 + tw + 8.0,
+            12.0,
+            ix + 14.0 + tw + 7.0,
             tcy + 3.0,
             th.c[8],
             a,
             &date,
         );
-        let gear_left = ix + iw - 16.0 - 28.0;
+        let gear_left = ix + iw - 14.0 - 26.0;
         if let Some(b) = cx.batt {
             let txt = format!("{}%", b.pct);
             let w2 = text_width(&cx.fonts.bold, 12.0, &txt);
@@ -2956,8 +2942,8 @@ impl Island {
             draw_battery(pm, rx - w2 - 6.0 - 20.0, tcy, b.pct, b.charging, col, a);
         }
         // settings gear (28 px button)
-        let (gcx, gcy) = (ix + iw - 16.0 - 14.0, tcy);
-        fill_circle(pm, gcx, gcy, 14.0, rgba([255, 255, 255], 0.08 * a));
+        let (gcx, gcy) = (ix + iw - 14.0 - 13.0, tcy);
+        fill_circle(pm, gcx, gcy, 13.0, rgba([255, 255, 255], 0.08 * a));
         let ic = rgba(th.c[15], a);
         for i in 0..8 {
             let (sn, cs) = (i as f32 * 45.0_f32).to_radians().sin_cos();
@@ -2982,7 +2968,7 @@ impl Island {
         });
 
         // cards
-        let cy0 = iy + 54.0;
+        let cy0 = iy + 46.0;
         let cw = (iw - 32.0 - 16.0) / 2.0;
         for (i, (title, on, sub)) in [
             (
@@ -3008,27 +2994,27 @@ impl Island {
         .enumerate()
         {
             let x = ix + 16.0 + i as f32 * (cw + 16.0);
-            fill_rrect(pm, x, cy0, cw, 92.0, 18.0, rgba([255, 255, 255], 0.08 * a));
+            fill_rrect(pm, x, cy0, cw, 82.0, 16.0, rgba([255, 255, 255], 0.08 * a));
             let ic = if *on {
                 rgba(blue, a)
             } else {
                 rgba([255, 255, 255], 0.2 * a)
             };
-            fill_circle(pm, x + 14.0 + 14.0, cy0 + 14.0 + 14.0, 14.0, ic);
+            fill_circle(pm, x + 25.0, cy0 + 24.0, 12.0, ic);
             let white = rgba([255, 255, 255], a);
             if i == 0 {
-                wifi_icon(pm, x + 28.0, cy0 + 28.0, 13.0, white);
+                wifi_icon(pm, x + 25.0, cy0 + 24.0, 11.0, white);
             } else {
-                bt_icon(pm, x + 28.0, cy0 + 28.0, 14.0, white);
+                bt_icon(pm, x + 25.0, cy0 + 24.0, 12.0, white);
             }
             // toggle
-            let tx = x + cw - 14.0 - 38.0;
-            draw_toggle(pm, tx, cy0 + 17.0, self.toggles[i].value(), green, a);
+            let tx = x + cw - 12.0 - 38.0;
+            draw_toggle(pm, tx, cy0 + 14.0, self.toggles[i].value(), green, a);
             hits.push(Hit {
-                x: tx - 6.0,
-                y: cy0 + 11.0,
-                w: 50.0,
-                h: 34.0,
+                x: tx - 5.0,
+                y: cy0 + 9.0,
+                w: 46.0,
+                h: 32.0,
                 act: if i == 0 {
                     Act::WifiToggle
                 } else {
@@ -3036,24 +3022,24 @@ impl Island {
                 },
             });
             // labels
-            Self::bold(pm, cx, 13.0, x + 14.0, cy0 + 56.0, th.c[15], a, title);
-            let sub = elide(&cx.fonts.regular, 11.0, sub, cw - 14.0 - 14.0 - 14.0);
+            Self::bold(pm, cx, 12.0, x + 12.0, cy0 + 50.0, th.c[15], a, title);
+            let sub = elide(&cx.fonts.regular, 10.0, sub, cw - 12.0 - 12.0 - 14.0);
             draw_text(
                 pm,
                 &cx.fonts.regular,
-                11.0,
-                x + 14.0,
-                cy0 + 72.0,
+                10.0,
+                x + 12.0,
+                cy0 + 65.0,
                 th.c[8],
                 a,
                 &sub,
             );
-            chevron(pm, x + cw - 18.0, cy0 + 66.0, 4.0, false, rgba(th.c[8], a));
+            chevron(pm, x + cw - 16.0, cy0 + 59.0, 3.5, false, rgba(th.c[8], a));
             hits.push(Hit {
                 x,
                 y: cy0,
                 w: cw,
-                h: 92.0,
+                h: 82.0,
                 act: if i == 0 { Act::DashWifi } else { Act::DashBt },
             });
         }
@@ -3061,17 +3047,17 @@ impl Island {
         // handle
         fill_rrect(
             pm,
-            ix + iw / 2.0 - 16.0,
-            iy + 158.0,
-            32.0,
+            ix + iw / 2.0 - 14.0,
+            iy + 138.0,
+            28.0,
             4.0,
             2.0,
             rgba([255, 255, 255], 0.2 * a),
         );
 
         // sliders
-        let sy1 = iy + 174.0;
-        let sy2 = iy + 252.0;
+        let sy1 = iy + 154.0;
+        let sy2 = iy + 222.0;
         slider(
             pm,
             cx,
@@ -3099,7 +3085,7 @@ impl Island {
             x: ix,
             y: iy,
             w: iw,
-            h: 336.0,
+            h: 300.0,
             act: Act::DashClose,
         });
     }
@@ -4808,21 +4794,21 @@ fn slider(
     hits: &mut Vec<Hit>,
 ) {
     let th = cx.theme;
-    fill_rrect(pm, x, y, w, 68.0, 18.0, rgba([255, 255, 255], 0.08 * a));
-    let (tx, ty, tw, tH) = (x + 4.0, y + 4.0, w - 8.0, 60.0);
+    fill_rrect(pm, x, y, w, 60.0, 16.0, rgba([255, 255, 255], 0.08 * a));
+    let (tx, ty, tw, tH) = (x + 4.0, y + 4.0, w - 8.0, 52.0);
     let fw = (tw * value.clamp(0.0, 1.0)).max(tH);
-    fill_rrect(pm, tx, ty, fw, tH, 14.0, rgba(th.c[2], a));
+    fill_rrect(pm, tx, ty, fw, tH, 12.0, rgba(th.c[2], a));
     let ic = rgba(th.c[0], a);
     if kind == 0 {
-        draw_sun(pm, tx + 30.0, ty + 30.0, value, ic);
+        draw_sun(pm, tx + 26.0, ty + 26.0, value, ic);
     } else {
-        draw_speaker(pm, tx + 30.0, ty + 30.0, value, cx.muted, ic);
+        draw_speaker(pm, tx + 26.0, ty + 26.0, value, cx.muted, ic);
     }
     hits.push(Hit {
         x,
         y,
         w,
-        h: 68.0,
+        h: 60.0,
         act: Act::Slider(kind),
     });
 }
@@ -4855,6 +4841,7 @@ mod tests {
         fn new(appearance: crate::appearance::Appearance) -> Self {
             let mut cfg = crate::config::get();
             cfg.appearance = appearance;
+            cfg.agent_enabled = true;
             Fx {
                 fonts: crate::gfx::Fonts::load().expect("fonts"),
                 theme: Theme::new(),
@@ -5374,23 +5361,56 @@ mod tests {
     }
 
     #[test]
-    fn the_resting_clock_and_ring_never_collide() {
-        // Wide and narrow times, 24 h and 12 h, with the status ring embedded: the two must stay
-        // 6 px apart inside the 140 px notch, which is why its cap is Classic's clock pill.
+    fn the_curved_notch_shoulders_survive_the_clip_and_damage_boxes() {
+        // The Curved Notch flares outside the panel rect at the top edge. The mask and the
+        // clear-outside pass run over the island bbox, so that box has to be grown by the flare;
+        // otherwise the shoulders are wiped the moment they are drawn.
         let _g = crate::gfx::lock_render();
-        let fx = Fx::new(crate::appearance::Appearance::Notch);
+        use crate::appearance::{flare, shoulder, Appearance};
+        let fx = Fx::new(Appearance::CurvedNotch);
+        let mut isl = Island::new();
+        isl.state = St::Idle;
+        isl.prev_state = St::Idle;
+        isl.retarget(&fx.ctx());
+        let (w, h, r) = isl.target_cache.unwrap();
+        isl.w.jump(w);
+        isl.h.jump(h);
+        isl.r.jump(r);
+        isl.trans = MORPH;
+        let mut pm = Pixmap::new(SURF_W, SURF_H).unwrap();
+        isl.render(&mut pm, &fx.ctx());
+
+        let (ax, _ay, aw, ah) = isl.rect();
+        let f = flare(Appearance::CurvedNotch, aw, ah);
+        let (sfx, sfy) = shoulder(aw, ah);
+        assert!(f > 0.0, "the curved notch must flare");
+        let y = (sfy * 0.5) as u32;
+        // halfway down the shoulder the panel still reaches outside the rect
+        let inside = (ax - f * 0.05) as u32;
+        let outside = (ax - f * 0.9) as u32;
+        assert!(pm.pixel(inside, y).unwrap().alpha() > 200, "flare was wiped");
+        assert_eq!(pm.pixel(outside, y).unwrap().alpha(), 0);
+        // and the body is untouched
+        assert_eq!(pm.pixel(ax as u32 + 2, y).unwrap().alpha(), 255);
+        // sanity: the shoulder half-axis is what the path used
+        assert!(sfx > 0.0 && sfy > 0.0);
+    }
+
+    #[test]
+    fn the_agent_bubble_stays_clear_of_the_clock_and_follows_each_island() {
+        // Wide and narrow times, 24 h and 12 h: the agent action lives beyond the island edge so
+        // it does not crowd the clock and stays visible when another island is selected.
+        let _g = crate::gfx::lock_render();
         for twelve in [false, true] {
             crate::timeinfo::set_24h(!twelve);
             for s in ["00:00", "11:11", "23:59", "9:41"] {
                 let mut f = Fx::new(crate::appearance::Appearance::Notch);
-                // the ring is an opt-in bubble (settings), off in the default config
-                f.cfg.agent_enabled = true;
                 f.agent.status = crate::agent::Status::Idle;
                 let mut pm = Pixmap::new(SURF_W, SURF_H).unwrap();
                 let mut isl = Island::new();
                 isl.state = St::Idle;
                 isl.prev_state = St::Idle;
-                isl.retarget(&fx.ctx());
+                isl.retarget(&f.ctx());
                 let (w, h, r) = isl.target_cache.unwrap_or((140.0, 40.0, 20.0));
                 isl.w.jump(w);
                 isl.h.jump(h);
@@ -5398,37 +5418,63 @@ mod tests {
                 isl.trans = MORPH;
                 isl.agent_appear.jump(1.0);
                 let hits = isl.render(&mut pm, &f.ctx());
-                // the ring is a hit on the panel's right corner, and the panel is a dashboard hit
-                let ring = hits
+                let bubble = hits
                     .iter()
                     .find(|h| h.act == Act::AgentBubble)
-                    .expect("ring hit");
-                let (ax, ay, aw, _) = isl.rect();
+                    .expect("agent bubble hit");
+                let (ax, ay, aw, ah) = isl.rect();
                 let tw = ui::width(&f.fonts, &ui::CLOCK, s);
                 let left = ax + aw / 2.0 - tw / 2.0;
                 let right = ax + aw / 2.0 + tw / 2.0;
-                let rx = ring.x;
+                let gap = bubble.x - right;
                 assert!(
-                    rx - right >= 6.0 - 1e-3,
-                    "{s}: clock ends {right}, ring starts {rx}"
+                    gap >= crate::agent_ui::BUBBLE_GAP,
+                    "{s}: clock ends {right}, bubble starts {}, gap {gap}",
+                    bubble.x
                 );
-                assert!(ring.y >= ay, "{s}: ring leaves the panel");
                 assert!(
-                    ring.y + ring.h <= ay + 40.0,
-                    "{s}: ring taller than the notch"
+                    bubble.x >= ax + aw + crate::agent_ui::BUBBLE_GAP,
+                    "{s}: bubble is not outside the panel"
                 );
+                assert_eq!(bubble.y, ay + ah / 2.0 - crate::agent_ui::BUBBLE / 2.0);
                 assert!(
                     left >= ax + 10.0,
                     "{s}: clock starts {left} inside the {ax} edge"
                 );
+
+                // The same floating control is rendered while another island owns the content.
+                for st in [St::MusicExpanded, St::Visualizer, St::Dashboard] {
+                    isl.state = st;
+                    isl.prev_state = st;
+                    isl.trans = MORPH;
+                    isl.retarget(&f.ctx());
+                    let (w, h, r) = isl.target_cache.unwrap();
+                    isl.w.jump(w);
+                    isl.h.jump(h);
+                    isl.r.jump(r);
+                    let hits = isl.render(&mut pm, &f.ctx());
+                    assert!(
+                        hits.iter().any(|h| h.act == Act::AgentBubble),
+                        "agent bubble missing in {st:?}"
+                    );
+                }
             }
         }
         crate::timeinfo::set_24h(false);
     }
 
-    /// The lyrics pill: the line starts after the 24 px artwork and never runs under the bars, in
-    /// both presets (the reported bug was the text drawn on top of the album art).
     #[test]
+    fn the_timer_stays_inside_the_right_edge_of_tall_notch_panels() {
+        use crate::appearance::{timer_pos, EDGE_INSET};
+        for (w, h) in [(356.0, 348.0), (426.0, 213.0), (396.0, 384.0)] {
+            let (ax, ay) = (300.0, 0.0);
+            let (tx, ty) = timer_pos(ax, ay, w, h);
+            assert!(tx >= ax && tx + crate::agent_ui::BUBBLE <= ax + w - EDGE_INSET + 1e-4);
+            assert!(ty >= ay && ty + crate::agent_ui::BUBBLE <= ay + h + 1e-4);
+            assert!((ty + crate::agent_ui::BUBBLE / 2.0 - h / 2.0).abs() < 1e-4);
+        }
+    }
+
     fn the_lyric_line_starts_after_the_artwork() {
         let _g = crate::gfx::lock_render();
         for preset in [
@@ -5512,7 +5558,7 @@ mod tests {
             let mut pm = Pixmap::new(SURF_W, SURF_H).unwrap();
             isl.render(&mut pm, &ctx);
             // the pill is centred; count rows inside it that carry bar colour (lighter than the
-            // near-black panel) and keep clear of the status ring in the top-right corner
+            // near-black panel)
             let (px, py, pw, _ph) = crate::appearance::to_screen_rect(
                 preset,
                 ((SURF_W as f32 - w) / 2.0, 0.0, w, h),

@@ -634,7 +634,7 @@ impl App {
                 self.layer.set_margin(top, 0, 0, 0);
                 // The Notch reserves exactly the resting notch, so a resting island never
                 // overlays windows; expanded panels are overlays, like Classic's.
-                let exclusive_zone = if c.appearance == appearance::Appearance::Notch {
+                let exclusive_zone = if c.appearance.top_attached() {
                     appearance::NOTCH_ZONE.ceil() as i32
                 } else {
                     40
@@ -2326,7 +2326,7 @@ impl App {
     fn after_remove(&mut self) {
         if self.store.list.is_empty() {
             match self.island.state {
-                St::NotificationPill => return self.go(St::Idle),
+                St::NotificationPill => return self.go_nret(),
                 St::NotificationExpanded => return self.go_nret(),
                 _ => {}
             }
@@ -2392,8 +2392,11 @@ impl App {
         let preset = self.cfg.appearance;
         let sc = appearance::scale(preset);
         let sw = SURF_W as f32;
-        let (ix, _, iw, _) = appearance::to_screen_rect(preset, self.island.rect(), sw);
-        let (mut x0, mut x1) = (ix, ix + iw);
+        let (rx, _, rw, rh) = self.island.rect();
+        // a Curved Notch flares outside its rect at the top edge, so the damage band must cover it
+        let flare = appearance::flare(preset, rw, rh) * sc;
+        let (ix, _, iw, _) = appearance::to_screen_rect(preset, (rx, 0.0, rw, rh), sw);
+        let (mut x0, mut x1) = (ix - flare, ix + iw + flare);
         if let Some(r) = self.island.timer_bubble {
             let (bx, _, bw, _) = appearance::to_screen_rect(preset, r, sw);
             x1 = x1.max(bx + bw);
@@ -2500,12 +2503,17 @@ impl App {
         // input region follows the island rect; everything else click-through
         let sw = SURF_W as f32;
         let preset = self.cfg.appearance;
-        let (x, y, w, h) = appearance::to_screen_rect(preset, self.island.rect(), sw);
+        let rect = self.island.rect();
+        // the Curved Notch shoulders are part of the panel, so they take clicks too
+        let flare = appearance::flare(preset, rect.2, rect.3) * appearance::scale(preset);
+        let (x, y, w, h) = appearance::to_screen_rect(preset, rect, sw);
         if let Ok(region) = Region::new(&self.compositor) {
+            let x0 = (x - flare).max(0.0);
+            let x1 = (x + w + flare).min(sw);
             region.add(
-                x.floor() as i32,
+                x0.floor() as i32,
                 y.floor() as i32,
-                w.ceil() as i32 + 1,
+                (x1 - x0).ceil() as i32 + 1,
                 h.ceil() as i32 + 1,
             );
             if let Some(r) = self.island.timer_bubble {
@@ -3947,7 +3955,7 @@ fn main() {
     layer.set_margin(if cfg.appearance.top_attached() { 0 } else { 5 }, 0, 0, 0);
     // Reserve vertical space for the resting notch so windows are not drawn under it. It equals
     // Classic's 40 px pill, so a resting island never overlays window content in either preset.
-    let exclusive_zone = if cfg.appearance == appearance::Appearance::Notch {
+    let exclusive_zone = if cfg.appearance.top_attached() {
         appearance::NOTCH_ZONE.ceil() as i32
     } else {
         40

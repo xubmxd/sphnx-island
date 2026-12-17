@@ -152,38 +152,6 @@ pub fn draw_bubble(pm: &mut Pixmap, cx: &Ctx, x: f32, y: f32, t: f32, hits: &mut
     }
 }
 
-/// The status indicator resting in the notch's corner: a `size` wide ring on the panel's own
-/// surface (the notch is already black, so there is no extra disc), plus the shared badge. Sized
-/// by its box instead of the 32 px bubble, which is too large for the half-height notch.
-pub fn draw_status(
-    pm: &mut Pixmap,
-    cx: &Ctx,
-    x: f32,
-    y: f32,
-    size: f32,
-    t: f32,
-    hits: &mut Vec<Hit>,
-) {
-    let th = cx.theme;
-    let a = t.clamp(0.0, 1.0);
-    let k = size / BUBBLE;
-    let (mx, my) = (x + size / 2.0, y + size / 2.0);
-    set_local_transform(0.5 + 0.5 * a, mx, my, 0.0);
-    draw_ring(pm, cx, mx, my, 15.0 * k, (2.5f32 * k).max(1.0), a);
-    sparkle(pm, mx, my, 7.5 * k, rgba(th.c[15], a));
-    draw_badge(pm, cx, x + size - 4.0 * k, y + 4.0 * k, a);
-    reset_local_transform();
-    if t > 0.2 {
-        hits.push(Hit {
-            x,
-            y,
-            w: size,
-            h: size,
-            act: Act::AgentBubble,
-        });
-    }
-}
-
 /// Status ring around `(mx, my)`: neutral track, accent (or rotating arc while busy) progress.
 fn draw_ring(pm: &mut Pixmap, cx: &Ctx, mx: f32, my: f32, r: f32, lw: f32, a: f32) {
     let th = cx.theme;

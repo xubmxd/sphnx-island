@@ -6,6 +6,8 @@
 //! `style` / `draw_surface` / `clip_path`).
 
 use crate::gfx::{rgba, rrect_path, tf};
+
+use crate::agent_ui::BUBBLE;
 use serde::{Deserialize, Serialize};
 use tiny_skia::{Color, FillRule, Paint, Path, PathBuilder, Pixmap, Stroke};
 
@@ -19,6 +21,10 @@ pub enum Appearance {
     /// Written as `"notch"`; the draft name `"capsule"` in an existing config still loads.
     #[serde(alias = "capsule")]
     Notch,
+    /// A top-attached expanded panel whose sides flare outward into the screen's top edge through
+    /// concave shoulders, with straight sides below and pronounced rounded bottom corners.
+    #[serde(rename = "curved-notch")]
+    CurvedNotch,
 }
 
 impl Default for Appearance {
@@ -28,12 +34,17 @@ impl Default for Appearance {
 }
 
 impl Appearance {
-    pub const ALL: [Appearance; 2] = [Appearance::Classic, Appearance::Notch];
+    pub const ALL: [Appearance; 3] = [
+        Appearance::Classic,
+        Appearance::Notch,
+        Appearance::CurvedNotch,
+    ];
 
     pub fn label(self) -> &'static str {
         match self {
             Appearance::Classic => "Classic",
             Appearance::Notch => "Notch",
+            Appearance::CurvedNotch => "Curved Notch",
         }
     }
 
@@ -45,9 +56,14 @@ impl Appearance {
         Self::ALL[(self.index() + 1) % Self::ALL.len()]
     }
 
-    /// Attached to the very top edge (the layer margin is zero and the top edge is not rounded).
+    /// The notch presets attach to the very top edge with zero layer margin.
     pub fn top_attached(self) -> bool {
-        matches!(self, Appearance::Notch)
+        self.is_notch()
+    }
+
+    /// Both notch presets share the attached black panel presentation.
+    pub fn is_notch(self) -> bool {
+        matches!(self, Appearance::Notch | Appearance::CurvedNotch)
     }
 }
 
@@ -55,11 +71,10 @@ impl Appearance {
 /// `NOTCH_SCALE` about the top centre; everything the island draws (panel, content, text, icons,
 /// tray) goes through that one projection, so content stays crisp and nothing needs a second scale.
 ///
-/// The resting box is Classic's clock pill, 1:1: `140 x 40`, radius 20 (a semicircular bottom). The
-/// same height is the hard constraint, because that height is the layer's exclusive zone: anything
-/// taller covers window content. `NOTCH_SCALE` is the projection factor and is `1.0` for exactly
-/// that reason. A notch drawn smaller (a laptop-style notch, say) would be a notch most people
-/// never notice, and shrinking the projection also shrinks every glyph with it.
+/// The resting box is Classic's clock pill, 1:1: `140 x 40`. Both notch presets keep those resting
+/// dimensions. The shared height is the hard constraint, because that height is the layer's
+/// exclusive zone: anything taller covers window content. `NOTCH_SCALE` is `1.0` so the notch stays
+/// visible and every glyph stays full size.
 pub const NOTCH_SCALE: f32 = 1.0;
 pub const NOTCH_W: f32 = 140.0;
 pub const NOTCH_H: f32 = 40.0;
@@ -72,26 +87,30 @@ pub const NOTCH_RADIUS: f32 = NOTCH_H / 2.0;
 /// hang below it while they are open, exactly like Classic's tall states do.
 pub const NOTCH_ZONE: f32 = NOTCH_H * NOTCH_SCALE;
 
-/// Maximum inset around expanded content: 5 px on every side.
-pub const PAD: f32 = 5.0;
+/// Maximum side inset around expanded content.
+pub const PAD_X: f32 = 5.0;
+/// Maximum top and bottom inset around expanded content.
+pub const PAD_Y: f32 = 5.0;
+/// Bottom-corner radius used by expanded Curved Notch panels.
+pub const CURVED_NOTCH_EXPANDED_RADIUS: f32 = 48.0;
+/// How far the Curved Notch's shoulders reach past the panel's side at the very top edge, and how
+/// far down the side the shoulder curve runs. The sides flare outward into the screen edge instead
+/// of meeting it square, which is what makes the preset read as a curved notch.
+pub const CURVED_NOTCH_FLARE_X: f32 = 26.0;
+pub const CURVED_NOTCH_FLARE_Y: f32 = 46.0;
 /// Opaque near-black panel colour.
 pub const NOTCH_BG: [u8; 3] = [6, 6, 8];
 /// Slightly raised neutral card colour used for content cards inside the notch.
 pub const NOTCH_CARD_BG: [u8; 3] = [18, 18, 22];
 
-/// Resting status indicator in the notch's top-right corner. It is half a star: a 20 px ring, its
-/// top at 6 px, clear of the time on the left.
-pub const STATUS_INSET: f32 = 6.0;
-pub const STATUS: f32 = 20.0;
-/// Expanded panels embed the full 32 px status bubble in their right edge.
-pub const STAR: f32 = 32.0;
-pub const STAR_RIGHT: f32 = 16.0;
+/// Inset of a timer bubble placed inside a tall Notch panel.
+pub const EDGE_INSET: f32 = 6.0;
 
 /// Logical -> screen projection about the top centre of the surface. Classic is the identity.
 pub fn scale(preset: Appearance) -> f32 {
     match preset {
         Appearance::Classic => 1.0,
-        Appearance::Notch => NOTCH_SCALE,
+        Appearance::Notch | Appearance::CurvedNotch => NOTCH_SCALE,
     }
 }
 
@@ -132,24 +151,26 @@ pub fn to_logical_point(preset: Appearance, x: f64, y: f64, surf_w: f32) -> (f64
 pub fn content_width(preset: Appearance, panel_w: f32) -> f32 {
     match preset {
         Appearance::Classic => panel_w,
-        Appearance::Notch => (panel_w - 2.0 * PAD).max(0.0),
+        Appearance::Notch | Appearance::CurvedNotch => (panel_w - 2.0 * PAD_X).max(0.0),
     }
 }
 
-/// Top-left of the resting status ring in the logical notch rect: inset from its top-right
-/// corner and vertically centred, so the ring lines up with the time beside it.
-pub fn status_pos(x: f32, y: f32, w: f32, h: f32, size: f32) -> (f32, f32) {
-    (x + w - STATUS_INSET - size, y + ((h - size) / 2.0).max(0.0))
-}
-
-/// Top-left of the full-size bubble embedded in an expanded panel's right edge (vertically
-/// centred).
-pub fn star_pos(x: f32, y: f32, w: f32, h: f32) -> (f32, f32) {
-    (x + w - STAR_RIGHT - STAR, y + ((h - STAR) / 2.0).max(0.0))
+/// Timer position in a tall Notch panel: inset from the right edge and vertically centred.
+pub fn timer_pos(x: f32, y: f32, w: f32, h: f32) -> (f32, f32) {
+    (
+        x + w - EDGE_INSET - BUBBLE,
+        y + ((h - BUBBLE) / 2.0).max(0.0),
+    )
 }
 
 /// A state whose layout carries its own padded surface (a card or picker) instead of being a
-/// single row inside the pill. Those panels grow downward at the notch.
+/// single row inside the pill. These states use the shared 5 px inset on every side.
+///
+/// The expanded player is here for the same reason although it is not a card: its own insets
+/// (artwork, timeline, transport) are unchanged by the preset, so at the notch it sits in the
+/// padded content box and the island grows by `PAD_X` horizontally and `PAD_Y` vertically. Its
+/// layout must not be re-centred for the larger panel: the block keeps Classic's place inside the
+/// padded box.
 pub fn own_surface(st: crate::island::St) -> bool {
     use crate::island::St;
     matches!(
@@ -162,7 +183,43 @@ pub fn own_surface(st: crate::island::St) -> bool {
             | St::AppLauncher
             | St::Notifications
             | St::TimerSetup
+            | St::OmniExpanded
+            | St::MusicExpanded
     )
+}
+
+/// Side inset of the volume / brightness OSD row. It is a pill, not a card: the Notch pads its
+/// panel already, so the row needs the same 16 px as Classic.
+pub const OSD_PAD: f32 = 16.0;
+
+/// Top inset of the expanded player's block (artwork, timeline, transport). The block has no frame
+/// under the transport row, so the original 20 px inset read as bottom-heavy; 17 px lifts the
+/// block by 3 px. The Notch preserves that position inside the content box and adds the shared
+/// insets around the panel.
+pub const PLAYER_TOP: f32 = 17.0;
+
+/// Half-axes `(fx, fy)` of the concave shoulder fillet at each top corner of a Curved Notch
+/// panel. `fx` is how far the top edge reaches beyond the panel side, `fy` how far down the side
+/// the flare runs. Both shrink with the panel so short rows (the resting pill, the OSD) keep a
+/// sane corner: the flare never eats the straight side, and a narrow panel never flares wider
+/// than a tenth of its width on each side.
+pub fn shoulder(w: f32, h: f32) -> (f32, f32) {
+    let fy = CURVED_NOTCH_FLARE_Y.min(h * 0.5).max(0.0);
+    let fx = CURVED_NOTCH_FLARE_X
+        .min(w * 0.1)
+        .min(fy * 0.6)
+        .max(0.0);
+    (fx, fy)
+}
+
+/// Horizontal extension of the drawn panel beyond its rect at the top edge. Classic and Notch are
+/// zero; the Curved Notch flares out by `shoulder().0` on each side, so the mask and the damage
+/// box have to grow by that much.
+pub fn flare(preset: Appearance, w: f32, h: f32) -> f32 {
+    match preset {
+        Appearance::CurvedNotch => shoulder(w, h).0,
+        Appearance::Classic | Appearance::Notch => 0.0,
+    }
 }
 
 /// Style parameters derived from the active preset.
@@ -176,19 +233,25 @@ pub struct SurfaceStyle {
 
 /// Apply the preset's geometric rules to a state's Classic size.
 /// Classic keeps the size untouched. Notch:
-/// * an entity with its own surface grows downward: `w + 2 * PAD x h + 2 * PAD`, so expanded panels
-///   keep Classic's content proportions and always start below the notch;
+/// * an entity with its own surface grows downward: `w + 2 * PAD_X x h + 2 * PAD_Y`, so expanded
+///   panels keep Classic's content dimensions and always start below the notch;
 /// * any other row is at least the resting notch: `max(notch, w) x max(40, h)`, so the resting
 ///   state is the notch and a row only grows sideways when its content needs the room.
+/// Curved Notch keeps those size rules and uses a dedicated expanded bottom-corner radius.
 pub fn metrics(preset: Appearance, w: f32, h: f32, r: f32, own_surface: bool) -> (f32, f32, f32) {
     match preset {
         Appearance::Classic => (w, h, r),
         Appearance::Notch if own_surface => {
-            let pw = w + 2.0 * PAD;
-            let ph = h + 2.0 * PAD;
-            (pw, ph, (r + PAD).min(ph / 2.0).min(pw / 2.0))
+            let pw = w + 2.0 * PAD_X;
+            let ph = h + 2.0 * PAD_Y;
+            (pw, ph, (r + PAD_Y).min(ph / 2.0).min(pw / 2.0))
         }
-        Appearance::Notch => {
+        Appearance::CurvedNotch if own_surface => {
+            let pw = w + 2.0 * PAD_X;
+            let ph = h + 2.0 * PAD_Y;
+            (pw, ph, CURVED_NOTCH_EXPANDED_RADIUS.min(pw / 2.0).min(ph))
+        }
+        Appearance::Notch | Appearance::CurvedNotch => {
             let pw = w.max(NOTCH_W);
             let ph = h.max(NOTCH_H);
             (pw, ph, (r + (ph - h) / 2.0).min(ph / 2.0).min(pw / 2.0))
@@ -196,9 +259,9 @@ pub fn metrics(preset: Appearance, w: f32, h: f32, r: f32, own_surface: bool) ->
     }
 }
 
-/// Content rect inside the animating panel rect. Classic is `anchors.fill`. Notch insets an
-/// expanded panel by `PAD` on every side; compact states keep the notch box and centre their rows
-/// inside it, so nothing jumps between the two appearances.
+/// Content rect inside the animating panel rect. Classic is `anchors.fill`. Notch insets states
+/// with their own padded surface by `PAD_X` horizontally and `PAD_Y` vertically; row states use
+/// the full panel rect even when their row is taller than the resting notch.
 pub fn content_rect(
     preset: Appearance,
     ax: f32,
@@ -209,13 +272,13 @@ pub fn content_rect(
 ) -> (f32, f32, f32, f32) {
     match preset {
         Appearance::Classic => (ax, ay, aw, ah),
-        Appearance::Notch if expanded => (
-            ax + PAD,
-            ay + PAD,
-            (aw - 2.0 * PAD).max(0.0),
-            (ah - 2.0 * PAD).max(0.0),
+        Appearance::Notch | Appearance::CurvedNotch if expanded => (
+            ax + PAD_X,
+            ay + PAD_Y,
+            (aw - 2.0 * PAD_X).max(0.0),
+            (ah - 2.0 * PAD_Y).max(0.0),
         ),
-        Appearance::Notch => (ax, ay, aw, ah),
+        Appearance::Notch | Appearance::CurvedNotch => (ax, ay, aw, ah),
     }
 }
 
@@ -224,7 +287,7 @@ pub fn content_rect(
 pub fn surface_bg(preset: Appearance, base: [u8; 3]) -> [u8; 3] {
     match preset {
         Appearance::Classic => base,
-        Appearance::Notch => NOTCH_BG,
+        Appearance::Notch | Appearance::CurvedNotch => NOTCH_BG,
     }
 }
 
@@ -232,7 +295,7 @@ pub fn surface_bg(preset: Appearance, base: [u8; 3]) -> [u8; 3] {
 pub fn card_bg(preset: Appearance, base: [u8; 3]) -> [u8; 3] {
     match preset {
         Appearance::Classic => base,
-        Appearance::Notch => NOTCH_CARD_BG,
+        Appearance::Notch | Appearance::CurvedNotch => NOTCH_CARD_BG,
     }
 }
 
@@ -245,7 +308,7 @@ pub fn style(preset: Appearance, base: [u8; 3]) -> SurfaceStyle {
             border_width: 1.0,
         },
         // Opaque near-black panel, no border or decoration.
-        Appearance::Notch => SurfaceStyle {
+        Appearance::Notch | Appearance::CurvedNotch => SurfaceStyle {
             bg: NOTCH_BG,
             bg_alpha: 1.0,
             border_alpha: 0.0,
@@ -272,11 +335,60 @@ pub fn notch_path(x: f32, y: f32, w: f32, h: f32, r: f32) -> Option<Path> {
     pb.finish()
 }
 
+/// Curved Notch shape: attached to the top edge, with each side flaring outward into that edge
+/// through a concave shoulder fillet, straight sides below the shoulder and rounded bottom
+/// corners. The shoulder reaches `shoulder().0` past the panel rect on each side, which is why
+/// `flare()` exists: the shape is wider than its rect at the very top.
+pub fn curved_notch_path(x: f32, y: f32, w: f32, h: f32, r: f32) -> Option<Path> {
+    if w <= 0.5 || h <= 0.5 {
+        return None;
+    }
+    let radius = r.max(0.0).min(w / 2.0).min(h / 2.0);
+    let (fx, fy) = shoulder(w, h);
+    let fx = fx.min(w / 2.0);
+    // the shoulder must leave a straight side between itself and the bottom corner
+    let fy = fy.min(h - radius).max(0.0);
+    let k = 0.552_284_75;
+    let (l, rr) = (x, x + w);
+    let mut pb = PathBuilder::new();
+    // top edge, extended past both sides by the flare
+    pb.move_to(l - fx, y);
+    pb.line_to(rr + fx, y);
+    // right shoulder: concave fillet from the top edge down into the side
+    pb.cubic_to(rr + fx - k * fx, y, rr, y + fy - k * fy, rr, y + fy);
+    // right side, then the rounded bottom-right corner
+    pb.line_to(rr, y + h - radius);
+    pb.cubic_to(
+        rr,
+        y + h - radius + k * radius,
+        rr - radius + k * radius,
+        y + h,
+        rr - radius,
+        y + h,
+    );
+    // bottom edge and rounded bottom-left corner
+    pb.line_to(l + radius, y + h);
+    pb.cubic_to(
+        l + radius - k * radius,
+        y + h,
+        l,
+        y + h - radius + k * radius,
+        l,
+        y + h - radius,
+    );
+    // left side up to the shoulder, then the concave fillet out to the top edge
+    pb.line_to(l, y + fy);
+    pb.cubic_to(l, y + fy - k * fy, l - fx + k * fx, y, l - fx, y);
+    pb.close();
+    pb.finish()
+}
+
 /// Clip/mask path for the current preset.
 pub fn clip_path(preset: Appearance, x: f32, y: f32, w: f32, h: f32, r: f32) -> Option<Path> {
     match preset {
         Appearance::Classic => rrect_path(x, y, w, h, r),
         Appearance::Notch => notch_path(x, y, w, h, r),
+        Appearance::CurvedNotch => curved_notch_path(x, y, w, h, r),
     }
 }
 
@@ -376,8 +488,8 @@ mod tests {
         // Dashboard 380 x 336 with a 5 px inset on every side.
         let (w, h, r) = metrics(Appearance::Notch, 380.0, 336.0, 24.0, true);
         assert_eq!((w, h), (390.0, 346.0));
-        assert_eq!(r, 29.0_f32); // 24 + PAD
-        // Calendar: the three 312 px cards plus the shared insets.
+        assert_eq!(r, 29.0_f32); // 24 + PAD_Y
+                                 // Calendar: the three 312 px cards plus the shared insets.
         let (w, h, r) = metrics(Appearance::Notch, 348.0, 312.0, 24.0, true);
         assert_eq!((w, h, r), (358.0, 322.0, 29.0));
         // Every "own surface" state is hosted, every row is not.
@@ -390,19 +502,100 @@ mod tests {
             St::AppLauncher,
             St::Notifications,
             St::TimerSetup,
+            // not cards, but layouts with their own insets that the notch must pad
+            St::OmniExpanded,
+            St::MusicExpanded,
         ] {
             assert!(own_surface(st), "{st:?} carries its own surface");
         }
         for st in [
             St::Idle,
             St::Omni,
-            St::OmniExpanded,
-            St::MusicExpanded,
             St::Visualizer,
             St::Power,
+            St::Osd,
+            St::NotificationPill,
         ] {
             assert!(!own_surface(st), "{st:?} is a row");
         }
+        // Player content is unchanged; the outer frame adds a 5 px inset on every side.
+        assert_eq!(
+            metrics(Appearance::Notch, 410.0, 165.0, 32.0, true),
+            (420.0, 175.0, 37.0)
+        );
+    }
+
+    #[test]
+    fn curved_notch_uses_its_expanded_radius_and_keeps_resting_geometry() {
+        assert_eq!(
+            metrics(Appearance::CurvedNotch, 380.0, 336.0, 24.0, true),
+            (390.0, 346.0, CURVED_NOTCH_EXPANDED_RADIUS)
+        );
+        // The existing Notch retains its content radius.
+        assert_eq!(
+            metrics(Appearance::Notch, 380.0, 336.0, 24.0, true),
+            (390.0, 346.0, 29.0)
+        );
+        // Curved Notch keeps the established resting box and radius.
+        assert_eq!(
+            metrics(Appearance::CurvedNotch, 140.0, 40.0, 20.0, false),
+            (NOTCH_W, NOTCH_H, NOTCH_RADIUS)
+        );
+    }
+
+    #[test]
+    fn curved_notch_flares_outward_into_the_top_edge() {
+        let (fx, fy) = shoulder(390.0, 346.0);
+        assert_eq!((fx, fy), (CURVED_NOTCH_FLARE_X, CURVED_NOTCH_FLARE_Y));
+        // The mask/damage boxes have to grow by exactly the flare, and only for this preset.
+        assert_eq!(flare(Appearance::CurvedNotch, 390.0, 346.0), fx);
+        assert_eq!(flare(Appearance::Notch, 390.0, 346.0), 0.0);
+        assert_eq!(flare(Appearance::Classic, 390.0, 346.0), 0.0);
+        // Short rows keep a proportional shoulder: it never eats the straight side.
+        let (sfx, sfy) = shoulder(140.0, 40.0);
+        assert!(sfx > 0.0 && sfx < fx);
+        assert!(sfy <= 20.0);
+        assert_eq!(sfy, 20.0);
+
+        let base = [32, 33, 40];
+        let (x, y, w, h, r) = (80.0, 0.0, 390.0, 346.0, CURVED_NOTCH_EXPANDED_RADIUS);
+        let mut pm = Pixmap::new(560, 400).unwrap();
+        draw_surface(Appearance::CurvedNotch, &mut pm, x, y, w, h, r, base);
+        let px = |x: u32, y: u32| {
+            let i = ((y * pm.width() + x) * 4) as usize;
+            let d = pm.data();
+            [d[i], d[i + 1], d[i + 2], d[i + 3]]
+        };
+
+        // The top edge is attached and reaches `fx` past the panel rect on each side. The flare
+        // tip itself is tangent to the edge, so sample a little inside it.
+        assert_eq!(px(62, 0)[3], 255);
+        assert_eq!(px(52, 0)[3], 0);
+        assert_eq!(px(490, 0)[3], 255);
+        assert_eq!(px(498, 0)[3], 0);
+        // Below the shoulder the sides are straight and sit on the panel rect.
+        for yy in [100, 180, 260] {
+            assert_eq!(px(78, yy)[3], 0);
+            assert_eq!(px(82, yy)[3], 255);
+            assert_eq!(px(468, yy)[3], 255);
+            assert_eq!(px(472, yy)[3], 0);
+        }
+        // Halfway down the shoulder the background has already scooped inward, so the corner
+        // region between the rect and the flare tip is transparent while the body is filled.
+        assert_eq!(px(57, 23)[3], 0);
+        assert_eq!(px(82, 23)[3], 255);
+        // Bottom corners are rounded away, the flat bottom centre is filled.
+        assert_eq!(px(81, 345)[3], 0);
+        assert_eq!(px(468, 345)[3], 0);
+        assert_eq!(px(275, 345)[3], 255);
+    }
+
+    #[test]
+    fn curved_notch_path_rejects_invalid_dimensions() {
+        assert!(curved_notch_path(0.0, 0.0, 0.0, 100.0, 48.0).is_none());
+        assert!(curved_notch_path(0.0, 0.0, 100.0, 0.0, 48.0).is_none());
+        assert!(curved_notch_path(0.0, 0.0, 0.5, 100.0, 48.0).is_none());
+        assert!(curved_notch_path(0.0, 0.0, 100.0, 0.5, 48.0).is_none());
     }
 
     #[test]
@@ -414,8 +607,8 @@ mod tests {
         );
         // Expanded: 5 px insets preserve Classic-sized content inside the panel.
         assert_eq!(
-            content_rect(Appearance::Notch, 481.0, 0.0, 390.0, 346.0, true),
-            (486.0, 5.0, 380.0, 336.0)
+            content_rect(Appearance::Notch, 502.0, 0.0, 390.0, 346.0, true),
+            (507.0, 5.0, 380.0, 336.0)
         );
         // Classic content still fills the animating island rect.
         assert_eq!(
@@ -423,46 +616,16 @@ mod tests {
             (10.0, 0.0, 140.0, 40.0)
         );
         // Inside a settled panel, the content is horizontally centred.
-        let (x, _, w, _) = content_rect(Appearance::Notch, 481.0, 0.0, 390.0, 346.0, true);
-        assert!((x - 481.0 - 5.0).abs() < 1e-4);
-        assert!((481.0 + 390.0 - x - w - 5.0).abs() < 1e-4);
+        let (x, _, w, _) = content_rect(Appearance::Notch, 502.0, 0.0, 390.0, 346.0, true);
+        assert!((x - 502.0 - PAD_X).abs() < 1e-4);
+        assert!((502.0 + 390.0 - x - w - PAD_X).abs() < 1e-4);
         // Inside a settled panel the content is also vertically centred in it.
-        let (_, y, _, ch) = content_rect(Appearance::Notch, 481.0, 0.0, 390.0, 346.0, true);
-        assert!((y - 5.0).abs() < 1e-4);
-        assert!((346.0 - y - ch - 5.0).abs() < 1e-4);
-        // The panel keeps Classic's 380 x 336 content with 5 px insets on every side.
+        let (_, y, _, ch) = content_rect(Appearance::Notch, 502.0, 0.0, 390.0, 346.0, true);
+        assert!((y - PAD_Y).abs() < 1e-4);
+        assert!((346.0 - y - ch - PAD_Y).abs() < 1e-4);
+        // Notch is narrower than before while preserving Classic's 380 x 336 content size.
         let (w, h, _) = metrics(Appearance::Notch, 380.0, 336.0, 24.0, true);
         assert_eq!((w * NOTCH_SCALE, h * NOTCH_SCALE), (390.0, 346.0));
-    }
-
-    #[test]
-    fn the_status_indicator_never_collides_with_the_content() {
-        // The resting ring sits in the notch's right corner (radius NOTCH_RADIUS, half its height,
-        // so the bottom is a perfect semicircle), inside its clip.
-        let (bx, by) = status_pos(465.0, 0.0, NOTCH_W, NOTCH_H, STATUS);
-        assert_eq!(
-            (bx, by),
-            (
-                465.0 + NOTCH_W - STATUS_INSET - STATUS,
-                (NOTCH_H - STATUS) / 2.0
-            )
-        );
-        assert!(bx + STATUS <= 465.0 + NOTCH_W && by + STATUS <= NOTCH_H);
-        // Vertically centred on the time, not pinned to the top edge.
-        assert!((by + STATUS / 2.0 - NOTCH_H / 2.0).abs() < 1e-4);
-        // The expanded star is embedded in the panel's right edge, vertically centred.
-        assert_eq!(
-            star_pos(481.0, 0.0, 390.0, 346.0),
-            (481.0 + 390.0 - STAR_RIGHT - STAR, 157.0)
-        );
-        // The time is not covered by the ring, but stays inside the notch.
-        let time = 46.0; // ~ HH:MM at 17 px Bold
-        let cx = 465.0 + NOTCH_W / 2.0;
-        assert!(cx + time / 2.0 < bx, "the time ends before the ring starts");
-        assert!(
-            cx - time / 2.0 >= 465.0 + STATUS_INSET - 1e-4,
-            "the time stays off the edge"
-        );
     }
 
     #[test]
@@ -520,7 +683,7 @@ mod tests {
         assert_eq!(screen, (430.0, 0.0, 140.0, 40.0));
         assert_eq!(screen.3, NOTCH_ZONE);
         // An expanded dashboard hangs below the resting notch, like Classic's own panels.
-        let dash = to_screen_rect(Appearance::Notch, (481.0, 0.0, 390.0, 346.0), 1000.0);
+        let dash = to_screen_rect(Appearance::Notch, (502.0, 0.0, 390.0, 346.0), 1000.0);
         assert_eq!((dash.2, dash.3), (390.0, 346.0));
         assert!(dash.3 > NOTCH_ZONE);
         // Pointer mapping is the exact inverse (the identity here, but it must stay paired with
@@ -539,7 +702,8 @@ mod tests {
     fn presets_cycle_and_keep_classic_default() {
         assert_eq!(Appearance::default(), Appearance::Classic);
         assert_eq!(Appearance::Classic.next(), Appearance::Notch);
-        assert_eq!(Appearance::Notch.next(), Appearance::Classic);
+        assert_eq!(Appearance::Notch.next(), Appearance::CurvedNotch);
+        assert_eq!(Appearance::CurvedNotch.next(), Appearance::Classic);
         let c: Appearance = serde_json::from_str("\"notch\"").unwrap();
         assert_eq!(c, Appearance::Notch);
         assert_eq!(

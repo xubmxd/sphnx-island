@@ -313,10 +313,10 @@ impl Wallpaper {
     pub fn picker_width(&self) -> f32 {
         let n = self.count();
         if n <= 1 {
-            return 420.0;
+            return 360.0;
         }
         let k = n.min(5) as f32;
-        420.0 + (800.0 - 420.0) * (k - 1.0) / 4.0
+        360.0 + (700.0 - 360.0) * (k - 1.0) / 4.0
     }
 
     pub fn current(&self) -> Option<usize> {
@@ -668,15 +668,15 @@ mod tests {
     #[test]
     fn width_follows_the_visible_count() {
         let mut w = Wallpaper::new();
-        assert_eq!(w.picker_width(), 420.0);
+        assert_eq!(w.picker_width(), 360.0);
         for n in 2..=5 {
             w.shown = (0..n).collect();
-            assert_eq!(w.picker_width(), 420.0 + 380.0 * (n as f32 - 1.0) / 4.0);
+            assert_eq!(w.picker_width(), 360.0 + 340.0 * (n as f32 - 1.0) / 4.0);
         }
         w.shown = (0..9).collect();
         assert_eq!(
             w.picker_width(),
-            800.0,
+            700.0,
             "five visible cards already fill the max"
         );
     }

@@ -94,7 +94,7 @@ edge (`transformOrigin: Item.Top`).
 
 `src/appearance.rs` owns presentation only; `island.rs` still lays every state out in *logical*,
 unscaled pixels with Classic's own numbers. The config key is `appearance` (`"classic"` default,
-`"notch"`; the draft name `"capsule"` still loads and is written back as `"notch"`).
+`"notch"`, `"curved-notch"`; the draft name `"capsule"` still loads and is written back as `"notch"`).
 
 - **The Notch is one projection, not a second layout.** `appearance::scale()` is applied by
   `gfx::set_scene_scale(scale, SURF_W/2, 0)` around the whole island `render()`, so the panel, its
@@ -105,14 +105,26 @@ unscaled pixels with Classic's own numbers. The config key is `appearance` (`"cl
 - Input goes the other way: `appearance::to_logical_point()` maps the pointer back, and
   `to_screen_rect()` projects a logical rect for resize/hit/damage math (all in screen px).
 - Geometry (`metrics`): a state with its own padded surface (`own_surface`: dashboard, calendar,
-  wallpaper/GIF picker, chat, launcher, notification centre, timer setup) grows by one `PAD = 24`
+  wallpaper/GIF picker, chat, launcher, notification centre, timer setup) grows by `PAD_X` / `PAD_Y`
   on every side, so its content keeps Classic's size; every other state is a row of at least the
   resting notch (`max(notch, w) x max(40, h)`) and gets `content_rect` = the panel itself.
+- **Curved Notch** is the same attached black panel with the sides flaring outward into the top
+  edge: each top corner is a concave shoulder fillet (`appearance::shoulder()`: `fx` out, `fy`
+  down, both shrinking with the panel), then a straight side, then the large rounded bottom
+  corners (`CURVED_NOTCH_EXPANDED_RADIUS`, 48). The flare reaches `appearance::flare()` past the
+  panel rect on each side, so the shape is wider than the rect it is laid out in:
+  `Island::render()` grows its mask/clear box by the flare and `main.rs` grows the damage band and
+  the input region by it. Content stays inside the rect, so nothing is clipped, and the flare tip
+  is tangent to the top edge (the panel is only `fx` wider at `y = 0`).
 - The resting notch is **exactly Classic's clock pill, 1:1 on screen** (`140 x 40`, radius 20): the
-  resting notch reading as "small" was the bug that made `NOTCH_SCALE` 1.0. It draws only the time
-  (`ui::CLOCK`, no date) and the 20 px status ring, vertically centred in its top-right corner. It
-  is capped at 140 px on purpose: the time plus the ring must fit side by side.
-  Expanded panels sit below it (padding > notch height), centered under the ring.
+  resting notch reading as "small" was the bug that made `NOTCH_SCALE` 1.0. It draws the time
+  (`ui::CLOCK`, no date); the 32 px agent action floats 10 px beyond the right edge in every state,
+  well clear of the time and visible on every island. A tall Notch panel places the timer bubble
+  inside its right edge with `appearance::timer_pos()`; a timer on the resting pill floats beyond
+  the edge beside the agent action, with a gap between them.
+- `state_content_rect()` insets only `own_surface` states. Taller row states such as the 50 px
+  notification toast and 60 px OSD still draw in the full panel rect; height alone must not turn a
+  row into a padded panel or clip its contents.
 - The layer's exclusive zone is `NOTCH_ZONE` (40 px, the resting height, same as Classic), so a
   resting island never overlays a window; tall panels are overlays, exactly like Classic's.
   The resting notch must never be taller than Classic's pill: that height is the exclusive zone.
@@ -256,6 +268,11 @@ cross-fade/scale): do not adopt the spec's 280 ms timings.
   60 px artwork (radius 10), 16 px gap, title/artist group, 32x22 visualizer, 6 px progress track
   with 12 px labels, 28 px transport boxes 50 px apart. Icons are vector (rounded double-triangles),
   press feedback scales to 0.8 over 100 ms (`ctl_scale` tweens, `Island::set_press`).
+  The block starts `PLAYER_TOP` (17) below the player's top: its 117 px have no frame under
+  the transport row, so centring them in the 165 px pill left 2 px below and 26 px above (the
+  reported "buttons almost at the bottom"). Do not re-centre it in the taller Notch panel either:
+  the player is an `own_surface`, the Notch adds `PAD` on every side and the block keeps Classic's
+  place inside the padded box, one padding lower than Classic on screen.
 - Visualizer (`draw_visualizer`): 5 bars, 3 px wide / 3 px gap, expanded 6..22 px, compact 5..16 px,
   deterministic staggered sine phases, balanced paused pattern; `vis_mix` tween blends playing
   (120 ms) and paused (260 ms).
@@ -453,6 +470,35 @@ itself: the content render is ~1-2 ms even for the calendar/chat cards.
   Hyprland's blur/composite cost and the iGPU remain the pacing floor even when our draw is ~2 ms.
   Shrinking the committed surface to the island bounds would be the next step; do not "fix" the
   remaining jitter by flattening the morphs or shortening the tweens.
+
+### The island layer must not be compositor-blurred (stage 18)
+
+The layer rule for `custom-island` (`~/.config/hypr/source-configs/layer-rules.lua`) used to be
+`blur = true, ignore_alpha = 0.2`. That blur can never be seen: `appearance::style()` paints both
+presets with `bg_alpha: 1.0`, so the panel covers every blurred pixel, and `ignore_alpha = 0.2`
+already drops the transparent ring around it. It is pure per-frame cost, and it was the whole of the
+"the Notch is a bit slower" report.
+
+Measured on the user's machine (UHD G4, 1.25 scale, Hyprland 0.57.2), Notch, ten dashboard
+open/close morphs, `ISLAND_PROF=1`, same binary, only the rule flipped:
+
+| rule | frame period avg | late(>20ms) per ~50 frames | draw avg |
+|---|---|---|---|
+| `blur = true` | 26-34 ms | 33-48 | 4.2-5.3 ms |
+| `blur = false` | 16.9-18.4 ms | 3-10 | 4.7-4.8 ms |
+
+`draw` is unchanged, so the difference is entirely the compositor's blur pass over the island's
+damage box. The Notch is worse than Classic for the same animation because `metrics()` pads every
+`own_surface` state by `PAD` (24) on each side - the dashboard is 428x384 instead of 380x336, so the
+box that gets blurred is ~29% bigger. Keep the rule at `blur = false`; the panel already reads the
+same on screen (screenshots with the rule on and off differ only in the dashboard pulse and the
+clock).
+
+The client cannot turn it off by itself: creating an `ext_background_effect_v1` object for the
+surface and never setting a blur region (Hyprland's `CLayerSurface::shouldBlur()` returns
+`!m_blurRegion.empty()` for such a surface, i.e. false) was tried and measured - no change on
+0.57.2, so it was removed rather than left in as dead code. The layer rule is the lever.
+
 - Live A/B on the same IPC sequence (dashboard/music/calendar/notifications/launcher open+close,
   warm-up pass first): whole-surface mask `draw avg=7.6-8.6 ms`, bbox mask + clear
   `draw avg=1.9-5.8 ms`. Frame period stayed ~17-19 ms in both, i.e. the remaining unevenness is
@@ -528,10 +574,11 @@ Python sysadmin agent at `~/Desktop/personal/projects/custom-agent/agent.py`, wr
   `$XDG_RUNTIME_DIR/island-agent.sock`. It keeps running (and finishes the task) when the chat
   closes or the island restarts. Worker thread -> calloop channel, like tray/lyrics/mpris.
 - `src/agent_ui.rs`: 32 px bubble on the **right** edge (`island.right + 10`), and the chat window
-  (560 x 430, radius 28). The timer bubble shifts 40 px right when the agent bubble is visible.
-  In the Notch the resting ring is `draw_status` (20 px, inset from the notch's top-right, on the
-  panel itself, no disc) and an expanded panel embeds the full 32 px ring in its right edge
-  (`star_pos`). The bubble, tray bar and timer bubble all go through the appearance projection.
+  (560 x 430, radius 28). An external timer bubble shifts 40 px right when the agent bubble is
+  visible; in a tall Notch panel the timer stays inside the panel.
+  The agent action floats outside the island in both appearances and across all states, so it has
+  clear space from the clock and remains available on music, notification, and other islands. The
+  bubble, tray bar and timer bubble all go through the appearance projection.
   The bubble is drawn after the island mask/`reset_content_scale()`, never clipped, entrance
   300 ms OutQuint scale 0.5 -> 1.0 (`Island::agent_appear`).
 - Chat is `St::AgentChat` (`z_rank` 11, default content scale). Motion is the normal island

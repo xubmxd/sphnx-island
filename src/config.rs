@@ -36,7 +36,7 @@ pub struct Config {
     /// which islands take part in the swipe / nextIsland rotation (the clock is always there)
     pub islands: Islands,
     pub clock_24h: bool,
-    /// visual appearance preset (Classic = original pill, Notch = top-attached notch-style panel)
+    /// visual appearance preset (Classic, Notch, or Curved Notch)
     pub appearance: Appearance,
     /// use pywal's palette from ~/.cache/wal/colors.json; off = Tide fallback colours
     pub pywal: bool,
@@ -312,9 +312,12 @@ mod tests {
         choice_cycle(&mut c, C_APPEARANCE);
         assert_eq!(c.appearance, Appearance::Notch);
         assert_eq!(choice_get(&c, C_APPEARANCE), "Notch");
+        choice_cycle(&mut c, C_APPEARANCE);
+        assert_eq!(c.appearance, Appearance::CurvedNotch);
+        assert_eq!(choice_get(&c, C_APPEARANCE), "Curved Notch");
         let json = serde_json::to_string(&c).unwrap();
         let back: Config = serde_json::from_str(&json).unwrap();
-        assert_eq!(back.appearance, Appearance::Notch);
+        assert_eq!(back.appearance, Appearance::CurvedNotch);
         choice_cycle(&mut c, C_APPEARANCE);
         assert_eq!(c.appearance, Appearance::Classic);
     }
