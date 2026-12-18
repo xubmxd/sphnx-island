@@ -28,6 +28,10 @@ pub fn read_volume() -> Option<(f32, bool)> {
     Some((v, s.contains("[MUTED]")))
 }
 
+pub fn toggle_mute() {
+    run_detached("wpctl set-mute @DEFAULT_AUDIO_SINK@ toggle");
+}
+
 pub fn volume_step(delta_percent: i32) {
     let arg = if delta_percent >= 0 {
         format!("{}%+", delta_percent)

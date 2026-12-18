@@ -319,6 +319,9 @@ struct App {
     held_key: Option<KeyEvent>,
     rep_gen: u64,
     dash: Dash,
+    /// Settings category to return to when a Settings action opened a Dashboard sub-view
+    /// (Wi-Fi / Bluetooth). `None` means the dashboard back button behaves normally.
+    settings_back: Option<usize>,
     cfg: config::Config,
     cfg_mtime: Option<std::time::SystemTime>,
     net_tx: smithay_client_toolkit::reexports::calloop::channel::Sender<NetMsg>,
@@ -495,6 +498,7 @@ impl App {
                 self.power_armed = None;
             }
             if s == St::Dashboard {
+                self.settings_back = None;
                 self.dash.view = DView::Main;
                 self.island.dash_scroll = 0.0;
                 net::wifi_status(self.net_tx.clone());
@@ -505,6 +509,32 @@ impl App {
             if prev == St::Dashboard {
                 self.dash.close();
                 self.dpgen += 1;
+                if s != St::Settings {
+                    self.settings_back = None;
+                }
+            }
+            if s == St::Settings {
+                self.island.dash_scroll = 0.0;
+                self.dash.set_cat = self.settings_back.take().unwrap_or(0);
+                self.dash.poll_n = 0;
+                if let Some(b) = sys::read_brightness() {
+                    self.bright = b;
+                }
+                if let Some((v, m)) = sys::read_volume() {
+                    self.vol = v;
+                    self.muted = m;
+                }
+                net::wifi_status(self.net_tx.clone());
+                net::bt_poll(self.net_tx.clone());
+                self.dpgen += 1;
+                self.schedule(2000, TimerEv::DashPoll(self.dpgen));
+            }
+            if prev == St::Settings {
+                self.dash.set_edit = None;
+                self.dash.set_buf.clear();
+                if s != St::Dashboard {
+                    self.dpgen += 1;
+                }
             }
             if s == St::TimerSetup {
                 self.timer.sync_fields();
@@ -604,9 +634,7 @@ impl App {
             || (self.island.state == St::Dashboard
                 && self.dash.view == DView::WifiPassword
                 && self.dash.flow == Flow::Password)
-            || (self.island.state == St::Dashboard
-                && self.dash.view == DView::Settings
-                && self.dash.set_edit.is_some());
+            || (self.island.state == St::Settings && self.dash.set_edit.is_some());
         if want != self.kb_exclusive {
             if !want {
                 self.stop_repeat();
@@ -737,7 +765,11 @@ impl App {
             self.vol = v;
             self.muted = m;
             if changed {
-                self.show_osd(OsdKind::Volume, v);
+                if matches!(self.island.state, St::Dashboard | St::Settings) {
+                    self.redraw();
+                } else {
+                    self.show_osd(OsdKind::Volume, v);
+                }
             }
         }
     }
@@ -836,7 +868,9 @@ impl App {
     }
 
     fn on_net(&mut self, m: NetMsg) {
-        let open = self.island.state == St::Dashboard;
+        let dash_open = self.island.state == St::Dashboard;
+        let settings_open = self.island.state == St::Settings;
+        let open = dash_open || settings_open;
         match m {
             NetMsg::WifiStatus { enabled, ssid } => {
                 self.dash.wifi_enabled = enabled;
@@ -847,14 +881,17 @@ impl App {
                 };
             }
             NetMsg::WifiList(list) => {
-                if !open {
+                if !dash_open {
                     return;
                 }
                 self.dash.wifi_list = list;
                 self.dash.wifi_scanning = false;
             }
             NetMsg::WifiConnect { ssid, ok, quick } => {
-                if !open || self.dash.view != DView::WifiPassword || self.dash.target_ssid != ssid {
+                if !dash_open
+                    || self.dash.view != DView::WifiPassword
+                    || self.dash.target_ssid != ssid
+                {
                     return;
                 }
                 if ok {
@@ -871,7 +908,7 @@ impl App {
             }
             NetMsg::WifiCmdDone => {
                 net::wifi_status(self.net_tx.clone());
-                if open {
+                if dash_open {
                     match self.dash.view {
                         DView::WifiDetail => self.dash_set_view(DView::Wifi),
                         DView::Wifi => net::wifi_list(self.net_tx.clone(), false),
@@ -891,7 +928,7 @@ impl App {
             }
             NetMsg::BtScanDone => {
                 self.dash.bt_scanning = false;
-                if open {
+                if dash_open {
                     net::bt_poll(self.net_tx.clone());
                 }
             }
@@ -1347,6 +1384,8 @@ impl App {
             Some(Act::TrayMenuItem(_) | Act::GifCard(_) | Act::WallCard(_) | Act::WallBack)
         ) {
             under
+        } else if self.island.state == St::Settings {
+            under.filter(|a| !matches!(a, Act::Noop))
         } else {
             None
         };
@@ -1612,46 +1651,48 @@ impl App {
                 }
                 self.redraw();
             }
-            St::Dashboard => {
-                if self.dash.view == DView::Settings {
-                    if let Some(id) = self.dash.set_edit {
-                        match ev.keysym {
-                            Keysym::Escape => {
-                                self.dash.set_edit = None;
-                                self.dash.set_buf.clear();
-                                self.apply_kb_focus();
-                            }
-                            Keysym::Return | Keysym::KP_Enter => {
-                                let mut c = config::get();
-                                let v = std::mem::take(&mut self.dash.set_buf);
-                                config::text_set(&mut c, id, v);
-                                config::save(&c);
-                                self.cfg_mtime = config::mtime();
-                                self.dash.set_edit = None;
-                                self.apply_config();
-                                self.apply_kb_focus();
-                            }
-                            Keysym::BackSpace => {
-                                self.dash.set_buf.pop();
-                            }
-                            _ => {
-                                if self.mods.ctrl {
-                                    return;
-                                }
-                                let Some(t) = &ev.utf8 else { return };
-                                let t: String = t.chars().filter(|c| !c.is_control()).collect();
-                                if t.is_empty()
-                                    || self.dash.set_buf.chars().count() + t.chars().count() > 256
-                                {
-                                    return;
-                                }
-                                self.dash.set_buf.push_str(&t);
-                            }
+            St::Settings => {
+                if let Some(id) = self.dash.set_edit {
+                    match ev.keysym {
+                        Keysym::Escape => {
+                            self.dash.set_edit = None;
+                            self.dash.set_buf.clear();
+                            self.apply_kb_focus();
                         }
-                        self.redraw();
+                        Keysym::Return | Keysym::KP_Enter => {
+                            let mut c = config::get();
+                            let v = std::mem::take(&mut self.dash.set_buf);
+                            config::text_set(&mut c, id, v);
+                            config::save(&c);
+                            self.cfg_mtime = config::mtime();
+                            self.dash.set_edit = None;
+                            self.apply_config();
+                            self.apply_kb_focus();
+                        }
+                        Keysym::BackSpace => {
+                            self.dash.set_buf.pop();
+                        }
+                        _ => {
+                            if self.mods.ctrl {
+                                return;
+                            }
+                            let Some(t) = &ev.utf8 else { return };
+                            let t: String = t.chars().filter(|c| !c.is_control()).collect();
+                            if t.is_empty()
+                                || self.dash.set_buf.chars().count() + t.chars().count() > 256
+                            {
+                                return;
+                            }
+                            self.dash.set_buf.push_str(&t);
+                        }
                     }
-                    return;
+                    self.redraw();
+                } else if ev.keysym == Keysym::Escape {
+                    self.go(St::Dashboard);
                 }
+                return;
+            }
+            St::Dashboard => {
                 if self.dash.view != DView::WifiPassword || self.dash.flow != Flow::Password {
                     return;
                 }
@@ -1881,25 +1922,38 @@ impl App {
                 }
             }
             TimerEv::DashPoll(g) => {
-                if g == self.dpgen && self.island.state == St::Dashboard {
-                    self.dash.poll_n += 1;
-                    let n = self.dash.poll_n;
-                    match self.dash.view {
-                        DView::Main => {
-                            if n % 5 == 0 {
+                if g == self.dpgen {
+                    match self.island.state {
+                        St::Dashboard => {
+                            self.dash.poll_n += 1;
+                            let n = self.dash.poll_n;
+                            match self.dash.view {
+                                DView::Main => {
+                                    if n % 5 == 0 {
+                                        net::wifi_status(self.net_tx.clone());
+                                        net::bt_poll(self.net_tx.clone());
+                                    }
+                                }
+                                DView::Wifi => {
+                                    if n % 2 == 0 {
+                                        net::wifi_list(self.net_tx.clone(), n % 4 == 0);
+                                    }
+                                }
+                                DView::Bt => net::bt_poll(self.net_tx.clone()),
+                                _ => {}
+                            }
+                            self.schedule(2000, TimerEv::DashPoll(g));
+                        }
+                        St::Settings => {
+                            self.dash.poll_n += 1;
+                            if self.dash.poll_n % 5 == 0 {
                                 net::wifi_status(self.net_tx.clone());
                                 net::bt_poll(self.net_tx.clone());
                             }
+                            self.schedule(2000, TimerEv::DashPoll(g));
                         }
-                        DView::Wifi => {
-                            if n % 2 == 0 {
-                                net::wifi_list(self.net_tx.clone(), n % 4 == 0);
-                            }
-                        }
-                        DView::Bt => net::bt_poll(self.net_tx.clone()),
                         _ => {}
                     }
-                    self.schedule(2000, TimerEv::DashPoll(g));
                 }
             }
             TimerEv::DashAnim => {
@@ -2763,36 +2817,87 @@ impl App {
             }
             Some(Act::OpenDashboard) => self.go(St::Dashboard),
             Some(Act::DashClose) => self.go_resting(),
-            Some(Act::DashBack) => match self.dash.view {
-                DView::Main => self.go_resting(),
-                DView::Wifi | DView::Bt => self.dash_set_view(DView::Main),
-                DView::WifiDetail => self.dash_set_view(DView::Wifi),
-                DView::WifiPassword => {
-                    self.dash.password.clear();
-                    self.dash.flow = Flow::Password;
-                    self.dash_set_view(DView::Wifi);
-                }
-                DView::BtDetail => self.dash_set_view(DView::Bt),
-                DView::Settings => {
+            Some(Act::DashBack) => {
+                if self.island.state == St::Settings {
                     if self.dash.set_edit.is_some() {
                         self.dash.set_edit = None;
                         self.dash.set_buf.clear();
                         self.apply_kb_focus();
                         self.redraw();
                     } else {
-                        self.dash_set_view(DView::Main);
+                        self.go(St::Dashboard);
+                    }
+                } else {
+                    match self.dash.view {
+                        DView::Main => self.go_resting(),
+                        DView::Wifi | DView::Bt => {
+                            if self.settings_back.is_some() {
+                                self.go(St::Settings);
+                            } else {
+                                self.dash_set_view(DView::Main);
+                            }
+                        }
+                        DView::WifiDetail => self.dash_set_view(DView::Wifi),
+                        DView::WifiPassword => {
+                            self.dash.password.clear();
+                            self.dash.flow = Flow::Password;
+                            self.dash_set_view(DView::Wifi);
+                        }
+                        DView::BtDetail => self.dash_set_view(DView::Bt),
                     }
                 }
-            },
-            Some(Act::DashSettings) => self.dash_set_view(DView::Settings),
-            Some(Act::SetToggle(id)) => {
-                let mut c = config::get();
-                let v = !config::toggle_value(&c, id);
-                config::toggle_set(&mut c, id, v);
-                config::save(&c);
-                self.cfg_mtime = config::mtime();
-                self.apply_config();
             }
+            Some(Act::DashSettings) => self.go(St::Settings),
+            Some(Act::SetCat(i)) => {
+                self.dash.set_cat = i as usize;
+                self.island.snap_dash_scroll();
+                self.island.pulse();
+                self.redraw();
+            }
+            Some(Act::SetToggle(id)) => {
+                if id == config::T_WIFI {
+                    self.dash.wifi_enabled = !self.dash.wifi_enabled;
+                    let on = if self.dash.wifi_enabled { "on" } else { "off" };
+                    net::wifi_cmd(self.net_tx.clone(), vec!["radio".into(), "wifi".into(), on.into()]);
+                    self.redraw();
+                } else if id == config::T_BT {
+                    self.dash.bt_powered = !self.dash.bt_powered;
+                    let on = if self.dash.bt_powered { "on" } else { "off" };
+                    net::bt_cmd(self.net_tx.clone(), vec!["power".into(), on.into()]);
+                    self.redraw();
+                } else if id == config::T_MUTE {
+                    self.muted = !self.muted;
+                    sys::toggle_mute();
+                    self.redraw();
+                } else {
+                    let mut c = config::get();
+                    let v = !config::toggle_value(&c, id);
+                    config::toggle_set(&mut c, id, v);
+                    config::save(&c);
+                    self.cfg_mtime = config::mtime();
+                    self.apply_config();
+                }
+            }
+            Some(Act::SetAction(id)) => match id {
+                config::A_WIFI => {
+                    let cat = self.dash.set_cat;
+                    self.go(St::Dashboard);
+                    self.settings_back = Some(cat);
+                    self.dash_set_view(DView::Wifi);
+                }
+                config::A_BT => {
+                    let cat = self.dash.set_cat;
+                    self.go(St::Dashboard);
+                    self.settings_back = Some(cat);
+                    self.dash_set_view(DView::Bt);
+                }
+                config::A_POWER => self.go(St::Power),
+                config::A_LOCK => {
+                    sys::run_detached("hyprlock");
+                    self.go_resting();
+                }
+                _ => {}
+            },
             Some(Act::SetChoice(id)) => {
                 let mut c = config::get();
                 config::choice_cycle(&mut c, id);
@@ -2999,7 +3104,11 @@ impl App {
                 self.bright = b;
             } else if (b - self.bright).abs() > 0.01 {
                 self.bright = b;
-                self.show_osd(OsdKind::Brightness, b);
+                if matches!(self.island.state, St::Dashboard | St::Settings) {
+                    self.redraw();
+                } else {
+                    self.show_osd(OsdKind::Brightness, b);
+                }
             }
         }
         if self.ticks % 2 == 0 {
@@ -3131,7 +3240,7 @@ impl App {
                 }
             }
             "toggleDashboard" => {
-                if self.island.state == St::Dashboard {
+                if matches!(self.island.state, St::Dashboard | St::Settings) {
                     self.go_resting();
                 } else {
                     self.go(St::Dashboard);
@@ -3139,8 +3248,16 @@ impl App {
             }
             "openDashboard" => self.go(St::Dashboard),
             "closeDashboard" => {
-                if self.island.state == St::Dashboard {
+                if matches!(self.island.state, St::Dashboard | St::Settings) {
                     self.go_resting();
+                }
+            }
+            "openSettings" => self.go(St::Settings),
+            "toggleSettings" => {
+                if self.island.state == St::Settings {
+                    self.go_resting();
+                } else {
+                    self.go(St::Settings);
                 }
             }
             "toggleTimerSetup" => {
@@ -3523,19 +3640,21 @@ impl PointerHandler for App {
                             }
                         }
                     }
-                    if let (St::Dashboard, Some(h)) = (self.island.state, hit) {
-                        if let Act::Slider(k) = h.act {
-                            let cur = if k == 0 {
-                                self.bright.max(0.0)
-                            } else {
-                                self.vol
-                            };
-                            self.dash.drag = Some((k, h.x + 4.0, h.w - 8.0, cur));
-                            let v = self.slider_frac(k, pos.0);
-                            self.set_slider(k, v);
-                            self.press = None;
-                            self.update_cursor(false);
-                            continue;
+                    if matches!(self.island.state, St::Dashboard | St::Settings) {
+                        if let Some(h) = hit {
+                            if let Act::Slider(k) = h.act {
+                                let cur = if k == 0 {
+                                    self.bright.max(0.0)
+                                } else {
+                                    self.vol
+                                };
+                                self.dash.drag = Some((k, h.x + 4.0, h.w - 8.0, cur));
+                                let v = self.slider_frac(k, pos.0);
+                                self.set_slider(k, v);
+                                self.press = None;
+                                self.update_cursor(false);
+                                continue;
+                            }
                         }
                     }
                     if self.island.state == St::OmniCalendar {
@@ -3656,7 +3775,7 @@ impl PointerHandler for App {
                         if d != 0.0 {
                             self.agent_scroll_by(d);
                         }
-                    } else if self.island.state == St::Dashboard {
+                    } else if matches!(self.island.state, St::Dashboard | St::Settings) {
                         let d = if vertical.discrete != 0 {
                             vertical.discrete as f32 * 40.0
                         } else {
@@ -4015,6 +4134,7 @@ fn main() {
         held_key: None,
         rep_gen: 0,
         dash: Dash::new(),
+        settings_back: None,
         cfg,
         cfg_mtime: config::mtime(),
         net_tx: ntx2,

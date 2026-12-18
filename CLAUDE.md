@@ -554,8 +554,24 @@ global, `config::load()` reloads it, `config::save()` writes it atomically. Noth
 file per frame: `App::tick()` checks `config::mtime()` once every 2 s for external edits, and the shell
 writes only when the user changes a setting.
 
-The gear button at the dashboard's top right opens `DView::Settings`, a scrolling list built from
-`config::ROWS`. Toggle changes apply immediately through `App::apply_config()`:
+The gear button at the dashboard's top right opens `St::Settings`, a full settings window
+(760 x 520, radius 28, `own_surface`): a 200 px sidebar of categories from `config::CATEGORIES`
+grouped into `ISLAND` (Islands, Appearance, Time, System Tray, Agent, Folders) and `SYSTEM`
+(Network, Sound & Display, Power), plus a scrolling content pane with the selected category's
+rows. `Dash::set_cat` holds the selected category; `Act::SetCat(i)` switches it with the
+dashboard `pulse` fade. Back / Esc returns to the dashboard (Esc first cancels a text edit). The
+window uses the normal 400 ms OutQuint morph and content cross-fade. Rows carry an optional hint
+line; `RowKind::Slider` rows drag the shared brightness/volume state (same `Act::Slider` drag
+path as the dashboard cards), and `RowKind::Action` rows navigate or run a session action.
+Toggle changes apply immediately through `App::apply_config()` (island toggles), or live through
+the system backends:
+
+- **Network**: Wi-Fi / Bluetooth radio toggles (`T_WIFI`, `T_BT`) plus action rows that open the
+dashboard's Wi-Fi / Bluetooth management views (`A_WIFI`, `A_BT`). Entering Settings polls
+`wifi_status` + `bt_poll` and the `DashPoll` timer keeps them fresh; `on_net` accepts `NetMsg`
+updates while Settings is open, not just Dashboard.
+- **Sound & Display**: `S_VOLUME` / `S_BRIGHT` sliders and the `T_MUTE` toggle (`wpctl set-mute`).
+- **Power**: `A_LOCK` (`hyprlock`) and `A_POWER` (opens `St::Power`).
 
 - island rotation flags (`Island::set_enabled` for omni/music/visualizer/timer),
 - 24-hour clock (`timeinfo::set_24h`, every clock reads it on draw),
@@ -568,9 +584,9 @@ The gear button at the dashboard's top right opens `DView::Settings`, a scrollin
 - tray polling (`TrayCmd::SetActive`) and the bubble model,
 - folder paths are read when the wallpaper / GIF picker next opens.
 
-To add a setting: add a `Row` to `config::ROWS`, add its field to `Config` (with a `Default`), add a
-getter/setter (`toggle_value`/`toggle_set` or `text_get`/`text_set`), and apply the field in
-`App::apply_config()`. If it needs an animation, add a `Tween` to `Island` following the motion
+To add a setting: add a `Row` to a category in `config::CATEGORIES`, add its field to `Config` (with a `Default`), add a
+getter/setter (`toggle_value`/`toggle_set`, `text_get`/`text_set`, or an `S_*`/`A_*` id handled in
+`App::click`), and apply the field in `App::apply_config()`. If it needs an animation, add a `Tween` to `Island` following the motion
 contract (`retarget`/`step`/`animating`). The list is immediate-mode, so a new row needs no layout code.
 
 The dashboard gear/battery row uses `Now::dash_time()`; the clock island and omni pill use

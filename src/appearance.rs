@@ -185,6 +185,7 @@ pub fn own_surface(st: crate::island::St) -> bool {
             | St::TimerSetup
             | St::OmniExpanded
             | St::MusicExpanded
+            | St::Settings
     )
 }
 
@@ -502,6 +503,7 @@ mod tests {
             St::AppLauncher,
             St::Notifications,
             St::TimerSetup,
+            St::Settings,
             // not cards, but layouts with their own insets that the notch must pad
             St::OmniExpanded,
             St::MusicExpanded,

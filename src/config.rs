@@ -142,12 +142,18 @@ pub enum RowKind {
     Text,
     /// Cycles through a small set of named options (e.g. appearance presets).
     Choice,
+    /// Live system level (brightness / volume), dragged like the dashboard sliders.
+    Slider,
+    /// Opens another view or runs a one-shot action (network pages, power menu).
+    Action,
 }
 
 pub struct Row {
     pub kind: RowKind,
     pub label: &'static str,
     pub id: u8,
+    /// Optional short explanation under the label; empty = single-line row.
+    pub hint: &'static str,
 }
 
 pub const T_OMNI: u8 = 0;
@@ -162,39 +168,211 @@ pub const T_AGENT_AUTO: u8 = 8;
 pub const T_AGENT_FULL: u8 = 9;
 pub const T_VISUAL: u8 = 10;
 pub const TOGGLES: usize = 11;
+pub const T_WIFI: u8 = 100;
+pub const T_BT: u8 = 101;
+pub const T_MUTE: u8 = 102;
+pub const S_VOLUME: u8 = 110;
+pub const S_BRIGHT: u8 = 111;
+pub const A_WIFI: u8 = 120;
+pub const A_BT: u8 = 121;
+pub const A_POWER: u8 = 122;
+pub const A_LOCK: u8 = 123;
 pub const X_WALLPAPER: u8 = 11;
 pub const X_GIF: u8 = 12;
 pub const X_AGENT_CMD: u8 = 13;
 pub const C_APPEARANCE: u8 = 0;
 
 const fn r(kind: RowKind, label: &'static str, id: u8) -> Row {
-    Row { kind, label, id }
+    Row {
+        kind,
+        label,
+        id,
+        hint: "",
+    }
 }
 
-/// The settings screen, top to bottom. Add a row here + its getter/setter below.
-pub const ROWS: [Row; 22] = [
-    r(RowKind::Section, "ISLANDS", 0),
-    r(RowKind::Toggle, "Omni pill", T_OMNI),
-    r(RowKind::Toggle, "Music player", T_MUSIC),
-    r(RowKind::Toggle, "Visualizer", T_VISUAL),
-    r(RowKind::Toggle, "Lyrics", T_LYRICS),
-    r(RowKind::Toggle, "Timer", T_TIMER),
-    r(RowKind::Section, "APPEARANCE", 0),
-    r(RowKind::Choice, "Appearance", C_APPEARANCE),
-    r(RowKind::Toggle, "Pywal colors", T_PYWAL),
-    r(RowKind::Section, "TIME", 0),
-    r(RowKind::Toggle, "24-hour clock", T_24H),
-    r(RowKind::Section, "SYSTEM TRAY", 0),
-    r(RowKind::Toggle, "Show tray icons", T_TRAY),
-    r(RowKind::Section, "AGENT", 0),
-    r(RowKind::Toggle, "Show agent bubble", T_AGENT),
-    r(RowKind::Toggle, "Auto-approve actions", T_AGENT_AUTO),
-    r(RowKind::Toggle, "Full access (no approvals)", T_AGENT_FULL),
-    r(RowKind::Text, "Agent command", X_AGENT_CMD),
-    r(RowKind::Section, "FOLDERS", 0),
-    r(RowKind::Text, "Wallpapers", X_WALLPAPER),
-    r(RowKind::Text, "GIFs", X_GIF),
-    r(RowKind::Section, "EDIT config.json FOR MORE", 0),
+const fn rh(kind: RowKind, label: &'static str, id: u8, hint: &'static str) -> Row {
+    Row {
+        kind,
+        label,
+        id,
+        hint,
+    }
+}
+
+/// Sidebar icon of a settings category.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum CatIcon {
+    Islands,
+    Appearance,
+    Time,
+    Tray,
+    Agent,
+    Folders,
+    Network,
+    Sound,
+    System,
+}
+
+/// One sidebar page of the settings window.
+pub struct Category {
+    pub name: &'static str,
+    /// Sidebar group heading (`ISLAND` or `SYSTEM`).
+    pub group: &'static str,
+    pub icon: CatIcon,
+    pub desc: &'static str,
+    pub rows: &'static [Row],
+}
+
+/// The settings window, sidebar top to bottom. The first group configures the island shell, the
+/// second controls the machine itself. Add a row to a category here + its getter/setter below.
+pub const CATEGORIES: [Category; 9] = [
+    Category {
+        name: "Islands",
+        group: "ISLAND",
+        icon: CatIcon::Islands,
+        desc: "Choose which islands take part in the rotation.",
+        rows: &[
+            rh(RowKind::Toggle, "Omni pill", T_OMNI, "Media info and clock in the omni strip"),
+            rh(RowKind::Toggle, "Music player", T_MUSIC, "Compact and expanded music controls"),
+            rh(RowKind::Toggle, "Visualizer", T_VISUAL, "Live spectrum pill while audio plays"),
+            rh(RowKind::Toggle, "Lyrics", T_LYRICS, "Synced lyrics pill from lyricsmpris"),
+            rh(RowKind::Toggle, "Timer", T_TIMER, "Countdown timer island"),
+        ],
+    },
+    Category {
+        name: "Appearance",
+        group: "ISLAND",
+        icon: CatIcon::Appearance,
+        desc: "Choose the look of the island and its colors.",
+        rows: &[
+            rh(RowKind::Choice, "Appearance", C_APPEARANCE, "Classic, Notch or Curved Notch"),
+            rh(RowKind::Toggle, "Pywal colors", T_PYWAL, "Follow the pywal wallpaper palette"),
+        ],
+    },
+    Category {
+        name: "Time",
+        group: "ISLAND",
+        icon: CatIcon::Time,
+        desc: "Clock format used by every island.",
+        rows: &[rh(
+            RowKind::Toggle,
+            "24-hour clock",
+            T_24H,
+            "Use 24-hour time on every clock",
+        )],
+    },
+    Category {
+        name: "System Tray",
+        group: "ISLAND",
+        icon: CatIcon::Tray,
+        desc: "Control the tray icons beside the island.",
+        rows: &[rh(
+            RowKind::Toggle,
+            "Show tray icons",
+            T_TRAY,
+            "StatusNotifier items beside the island",
+        )],
+    },
+    Category {
+        name: "Agent",
+        group: "ISLAND",
+        icon: CatIcon::Agent,
+        desc: "Assistant bubble, approvals and the agent command.",
+        rows: &[
+            rh(
+                RowKind::Toggle,
+                "Show agent bubble",
+                T_AGENT,
+                "Assistant bubble beside the island",
+            ),
+            rh(
+                RowKind::Toggle,
+                "Auto-approve actions",
+                T_AGENT_AUTO,
+                "Run commands without asking (dangerous)",
+            ),
+            rh(
+                RowKind::Toggle,
+                "Full access (no approvals)",
+                T_AGENT_FULL,
+                "Skip approvals; destructive commands still blocked",
+            ),
+            r(RowKind::Text, "Agent command", X_AGENT_CMD),
+        ],
+    },
+    Category {
+        name: "Folders",
+        group: "ISLAND",
+        icon: CatIcon::Folders,
+        desc: "Where the wallpaper and GIF pickers look for files.",
+        rows: &[
+            r(RowKind::Text, "Wallpapers", X_WALLPAPER),
+            r(RowKind::Text, "GIFs", X_GIF),
+        ],
+    },
+    Category {
+        name: "Network",
+        group: "SYSTEM",
+        icon: CatIcon::Network,
+        desc: "Wi-Fi and Bluetooth radios, networks and devices.",
+        rows: &[
+            r(RowKind::Section, "WIRELESS", 0),
+            rh(RowKind::Toggle, "Wi-Fi", T_WIFI, "Wireless network radio"),
+            rh(
+                RowKind::Action,
+                "Wi-Fi networks",
+                A_WIFI,
+                "Connect, disconnect or forget networks",
+            ),
+            rh(RowKind::Toggle, "Bluetooth", T_BT, "Bluetooth radio and device power"),
+            rh(
+                RowKind::Action,
+                "Bluetooth devices",
+                A_BT,
+                "Pair, connect and manage devices",
+            ),
+        ],
+    },
+    Category {
+        name: "Sound & Display",
+        group: "SYSTEM",
+        icon: CatIcon::Sound,
+        desc: "Volume, mute and screen brightness.",
+        rows: &[
+            r(RowKind::Section, "AUDIO", 0),
+            r(RowKind::Slider, "Volume", S_VOLUME),
+            rh(
+                RowKind::Toggle,
+                "Mute audio",
+                T_MUTE,
+                "Silence the default audio output",
+            ),
+            r(RowKind::Section, "DISPLAY", 0),
+            r(RowKind::Slider, "Brightness", S_BRIGHT),
+        ],
+    },
+    Category {
+        name: "Power",
+        group: "SYSTEM",
+        icon: CatIcon::System,
+        desc: "Session actions for the machine.",
+        rows: &[
+            r(RowKind::Section, "SESSION", 0),
+            rh(
+                RowKind::Action,
+                "Lock screen",
+                A_LOCK,
+                "Lock the current session now",
+            ),
+            rh(
+                RowKind::Action,
+                "Power menu",
+                A_POWER,
+                "Lock, suspend, restart or power off",
+            ),
+        ],
+    },
 ];
 
 pub fn toggle_value(c: &Config, id: u8) -> bool {
@@ -270,11 +448,18 @@ pub fn text_set(c: &mut Config, id: u8, v: String) {
 }
 
 /// Row height in the settings list.
-pub fn row_height(kind: RowKind) -> f32 {
-    match kind {
+pub fn row_height(row: &Row) -> f32 {
+    match row.kind {
         RowKind::Section => 22.0,
-        RowKind::Toggle | RowKind::Choice => 44.0,
+        RowKind::Slider => 64.0,
         RowKind::Text => 58.0,
+        RowKind::Toggle | RowKind::Choice | RowKind::Action => {
+            if row.hint.is_empty() {
+                44.0
+            } else {
+                56.0
+            }
+        }
     }
 }
 
@@ -330,6 +515,20 @@ mod tests {
         assert_eq!(c.appearance, Appearance::Notch);
         let json = serde_json::to_string(&c).unwrap();
         assert!(json.contains(r#""appearance":"notch""#), "{json}");
+    }
+
+    #[test]
+    fn settings_are_grouped_into_island_and_system_pages() {
+        assert_eq!(CATEGORIES.len(), 9);
+        let island = CATEGORIES.iter().filter(|c| c.group == "ISLAND").count();
+        let system = CATEGORIES.iter().filter(|c| c.group == "SYSTEM").count();
+        assert_eq!((island, system), (6, 3));
+        let sound = CATEGORIES.iter().find(|c| c.name == "Sound & Display").unwrap();
+        assert!(sound.rows.iter().any(|r| r.id == S_VOLUME));
+        assert!(sound.rows.iter().any(|r| r.id == S_BRIGHT));
+        let net = CATEGORIES.iter().find(|c| c.name == "Network").unwrap();
+        assert!(net.rows.iter().any(|r| r.id == T_WIFI));
+        assert!(net.rows.iter().any(|r| r.id == T_BT));
     }
 
     #[test]

@@ -57,6 +57,7 @@ pub enum St {
     TimerCompact,
     TimerExpanded,
     Dashboard,
+    Settings,
     AgentChat,
 }
 
@@ -100,6 +101,7 @@ impl St {
             St::TimerCompact => "timer-compact",
             St::TimerExpanded => "timer-expanded",
             St::Dashboard => "dashboard",
+            St::Settings => "settings",
             St::AgentChat => "agent-chat",
         }
     }
@@ -134,9 +136,11 @@ pub enum Act {
     DashClose,
     DashBack,
     DashSettings,
+    SetCat(u8),
     SetToggle(u8),
     SetChoice(u8),
     SetText(u8),
+    SetAction(u8),
     DashWifi,
     DashBt,
     WifiToggle,
@@ -276,6 +280,8 @@ pub struct Island {
     toggles: [Tween; 3],
     /// Settings-screen toggle knobs (one per `config::TOGGLES` row).
     knob_set: [Tween; crate::config::TOGGLES],
+    /// System settings mute toggle knob.
+    knob_mute: Tween,
     /// Animated slider levels, so jumps read as movement instead of a flicker.
     sl_bright: Tween,
     sl_vol: Tween,
@@ -374,6 +380,7 @@ fn z_rank(st: St) -> u8 {
         | St::TimerCompact
         | St::TimerExpanded => 10,
         St::AgentChat => 11,
+        St::Settings => 12,
     }
 }
 
@@ -414,6 +421,7 @@ impl Island {
             pulse: Tween::new(1.0, 0.23, out_cubic),
             toggles: [Tween::new(0.0, 0.15, out_cubic); 3],
             knob_set: [Tween::new(0.0, 0.15, out_cubic); crate::config::TOGGLES],
+            knob_mute: Tween::new(0.0, 0.15, out_cubic),
             sl_bright: Tween::new(0.0, 0.15, out_cubic),
             sl_vol: Tween::new(0.0, 0.15, out_cubic),
             osd: Tween::new(0.0, 0.15, out_quad),
@@ -538,7 +546,7 @@ impl Island {
             self.notif_scroll = 0.0;
             self.notif_scroll_a.jump(0.0);
         }
-        if s == St::Dashboard {
+        if matches!(s, St::Dashboard | St::Settings) {
             self.dash_scroll = 0.0;
             self.dash_scroll_a.jump(0.0);
         }
@@ -566,7 +574,7 @@ impl Island {
         self.trans = 0.0;
         self.state = s;
         // Panels whose controls mirror external state should appear settled.
-        if matches!(s, St::Dashboard | St::Power) {
+        if matches!(s, St::Dashboard | St::Power | St::Settings) {
             self.snap_micro = true;
         }
         self.pulse.jump(1.0);
@@ -626,6 +634,7 @@ impl Island {
             && self.pulse.done()
             && self.toggles.iter().all(|s| s.done())
             && self.knob_set.iter().all(|s| s.done())
+            && self.knob_mute.done()
             && self.sl_bright.done()
             && self.sl_vol.done()
             && self.osd.done()
@@ -774,6 +783,8 @@ impl Island {
             St::Osd => (300.0, 60.0, 30.0),
             St::Dashboard if cx.dash.view == DView::Main => (340.0, 300.0, 22.0),
             St::Dashboard => (380.0, 336.0, 24.0),
+            // Full settings window: sidebar + category pane.
+            St::Settings => (760.0, 520.0, 28.0),
             St::TimerSetup => (320.0, 254.0, 26.0),
             St::TimerCompact => (150.0, 40.0, 20.0),
             St::TimerExpanded => (380.0, 210.0, 28.0),
@@ -930,6 +941,7 @@ impl Island {
                 0.0
             });
         }
+        self.knob_mute.set(if cx.muted { 1.0 } else { 0.0 });
         if let Some((k, _, _, v)) = d.drag {
             // Under the finger the value must be exact, not eased.
             if k == 0 {
@@ -958,6 +970,7 @@ impl Island {
                 .iter_mut()
                 .chain(self.knob_set.iter_mut())
                 .chain(self.power.iter_mut())
+                .chain(std::iter::once(&mut self.knob_mute))
             {
                 let t = s.to;
                 s.jump(t);
@@ -1113,6 +1126,7 @@ impl Island {
             .iter_mut()
             .chain(self.knob_set.iter_mut())
             .chain(self.power.iter_mut())
+            .chain(std::iter::once(&mut self.knob_mute))
         {
             s.step(dt);
         }
@@ -1458,6 +1472,7 @@ impl Island {
             St::OmniExpanded | St::MusicExpanded => self.draw_player(pm, cx, x, y, w, a, hits),
             St::Osd => self.draw_osd(pm, cx, x, y, w, h, a),
             St::Dashboard => self.draw_dashboard(pm, cx, x, y, w, a, hits),
+            St::Settings => self.draw_settings(pm, cx, x, y, w, h, a, hits),
             St::TimerSetup => self.draw_timer_setup(pm, cx, x, y, w, a, hits),
             St::TimerCompact => self.draw_timer_compact(pm, cx, x, y, w, a, hits),
             St::TimerExpanded => self.draw_timer_expanded(pm, cx, x, y, w, a, hits),
@@ -2854,7 +2869,6 @@ impl Island {
             DView::WifiPassword => self.dash_wifi_password(pm, cx, ix, iy, iw, a, hits),
             DView::Bt => self.dash_bt(pm, cx, ix, iy, iw, a, hits),
             DView::BtDetail => self.dash_bt_detail(pm, cx, ix, iy, iw, a, hits),
-            DView::Settings => self.dash_settings(pm, cx, ix, iy, iw, a, hits),
         }
     }
 
@@ -3792,25 +3806,143 @@ impl Island {
         }
     }
 
-    fn dash_settings(
+    /// Full settings window: a sidebar of categories on the left and the selected category's
+    /// rows in a scrolling pane on the right. Drawn in the animating content rect like every
+    /// other state, so the 400 ms morph and content cross-fade stay untouched.
+    #[allow(clippy::too_many_arguments)]
+    fn draw_settings(
         &mut self,
         pm: &mut Pixmap,
         cx: &Ctx,
         ix: f32,
         iy: f32,
         iw: f32,
+        ih: f32,
         a: f32,
         hits: &mut Vec<Hit>,
     ) {
+        let a = a * self.pulse.value();
         let th = cx.theme;
         let green = th.c[2];
-        let top = iy + 64.0;
-        let view_h = 336.0 - 64.0 - 16.0;
+        let accent = th.c[5];
+        const SIDEBAR_W: f32 = 200.0;
 
-        let rows = &crate::config::ROWS;
+        // sidebar background + divider
+        fill_rect(
+            pm,
+            ix,
+            iy,
+            SIDEBAR_W,
+            ih,
+            rgba([255, 255, 255], 0.035 * a),
+        );
+        line(
+            pm,
+            ix + SIDEBAR_W,
+            iy + 12.0,
+            ix + SIDEBAR_W,
+            iy + ih - 12.0,
+            1.0,
+            rgba([255, 255, 255], 0.06 * a),
+        );
+
+        // sidebar header: back button + window title
+        fill_circle(
+            pm,
+            ix + 32.0,
+            iy + 32.0,
+            16.0,
+            rgba([255, 255, 255], 0.1 * a),
+        );
+        chevron(pm, ix + 32.0, iy + 32.0, 5.0, true, rgba(th.c[15], a));
+        Self::bold(pm, cx, 17.0, ix + 58.0, iy + 32.0, th.c[15], a, "Settings");
+        hits.push(Hit {
+            x: ix + 12.0,
+            y: iy + 12.0,
+            w: 40.0,
+            h: 40.0,
+            act: Act::DashBack,
+        });
+
+        // category list, grouped into ISLAND and SYSTEM headings
+        let cats = &crate::config::CATEGORIES;
+        let sel = cx.dash.set_cat.min(cats.len().saturating_sub(1));
+        let mut cy = iy + 64.0;
+        let mut group = "";
+        for (i, cat) in cats.iter().enumerate() {
+            if cat.group != group {
+                if !group.is_empty() {
+                    cy += 8.0;
+                }
+                Self::bold(
+                    pm,
+                    cx,
+                    10.0,
+                    ix + 18.0,
+                    cy + 10.0,
+                    th.c[8],
+                    a * 0.75,
+                    cat.group,
+                );
+                cy += 22.0;
+                group = cat.group;
+            }
+            let x = ix + 12.0;
+            let w = SIDEBAR_W - 24.0;
+            let row_h = 36.0;
+            let on = i == sel;
+            let hov = cx.hover == Some(Act::SetCat(i as u8));
+            if on {
+                fill_rrect(pm, x, cy, w, row_h, 9.0, rgba([255, 255, 255], 0.10 * a));
+            } else if hov {
+                fill_rrect(pm, x, cy, w, row_h, 9.0, rgba([255, 255, 255], 0.05 * a));
+            }
+            let col = if on { th.c[15] } else { th.c[8] };
+            cat_icon(
+                pm,
+                cat.icon,
+                x + 22.0,
+                cy + row_h / 2.0,
+                16.0,
+                rgba(if on { accent } else { col }, a),
+            );
+            Self::bold(pm, cx, 13.0, x + 42.0, cy + row_h / 2.0, col, a, cat.name);
+            hits.push(Hit {
+                x,
+                y: cy,
+                w,
+                h: row_h,
+                act: Act::SetCat(i as u8),
+            });
+            cy += 39.0;
+        }
+
+        // sidebar footer: config file location
+        let path = "~/.config/island-shell/config.json";
+        let shown = elide_start(&cx.fonts.regular, 10.0, path, SIDEBAR_W - 32.0);
+        draw_text(
+            pm,
+            &cx.fonts.regular,
+            10.0,
+            ix + 16.0,
+            iy + ih - 22.0,
+            th.c[8],
+            a * 0.8,
+            &shown,
+        );
+
+        // content pane geometry
+        let cat = &cats[sel];
+        let px = ix + SIDEBAR_W + 28.0;
+        let pw = (iw - SIDEBAR_W - 56.0).max(40.0);
+        let top = iy + 88.0;
+        let view_h = (ih - 88.0 - 20.0).max(0.0);
+
+        // rows (drawn before the header cover so scrolled rows slide under it)
+        let rows = cat.rows;
         let content: f32 = rows
             .iter()
-            .map(|r| crate::config::row_height(r.kind))
+            .map(crate::config::row_height)
             .sum::<f32>()
             + 8.0 * (rows.len().saturating_sub(1)) as f32;
         let max_scroll = (content - view_h).max(0.0);
@@ -3819,68 +3951,104 @@ impl Island {
         let mut y = top - self.dash_scroll_a.value().clamp(0.0, max_scroll);
 
         for row in rows {
-            let h = crate::config::row_height(row.kind);
+            let h = crate::config::row_height(row);
+            let hint = row.hint;
             let visible = y + h > top - 4.0 && y < top + view_h;
             if visible {
+                let hy = y.max(top);
+                let hb = (y + h).min(top + view_h);
                 match row.kind {
                     crate::config::RowKind::Section => {
-                        Self::bold(pm, cx, 10.0, ix + 20.0, y + 7.0, th.c[8], a, row.label);
+                        Self::bold(pm, cx, 10.0, px + 2.0, y + 8.0, th.c[8], a, row.label);
                     }
                     crate::config::RowKind::Toggle => {
-                        let x = ix + 16.0;
-                        let w = iw - 32.0;
-                        fill_rrect(pm, x, y, w, 44.0, 12.0, rgba([255, 255, 255], 0.05 * a));
+                        let hov = cx.hover == Some(Act::SetToggle(row.id));
+                        let bg = if hov { 0.09 } else { 0.05 };
+                        fill_rrect(pm, px, y, pw, h, 12.0, rgba([255, 255, 255], bg * a));
+                        let ty = if hint.is_empty() { y + h / 2.0 } else { y + 20.0 };
                         draw_text(
                             pm,
                             &cx.fonts.regular,
                             13.0,
-                            x + 14.0,
-                            y + 22.0,
+                            px + 16.0,
+                            ty,
                             th.c[15],
                             a,
                             row.label,
                         );
-                        let knob = self
-                            .knob_set
-                            .get(row.id as usize)
-                            .map(|t| t.value())
-                            .unwrap_or(0.0);
-                        draw_toggle(pm, x + w - 14.0 - 38.0, y + 11.0, knob, green, a);
-                        // clamp to the list viewport so scrolled rows never cover the header
-                        let hy = y.max(top);
-                        let hb = (y + 44.0).min(top + view_h);
+                        if !hint.is_empty() {
+                            let max_w = (pw - 16.0 - 16.0 - 58.0).max(20.0);
+                            let shown = elide(&cx.fonts.regular, 11.0, hint, max_w);
+                            draw_text(
+                                pm,
+                                &cx.fonts.regular,
+                                11.0,
+                                px + 16.0,
+                                y + 38.0,
+                                th.c[8],
+                                a * 0.95,
+                                &shown,
+                            );
+                        }
+                        let knob = match row.id {
+                            crate::config::T_WIFI => self.toggles[0].value(),
+                            crate::config::T_BT => self.toggles[1].value(),
+                            crate::config::T_MUTE => self.knob_mute.value(),
+                            id => self
+                                .knob_set
+                                .get(id as usize)
+                                .map(|t| t.value())
+                                .unwrap_or(0.0),
+                        };
+                        draw_toggle(pm, px + pw - 16.0 - 38.0, y + (h - 22.0) / 2.0, knob, green, a);
                         if hb > hy {
                             hits.push(Hit {
-                                x,
+                                x: px,
                                 y: hy,
-                                w,
+                                w: pw,
                                 h: hb - hy,
                                 act: Act::SetToggle(row.id),
                             });
                         }
                     }
                     crate::config::RowKind::Choice => {
-                        let x = ix + 16.0;
-                        let w = iw - 32.0;
-                        fill_rrect(pm, x, y, w, 44.0, 12.0, rgba([255, 255, 255], 0.05 * a));
+                        let hov = cx.hover == Some(Act::SetChoice(row.id));
+                        let bg = if hov { 0.09 } else { 0.05 };
+                        fill_rrect(pm, px, y, pw, h, 12.0, rgba([255, 255, 255], bg * a));
+                        let ty = if hint.is_empty() { y + h / 2.0 } else { y + 20.0 };
                         draw_text(
                             pm,
                             &cx.fonts.regular,
                             13.0,
-                            x + 14.0,
-                            y + 22.0,
+                            px + 16.0,
+                            ty,
                             th.c[15],
                             a,
                             row.label,
                         );
+                        if !hint.is_empty() {
+                            let max_w = (pw - 16.0 - 16.0 - 150.0).max(20.0);
+                            let shown = elide(&cx.fonts.regular, 11.0, hint, max_w);
+                            draw_text(
+                                pm,
+                                &cx.fonts.regular,
+                                11.0,
+                                px + 16.0,
+                                y + 38.0,
+                                th.c[8],
+                                a * 0.95,
+                                &shown,
+                            );
+                        }
                         let val = crate::config::choice_get(cx.cfg, row.id);
                         let vw = text_width(&cx.fonts.bold, 12.0, &val);
                         let bw = vw + 28.0;
-                        let bx = x + w - 14.0 - bw;
+                        let bx = px + pw - 16.0 - bw;
+                        let by = y + (h - 24.0) / 2.0;
                         fill_rrect(
                             pm,
                             bx,
-                            y + 10.0,
+                            by,
                             bw,
                             24.0,
                             12.0,
@@ -3889,43 +4057,42 @@ impl Island {
                         stroke_rrect(
                             pm,
                             bx + 0.5,
-                            y + 10.5,
+                            by + 0.5,
                             bw - 1.0,
                             23.0,
                             12.0,
                             1.0,
                             rgba([255, 255, 255], 0.12 * a),
                         );
-                        Self::bold(pm, cx, 12.0, bx + 10.0, y + 22.0, th.c[15], a, &val);
-                        chevron(pm, bx + bw - 9.0, y + 22.0, 3.0, false, rgba(th.c[8], a));
-                        let hy = y.max(top);
-                        let hb = (y + 44.0).min(top + view_h);
+                        Self::bold(pm, cx, 12.0, bx + 10.0, by + 12.0, th.c[15], a, &val);
+                        chevron(pm, bx + bw - 9.0, by + 12.0, 3.0, false, rgba(th.c[8], a));
                         if hb > hy {
                             hits.push(Hit {
-                                x,
+                                x: px,
                                 y: hy,
-                                w,
+                                w: pw,
                                 h: hb - hy,
                                 act: Act::SetChoice(row.id),
                             });
                         }
                     }
                     crate::config::RowKind::Text => {
-                        let x = ix + 16.0;
-                        let w = iw - 32.0;
+                        let hov = cx.hover == Some(Act::SetText(row.id));
+                        let bg = if hov { 0.09 } else { 0.05 };
+                        fill_rrect(pm, px, y, pw, 58.0, 12.0, rgba([255, 255, 255], bg * a));
                         draw_text(
                             pm,
                             &cx.fonts.regular,
                             11.0,
-                            x + 14.0,
-                            y + 10.0,
+                            px + 16.0,
+                            y + 12.0,
                             th.c[8],
                             a,
                             row.label,
                         );
-                        let bx = x + 14.0;
-                        let bw = w - 28.0;
-                        let by = y + 20.0;
+                        let bx = px + 16.0;
+                        let bw = pw - 32.0;
+                        let by = y + 22.0;
                         fill_rrect(pm, bx, by, bw, 28.0, 8.0, rgba([255, 255, 255], 0.08 * a));
                         let editing = cx.dash.set_edit == Some(row.id);
                         let border = if editing { th.c[4] } else { [255, 255, 255] };
@@ -3982,15 +4149,157 @@ impl Island {
                                 &shown,
                             );
                         }
-                        let hy = y.max(top);
-                        let hb = (y + 58.0).min(top + view_h);
                         if hb > hy {
                             hits.push(Hit {
-                                x,
+                                x: px,
                                 y: hy,
-                                w,
+                                w: pw,
                                 h: hb - hy,
                                 act: Act::SetText(row.id),
+                            });
+                        }
+                    }
+                    crate::config::RowKind::Slider => {
+                        let kind = if row.id == crate::config::S_BRIGHT { 0u8 } else { 1u8 };
+                        let hov = cx.hover == Some(Act::Slider(kind));
+                        let bg = if hov { 0.09 } else { 0.05 };
+                        fill_rrect(pm, px, y, pw, h, 12.0, rgba([255, 255, 255], bg * a));
+                        let level = if kind == 0 {
+                            self.sl_bright.value()
+                        } else {
+                            self.sl_vol.value()
+                        };
+                        let level = level.clamp(0.0, 1.0);
+                        draw_text(
+                            pm,
+                            &cx.fonts.regular,
+                            13.0,
+                            px + 16.0,
+                            y + 20.0,
+                            th.c[15],
+                            a,
+                            row.label,
+                        );
+                        let val = if kind == 1 && cx.muted {
+                            "Muted".to_string()
+                        } else {
+                            format!("{}%", (level * 100.0).round() as i32)
+                        };
+                        let vw = text_width(&cx.fonts.bold, 12.0, &val);
+                        Self::bold(pm, cx, 12.0, px + pw - 16.0 - vw, y + 20.0, th.c[15], a, &val);
+                        let tx = px + 16.0;
+                        let tw = (pw - 32.0).max(10.0);
+                        let ty = y + 36.0;
+                        let bar_h = 8.0;
+                        fill_rrect(
+                            pm,
+                            tx,
+                            ty,
+                            tw,
+                            bar_h,
+                            bar_h / 2.0,
+                            rgba([255, 255, 255], 0.12 * a),
+                        );
+                        if level > 0.0 {
+                            let fill = (tw * level).max(bar_h);
+                            let fill_col = if kind == 1 && cx.muted {
+                                th.c[8]
+                            } else {
+                                th.c[2]
+                            };
+                            fill_rrect(
+                                pm,
+                                tx,
+                                ty,
+                                fill,
+                                bar_h,
+                                bar_h / 2.0,
+                                rgba(fill_col, a),
+                            );
+                        }
+                        let kx = (tx + tw * level).clamp(tx + 4.0, tx + tw - 4.0);
+                        fill_circle(pm, kx, ty + bar_h / 2.0, 6.0, rgba([255, 255, 255], a));
+                        if hb > hy {
+                            hits.push(Hit {
+                                x: tx - 4.0,
+                                y: hy,
+                                w: tw + 8.0,
+                                h: hb - hy,
+                                act: Act::Slider(kind),
+                            });
+                        }
+                    }
+                    crate::config::RowKind::Action => {
+                        let hov = cx.hover == Some(Act::SetAction(row.id));
+                        let bg = if hov { 0.09 } else { 0.05 };
+                        fill_rrect(pm, px, y, pw, h, 12.0, rgba([255, 255, 255], bg * a));
+                        let ty = if hint.is_empty() { y + h / 2.0 } else { y + 20.0 };
+                        draw_text(
+                            pm,
+                            &cx.fonts.regular,
+                            13.0,
+                            px + 16.0,
+                            ty,
+                            th.c[15],
+                            a,
+                            row.label,
+                        );
+                        let val = match row.id {
+                            crate::config::A_WIFI => {
+                                if cx.dash.wifi_enabled {
+                                    cx.dash.wifi_ssid.clone()
+                                } else {
+                                    "Off".to_string()
+                                }
+                            }
+                            crate::config::A_BT => {
+                                if cx.dash.bt_powered {
+                                    cx.dash.bt_summary()
+                                } else {
+                                    "Off".to_string()
+                                }
+                            }
+                            _ => String::new(),
+                        };
+                        let chev_x = px + pw - 16.0;
+                        let mut right_edge = chev_x - 8.0;
+                        if !val.is_empty() {
+                            let shown = elide(&cx.fonts.regular, 12.0, &val, 160.0);
+                            let vw = text_width(&cx.fonts.regular, 12.0, &shown);
+                            draw_text(
+                                pm,
+                                &cx.fonts.regular,
+                                12.0,
+                                chev_x - 12.0 - vw,
+                                ty,
+                                th.c[8],
+                                a,
+                                &shown,
+                            );
+                            right_edge = (chev_x - 12.0 - vw - 12.0).max(px + 16.0);
+                        }
+                        chevron(pm, chev_x, ty, 3.5, false, rgba(th.c[8], a));
+                        if !hint.is_empty() {
+                            let max_w = (right_edge - (px + 16.0)).max(20.0);
+                            let shown = elide(&cx.fonts.regular, 11.0, hint, max_w);
+                            draw_text(
+                                pm,
+                                &cx.fonts.regular,
+                                11.0,
+                                px + 16.0,
+                                y + 38.0,
+                                th.c[8],
+                                a * 0.95,
+                                &shown,
+                            );
+                        }
+                        if hb > hy {
+                            hits.push(Hit {
+                                x: px,
+                                y: hy,
+                                w: pw,
+                                h: hb - hy,
+                                act: Act::SetAction(row.id),
                             });
                         }
                     }
@@ -3999,10 +4308,29 @@ impl Island {
             y += h + 8.0;
         }
 
-        // header drawn last so scrolled rows slide under it
+        // header cover + content header drawn last so scrolled rows slide under it
         let cover = crate::appearance::surface_bg(cx.cfg.appearance, th.c[0]);
-        fill_rect(pm, ix, iy, iw, 64.0, rgba(cover, a));
-        Self::dash_header(pm, cx, ix, iy, "Settings", a, hits);
+        fill_rect(pm, ix + SIDEBAR_W + 1.0, iy, iw - SIDEBAR_W - 1.0, 88.0, rgba(cover, a));
+        Self::bold(pm, cx, 20.0, px, iy + 34.0, th.c[15], a, cat.name);
+        draw_text(
+            pm,
+            &cx.fonts.regular,
+            12.0,
+            px,
+            iy + 58.0,
+            th.c[8],
+            a,
+            cat.desc,
+        );
+        line(
+            pm,
+            px,
+            iy + 76.0,
+            px + pw,
+            iy + 76.0,
+            1.0,
+            rgba([255, 255, 255], 0.06 * a),
+        );
     }
 }
 
@@ -4766,6 +5094,63 @@ fn bt_icon(pm: &mut Pixmap, cx: f32, cy: f32, h: f32, c: Color) {
 fn lock_icon(pm: &mut Pixmap, cx: f32, cy: f32, c: Color) {
     fill_rrect(pm, cx - 4.0, cy - 1.0, 8.0, 6.0, 1.5, c);
     arc_stroke(pm, cx, cy - 1.5, 2.6, 180.0, 360.0, 1.4, c);
+}
+
+fn cat_icon(pm: &mut Pixmap, kind: crate::config::CatIcon, cx: f32, cy: f32, s: f32, c: Color) {
+    use crate::config::CatIcon;
+    let h = s * 0.5;
+    match kind {
+        CatIcon::Islands => {
+            stroke_rrect(pm, cx - h, cy - h * 0.9, s, h * 0.75, h * 0.38, 1.6, c);
+            stroke_rrect(pm, cx - h, cy + h * 0.15, s, h * 0.75, h * 0.38, 1.6, c);
+        }
+        CatIcon::Appearance => {
+            stroke_rrect(pm, cx - h, cy - h, s, s, h * 0.5, 1.6, c);
+            fill_circle(pm, cx, cy, h * 0.35, c);
+        }
+        CatIcon::Time => {
+            arc_stroke(pm, cx, cy, h * 0.9, 0.0, 360.0, 1.6, c);
+            line(pm, cx, cy, cx, cy - h * 0.55, 1.6, c);
+            line(pm, cx, cy, cx + h * 0.45, cy + h * 0.15, 1.6, c);
+        }
+        CatIcon::Tray => {
+            stroke_rrect(pm, cx - h, cy - h * 0.7, s, h * 1.4, h * 0.35, 1.6, c);
+            fill_circle(pm, cx - h * 0.4, cy, h * 0.2, c);
+            fill_circle(pm, cx + h * 0.4, cy, h * 0.2, c);
+        }
+        CatIcon::Agent => {
+            let r = h * 0.95;
+            let q = h * 0.32;
+            poly(
+                pm,
+                &[
+                    (cx, cy - r),
+                    (cx + q, cy - q),
+                    (cx + r, cy),
+                    (cx + q, cy + q),
+                    (cx, cy + r),
+                    (cx - q, cy + q),
+                    (cx - r, cy),
+                    (cx - q, cy - q),
+                ],
+                c,
+            );
+        }
+        CatIcon::Folders => {
+            fill_rrect(pm, cx - h, cy - h * 0.55, s, h * 1.2, h * 0.25, c);
+            fill_rrect(pm, cx - h, cy - h * 0.85, h * 0.9, h * 0.45, h * 0.15, c);
+        }
+        CatIcon::Network => {
+            wifi_icon(pm, cx, cy, s * 1.15, c);
+        }
+        CatIcon::Sound => {
+            draw_speaker(pm, cx, cy, 0.6, false, c);
+        }
+        CatIcon::System => {
+            arc_stroke(pm, cx, cy + 1.0, h * 0.8, -55.0, 235.0, 1.6, c);
+            line(pm, cx, cy - h * 0.95, cx, cy - h * 0.05, 1.6, c);
+        }
+    }
 }
 
 fn draw_toggle(pm: &mut Pixmap, x: f32, y: f32, t: f32, green: [u8; 3], a: f32) {
@@ -5795,4 +6180,5 @@ mod tests {
         let lyric_max = 1000.0_f32;
         assert!(lyric_max + 2.0 * crate::appearance::CURVED_NOTCH_FLARE_X < SURF_W as f32);
     }
+
 }

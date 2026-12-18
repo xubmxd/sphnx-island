@@ -10,7 +10,6 @@ pub enum DView {
     WifiPassword,
     Bt,
     BtDetail,
-    Settings,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -42,7 +41,8 @@ pub struct Dash {
     pub drag: Option<(u8, f32, f32, f32)>,
     pub poll_n: u32,
     pub anim_scheduled: bool,
-    /// Settings: the text row being edited and its working buffer.
+    /// Settings: selected sidebar category, the text row being edited and its working buffer.
+    pub set_cat: usize,
     pub set_edit: Option<u8>,
     pub set_buf: String,
 }
@@ -68,6 +68,7 @@ impl Dash {
             drag: None,
             poll_n: 0,
             anim_scheduled: false,
+            set_cat: 0,
             set_edit: None,
             set_buf: String::new(),
         }
@@ -87,6 +88,7 @@ impl Dash {
         self.bt_sel = None;
         self.drag = None;
         self.poll_n = 0;
+        self.set_cat = 0;
         self.set_edit = None;
         self.set_buf.clear();
     }
