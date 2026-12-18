@@ -287,8 +287,7 @@ pub struct Island {
     cal_mon: u32,
     pub notif_scroll: f32,
     pub dash_scroll: f32,
-    // calendar cards (QML omni-calendar): island shift, calendar x, note reveal, scrolls
-    cal_off: Tween,
+    // calendar cards (QML omni-calendar): calendar x, note reveal, scrolls
     cal_x: Tween,
     note_reveal: Tween,
     note_mounted: bool,
@@ -422,7 +421,6 @@ impl Island {
             cal_mon: n.mon,
             notif_scroll: 0.0,
             dash_scroll: 0.0,
-            cal_off: Tween::new(0.0, MORPH, out_quint),
             cal_x: Tween::new(0.0, MORPH, out_quint),
             note_reveal: Tween::new(0.0, 0.38, out_back_045),
             note_mounted: false,
@@ -629,7 +627,6 @@ impl Island {
             && self.power.iter().all(|s| s.done())
             && self.notif_scroll_a.done()
             && self.dash_scroll_a.done()
-            && self.cal_off.done()
             && self.cal_x.done()
             && self.note_reveal.done()
             && self.note_scroll_a.done()
@@ -808,7 +805,7 @@ impl Island {
                 if cx.cal.has_left {
                     w += cal_ui::SIDE_STEP;
                 }
-                if self.note_mounted {
+                if self.note_open {
                     w += cal_ui::SIDE_STEP;
                 }
                 (w, 312.0, 24.0)
@@ -862,6 +859,46 @@ impl Island {
     }
 
     pub fn retarget(&mut self, cx: &Ctx) {
+        // ---- calendar cards ----
+        // Update the note state before measuring the destination: the island width follows the
+        // note as soon as it starts opening or closing, not when its reveal finishes. Waiting for
+        // the close reveal left a full note-card-sized empty gap on the panel for 180 ms plus the
+        // width morph.
+        let in_cal = self.state == St::OmniCalendar;
+        let want_open = in_cal && cx.cal.sel_day.is_some();
+        if want_open != self.note_open {
+            self.note_open = want_open;
+            if want_open {
+                // 380 ms OutBack(0.45) from the calendar edge
+                self.note_mounted = true;
+                self.note_reveal.dur = 0.38;
+                self.note_reveal.ease = out_back_045;
+                self.note_reveal.set(1.0);
+            } else {
+                // 180 ms InCubic
+                self.note_reveal.dur = 0.18;
+                self.note_reveal.ease = in_cubic;
+                self.note_reveal.set(0.0);
+            }
+        }
+        // The island stays centered, so the whole card row (calendar alone, calendar + one side
+        // card, or all three) is centered on the screen. `cal_x` slides the calendar to make room
+        // for the left card.
+        self.cal_x.set(if cx.cal.has_left {
+            cal_ui::SIDE_STEP
+        } else {
+            0.0
+        });
+        self.note_scroll_a.set(cx.cal.editor.scroll);
+        self.left_scroll = self.left_scroll.clamp(0.0, self.left_max);
+        self.left_scroll_a.set(self.left_scroll);
+        if in_cal {
+            // The calendar width inputs (has_left, note_open) can change mid-morph and its
+            // measurement is pure arithmetic, so re-measure every frame instead of keeping a
+            // stale cached destination until the morph ends.
+            self.target_cache = None;
+        }
+
         let (w, h, r) = self.targets_cached(cx);
         self.w.set(w);
         self.h.set(h);
@@ -925,44 +962,6 @@ impl Island {
                 s.jump(t);
             }
         }
-
-        // ---- calendar cards ----
-        let in_cal = self.state == St::OmniCalendar;
-        let want_open = in_cal && cx.cal.sel_day.is_some();
-        if want_open != self.note_open {
-            self.note_open = want_open;
-            if want_open {
-                // 380 ms OutBack(0.45) from the calendar edge
-                self.note_mounted = true;
-                self.note_reveal.dur = 0.38;
-                self.note_reveal.ease = out_back_045;
-                self.note_reveal.set(1.0);
-            } else {
-                // 180 ms InCubic
-                self.note_reveal.dur = 0.18;
-                self.note_reveal.ease = in_cubic;
-                self.note_reveal.set(0.0);
-            }
-        }
-        // the calendar card stays on screen center: the island shifts by half a side card
-        let off = if !in_cal {
-            0.0
-        } else if cx.cal.has_left && !self.note_mounted {
-            -(cal_ui::CARD_W / 2.0 + 6.0)
-        } else if !cx.cal.has_left && self.note_mounted {
-            cal_ui::CARD_W / 2.0 + 6.0
-        } else {
-            0.0
-        };
-        self.cal_off.set(off);
-        self.cal_x.set(if cx.cal.has_left {
-            cal_ui::SIDE_STEP
-        } else {
-            0.0
-        });
-        self.note_scroll_a.set(cx.cal.editor.scroll);
-        self.left_scroll = self.left_scroll.clamp(0.0, self.left_max);
-        self.left_scroll_a.set(self.left_scroll);
 
         // ---- lyrics pill: a new line slides in from below while the old one slides up ----
         let want = if cx.lyrics.has {
@@ -1117,7 +1116,6 @@ impl Island {
         self.osd.step(dt);
         self.notif_scroll_a.step(dt);
         self.dash_scroll_a.step(dt);
-        self.cal_off.step(dt);
         self.cal_x.step(dt);
         self.note_reveal.step(dt);
         self.note_scroll_a.step(dt);
@@ -1147,13 +1145,12 @@ impl Island {
     /// Current island rect in surface coordinates.
     pub fn rect(&self) -> (f32, f32, f32, f32) {
         let w = self.w.value();
-        let off = self.cal_off.value();
         // whole-pixel edges (no blurry border) once the animation settles
-        if self.morphing() || !self.cal_off.done() {
-            ((SURF_W as f32 - w) / 2.0 + off, 0.0, w, self.h.value())
+        if self.morphing() {
+            ((SURF_W as f32 - w) / 2.0, 0.0, w, self.h.value())
         } else {
             let (w, h) = (w.round(), self.h.value().round());
-            (((SURF_W as f32 - w) / 2.0 + off).round(), 0.0, w, h)
+            (((SURF_W as f32 - w) / 2.0).round(), 0.0, w, h)
         }
     }
 
@@ -5579,6 +5576,161 @@ mod tests {
                 "{preset:?}: the pill drew {} bright rows",
                 rows.len()
             );
+        }
+    }
+
+    /// The calendar row is laid out left-aligned inside the island, so the island itself must
+    /// stay centered: with one or two side cards the whole row (not the calendar card) is what
+    /// sits on the screen center.
+    #[test]
+    fn calendar_cards_are_centered_as_a_group_in_every_arrangement() {
+        let _g = crate::gfx::lock_render();
+        for preset in [
+            crate::appearance::Appearance::Classic,
+            crate::appearance::Appearance::Notch,
+            crate::appearance::Appearance::CurvedNotch,
+        ] {
+            for (has_left, note_open) in
+                [(false, false), (true, false), (false, true), (true, true)]
+            {
+                let mut fx = Fx::new(preset);
+                fx.cal.has_left = has_left;
+                fx.cal.left_today = has_left;
+                if has_left {
+                    fx.cal.left_keys = vec!["2026-12-18".into()];
+                }
+                if note_open {
+                    fx.cal.sel_day = Some(18);
+                }
+                let mut isl = Island::new();
+                {
+                    let ctx = fx.ctx();
+                    isl.set_state(St::OmniCalendar, &ctx.now);
+                    for _ in 0..45 {
+                        isl.retarget(&ctx);
+                        isl.step(1.0 / 60.0);
+                    }
+                    let (ax, ay, aw, ah) = isl.rect();
+                    assert!(
+                        (ax + aw / 2.0 - SURF_W as f32 / 2.0).abs() < 0.51,
+                        "{preset:?} left={has_left} note={note_open}: island center {}",
+                        ax + aw / 2.0
+                    );
+                    let (ix, _, iw, _) =
+                        crate::appearance::content_rect(preset, ax, ay, aw, ah, true);
+                    let cal_x = isl.cal_x.value();
+                    let cal_left = ix + 12.0 + cal_x;
+                    let cal_right = cal_left + cal_ui::CAL_W;
+                    let leftmost = if has_left { ix + 12.0 } else { cal_left };
+                    let rightmost = if note_open {
+                        assert!(isl.note_mounted, "note card mounted after opening");
+                        cal_right + cal_ui::GAP + cal_ui::CARD_W
+                    } else {
+                        cal_right
+                    };
+                    let center = (leftmost + rightmost) / 2.0;
+                    assert!(
+                        (center - SURF_W as f32 / 2.0).abs() < 0.51,
+                        "{preset:?} left={has_left} note={note_open}: row center {center}"
+                    );
+                    assert!(
+                        ((leftmost - ix) - 12.0).abs() < 0.01
+                            && ((ix + iw - rightmost) - 12.0).abs() < 0.01,
+                        "{preset:?} left={has_left} note={note_open}: margins {:.2}/{:.2} for width {iw}",
+                        leftmost - ix,
+                        ix + iw - rightmost
+                    );
+                }
+            }
+        }
+    }
+
+    /// Closing the note must collapse the island width right away. Waiting for the 180 ms close
+    /// reveal before dropping the width left a note-card-sized empty strip on the panel.
+    #[test]
+    fn closing_the_note_collapses_the_width_immediately() {
+        let _g = crate::gfx::lock_render();
+        for preset in [
+            crate::appearance::Appearance::Classic,
+            crate::appearance::Appearance::Notch,
+        ] {
+            let pad = if preset == crate::appearance::Appearance::Classic {
+                0.0
+            } else {
+                2.0 * crate::appearance::PAD_X
+            };
+            let open_w = 660.0 + pad;
+            let closed_w = 348.0 + pad;
+            let mut fx = Fx::new(preset);
+            fx.cal.sel_day = Some(18);
+            let mut isl = Island::new();
+            // Opening: the first retarget already targets the note-open width.
+            {
+                let ctx = fx.ctx();
+                isl.set_state(St::OmniCalendar, &ctx.now);
+                isl.retarget(&ctx);
+                assert!(
+                    (isl.w.to - open_w).abs() < 0.01,
+                    "{preset:?}: opening target {} instead of {open_w}",
+                    isl.w.to
+                );
+                for _ in 0..45 {
+                    isl.retarget(&ctx);
+                    isl.step(1.0 / 60.0);
+                }
+            }
+            let wide = isl.w.value();
+            assert!(isl.w.done() && (wide - open_w).abs() < 0.01);
+
+            // Close: the very next retarget drops the destination to the calendar-only width.
+            fx.cal.sel_day = None;
+            {
+                let ctx = fx.ctx();
+                isl.retarget(&ctx);
+                isl.step(1.0 / 60.0);
+                assert!(
+                    (isl.w.to - closed_w).abs() < 0.01,
+                    "{preset:?}: width target {} did not drop to {closed_w}",
+                    isl.w.to
+                );
+                assert!(
+                    isl.w.value() < wide - 40.0,
+                    "{preset:?}: width only moved from {wide} to {} in the first frame",
+                    isl.w.value()
+                );
+                // By the end of the 180 ms note fade the width is essentially settled (OutQuint),
+                // not only just starting to shrink.
+                for _ in 0..10 {
+                    isl.retarget(&ctx);
+                    isl.step(1.0 / 60.0);
+                }
+                assert!(
+                    isl.w.value() < closed_w + 30.0,
+                    "{preset:?}: width still {} after 180 ms",
+                    isl.w.value()
+                );
+            }
+
+            // Closing mid-open must retarget immediately too, instead of keeping the cached
+            // open width until the opening morph settles.
+            fx.cal.sel_day = Some(18);
+            {
+                let ctx = fx.ctx();
+                for _ in 0..3 {
+                    isl.retarget(&ctx);
+                    isl.step(1.0 / 60.0);
+                }
+            }
+            fx.cal.sel_day = None;
+            {
+                let ctx = fx.ctx();
+                isl.retarget(&ctx);
+                assert!(
+                    (isl.w.to - closed_w).abs() < 0.01,
+                    "{preset:?}: mid-morph close kept target {}",
+                    isl.w.to
+                );
+            }
         }
     }
 }

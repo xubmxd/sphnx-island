@@ -143,17 +143,27 @@ via the generic decoder. The format is sniffed from the header (JPEGs named `.pn
 QML source of truth: `CalendarView.qml`, `CalendarNoteCard.qml`, `CalendarUpcomingCard.qml`,
 `CalendarNotesService.qml`, `TodoCheckRow.qml`, and the `omni-calendar` block in `shell.qml`.
 
-- `St::OmniCalendar` has a **transparent island** (no fill, no border). Three cards are drawn
-  inside it by `cal_ui.rs`: Today/Upcoming (300), calendar (324), note editor (300), 12 px gaps.
-  Width = 24 + 324 (+312 if the left card exists) (+312 while the note card is mounted).
-- Tweens (all in `Island`): `cal_off` and `cal_x` 400 ms OutQuint (island centre shift keeps the
-  calendar card on the screen centre; `cal_x` slides the calendar when the left card appears),
-  `note_reveal` 380 ms OutBack(0.45) opening / 180 ms InCubic closing (`out_back_045`,
+- `St::OmniCalendar` has a **transparent island** in Classic (no fill, no border). Three cards are
+  drawn inside it by `cal_ui.rs`: Today/Upcoming (300), calendar (324), note editor (300), 12 px
+  gaps. Width = 24 + 324 (+312 if the left card exists) (+312 if the note is open).
+- The island itself stays centered (`rect()` has no horizontal shift) and the cards flow
+  left-to-right inside it, so the **whole card row is centered on screen**: calendar alone,
+  calendar + one side card, all three. With one side card the calendar is off-center by half a
+  side card; do not re-introduce the QML `horizontalCenterOffset` shift that kept the calendar
+  card centered instead of the pair (requested behaviour change).
+- Tweens (all in `Island`): `cal_x` 400 ms OutQuint (slides the calendar when the left card
+  appears), `note_reveal` 380 ms OutBack(0.45) opening / 180 ms InCubic closing (`out_back_045`,
   `in_cubic` in `motion.rs`), `note_scroll_a` and `left_scroll_a` 200 ms OutQuint.
+- **The island width follows `note_open` (the selection), not `note_mounted`.** On close the
+  destination drops to the no-note width on the first retarget, so the panel collapses
+  concurrently with the 180 ms note fade instead of staying full-width (a vacant note-sized
+  strip) until the reveal finishes. `note_mounted` only keeps the card drawn during the close
+  reveal. Calendar targets are re-measured every frame (`target_cache = None`) because
+  `has_left` / note state can change mid-morph.
 - The note card's inner column scales from its left edge (`gfx::set_local_transform`, applied
   before the content scale) while the card background only fades.
-- Content scale centre is the *animating island centre* (`x + w/2`), not the surface centre,
-  because the island shifts in calendar mode.
+- Content scale centre is the *animating island centre* (`x + w/2`); the island is centered on
+  the surface, but content must still be laid out in the animating rect.
 - `notes.rs`: `~/.config/quickshell/calendar-notes.json` (same file/format as the QML shell),
   loaded when the calendar opens, flushed on close / month change / day change, autosaved 400 ms
   after an edit, dropped 700 ms after the calendar closes (RAM).
