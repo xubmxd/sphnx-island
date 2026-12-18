@@ -26,7 +26,12 @@ use crate::tray_ui;
 use crate::ui;
 use tiny_skia::*;
 
-pub const SURF_W: u32 = 1000;
+/// Logical size of the layer buffer. It must fit the widest state *plus* everything that draws
+/// outside its panel rect: the 1000 px lyric row, the three-card calendar (982 px) plus its
+/// Curved Notch shoulders (`CURVED_NOTCH_FLARE_X` = 26 px each side) and the floating agent/timer
+/// bubble (`BUBBLE_GAP` + 32 px). At 1000 the three-card calendar's shoulders ran into the
+/// surface edge and were clipped into a hard vertical cut.
+pub const SURF_W: u32 = 1100;
 pub const SURF_H: u32 = 680;
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -5732,5 +5737,62 @@ mod tests {
                 );
             }
         }
+    }
+
+    /// The Curved Notch shoulders flare 26 px outside the panel rect. The widest calendar state
+    /// (all three cards, 982 px) plus that flare has to stay inside the layer buffer; at 1000 px
+    /// the shoulders hit the surface edge and came out as a straight vertical cut. The floating
+    /// agent bubble past the right edge must fit too.
+    #[test]
+    fn curved_notch_shoulders_fit_the_layer_in_the_three_card_calendar() {
+        let _g = crate::gfx::lock_render();
+        let preset = crate::appearance::Appearance::CurvedNotch;
+        let mut fx = Fx::new(preset);
+        fx.cal.has_left = true;
+        fx.cal.left_keys = vec!["2026-12-20".into()];
+        fx.cal.sel_day = Some(20);
+        let mut isl = Island::new();
+        let mut pm = Pixmap::new(SURF_W, SURF_H).unwrap();
+        let ctx = fx.ctx();
+        isl.set_state(St::OmniCalendar, &ctx.now);
+        for _ in 0..45 {
+            isl.retarget(&ctx);
+            isl.step(1.0 / 60.0);
+            let _ = isl.render(&mut pm, &ctx);
+        }
+        let (ax, ay, aw, ah) = isl.rect();
+        let flare = crate::appearance::flare(preset, aw, ah);
+        assert!(ax - flare > 4.0, "left shoulder reaches the buffer edge: ax={ax} flare={flare}");
+        assert!(
+            ax + aw + flare < SURF_W as f32 - 4.0,
+            "right shoulder reaches the buffer edge: right={} flare={flare}",
+            ax + aw
+        );
+        // The shoulders are painted all the way out to their tips, with transparent buffer
+        // beyond them (at 1000 the top row was opaque across the whole surface).
+        let gs = gscale();
+        let alpha = |x: f32, y: f32| pm.pixel((x * gs) as u32, (y * gs) as u32).unwrap().alpha();
+        assert_eq!(alpha(ax - flare - 2.0, 0.0), 0, "left shoulder tip clipped");
+        assert_eq!(alpha(0.0, 0.0), 0, "top row fills the whole surface");
+        assert!(alpha(ax - flare * 0.5, 0.0) > 128, "left shoulder tip not painted");
+        assert!(alpha(ax + aw + flare * 0.5, 0.0) > 128, "right shoulder tip not painted");
+        assert_eq!(
+            alpha(SURF_W as f32 - 1.0, 0.0),
+            0,
+            "top row fills the whole surface"
+        );
+        // Below the shoulder the side is the panel edge, so just outside it is transparent.
+        let below = (crate::appearance::CURVED_NOTCH_FLARE_Y + 20.0).min(ah - 1.0);
+        assert!(alpha(ax - 2.0, below) < 50, "left side still flared below the shoulder");
+        assert!(alpha(ax + 2.0, below) > 128, "left panel side not painted");
+        assert!(alpha(ax + aw + 2.0, below) < 50, "right side still flared below the shoulder");
+        assert!(alpha(ax + aw - 2.0, below) > 128, "right panel side not painted");
+        // Agent bubble fits inside the buffer.
+        if let Some((bx, _, bw, _)) = isl.agent_bubble {
+            assert!(bx + bw < SURF_W as f32, "agent bubble clipped at {}", bx + bw);
+        }
+        // Surface constants hold the widest non-calendar row plus the flare as well.
+        let lyric_max = 1000.0_f32;
+        assert!(lyric_max + 2.0 * crate::appearance::CURVED_NOTCH_FLARE_X < SURF_W as f32);
     }
 }

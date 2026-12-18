@@ -1,7 +1,7 @@
 # island-shell
 
 Rust Wayland layer-shell "dynamic island" for Hyprland. Immediate-mode rendering
-with tiny-skia into one 1000x680 logical surface (`SURF_W`/`SURF_H` in
+with tiny-skia into one 1100x680 logical surface (`SURF_W`/`SURF_H` in
 `src/island.rs`), scaled by `gfx::gscale()`.
 
 ## Motion contract (do not regress)
@@ -115,7 +115,10 @@ unscaled pixels with Classic's own numbers. The config key is `appearance` (`"cl
   panel rect on each side, so the shape is wider than the rect it is laid out in:
   `Island::render()` grows its mask/clear box by the flare and `main.rs` grows the damage band and
   the input region by it. Content stays inside the rect, so nothing is clipped, and the flare tip
-  is tangent to the top edge (the panel is only `fx` wider at `y = 0`).
+  is tangent to the top edge (the panel is only `fx` wider at `y = 0`). `SURF_W` is 1100 so the
+  widest panel (three-card calendar 982, or a 1000 px lyric row) plus its 26 px flare on each side
+  and the floating agent bubble (10 + 32) stay inside the buffer; at 1000 the three-card
+  calendar's shoulders hit the surface edge and were cut into a straight vertical edge.
 - The resting notch is **exactly Classic's clock pill, 1:1 on screen** (`140 x 40`, radius 20): the
   resting notch reading as "small" was the bug that made `NOTCH_SCALE` 1.0. It draws the time
   (`ui::CLOCK`, no date); the 32 px agent action floats 10 px beyond the right edge in every state,
@@ -476,7 +479,7 @@ itself: the content render is ~1-2 ms even for the calendar/chat cards.
 - `main.rs::copy_swizzled` swizzles RGBA -> BGRA a `u32` at a time; it runs over the full surface
   width on every frame and feeds the same bytes as the old byte loop (`gfx` test
   `rect_mask_matches_the_full_surface_mask` covers the mask equivalence).
-- What is left is compositor-side: the layer is still a 1000x680 logical (~1250x850 px) buffer, so
+- What is left is compositor-side: the layer is still a 1100x680 logical (~1375x850 px) buffer, so
   Hyprland's blur/composite cost and the iGPU remain the pacing floor even when our draw is ~2 ms.
   Shrinking the committed surface to the island bounds would be the next step; do not "fix" the
   remaining jitter by flattening the morphs or shortening the tweens.
