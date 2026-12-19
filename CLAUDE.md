@@ -559,7 +559,14 @@ The gear button at the dashboard's top right opens `St::Settings`, a full settin
 grouped into `ISLAND` (Islands, Notifications, Appearance, Time, System Tray, Agent, Folders) and
 `SYSTEM` (Network, Sound & Display, Desktop, Power), plus a scrolling content pane with the
 selected category's rows (sidebar rows are 32 px / 33 px step so all 11 fit above the footer).
-`setting.md` documents the full control-center design. `Dash::set_cat` holds the selected
+`setting.md` documents the full control-center design. There are 12 categories (compact 29 px rows /
+30 px step); `System` carries host/kernel/Hyprland/IP/uptime info, dependency availability and a
+two-step Reset all action. The content header has a global search box (`Dash::set_search`, cursor + selection in
+`set_search_cursor`/`set_search_anchor`, `config::search_rows`; supports Ctrl+A/C/X/V/W/U,
+Ctrl+Backspace/Delete, Shift+arrows/Home/End and plain arrows), rows draw a focus ring for `Dash::set_focus`, and Up/Down + Enter keyboard
+navigation drives `App::settings_focus_acts` (Enter synthesizes a click on the matching hit).
+Resettable categories append a synthetic `A_RESET_CATEGORY` row (`config::reset_category`);
+`Dash::set_cat` holds the selected
 category; `Act::SetCat(i)` switches it with the dashboard `pulse` fade. Back / Esc first cancels
 a text edit, then closes an in-Settings picker subpage (`Dash::set_page`), then returns to the
 dashboard. Every picker subpage also draws its own circular back button in the content header

@@ -52,10 +52,12 @@ The existing Settings window already provides:
    devices
 9. **Sound & Display** — volume, mute, output device, input device, microphone mute, brightness
 10. **Desktop** — runtime Hyprland animations, blur, window gaps, corner rounding, reload
-11. **Power** — battery status, lock screen, suspend, power menu, restart, power off
+11. **Power** — battery status/health/cycles, power saver, lock screen, suspend, power menu, restart, power off
+12. **System** — hostname/kernel/Hyprland/IP/uptime, reset all settings, dependency health check
 
-The sidebar needs to fit 11 categories. Category rows are 32 px high with a 33 px step and a
-20 px group heading, leaving room above the footer.
+The sidebar fits 12 categories with 29 px rows / 30 px step and 18 px group headings. Settings
+has a header search box (global row filtering, grouped by category), Up/Down + Enter keyboard
+navigation with a focus ring, and a per-category Reset row on resettable pages.
 
 ---
 
@@ -68,6 +70,7 @@ The sidebar needs to fit 11 categories. Category rows are 32 px high with a 33 p
 | Behavior section | Section | — | — |
 | Do not disturb | Toggle | `T_DND` | Suppresses new notification popups while still storing history |
 | Notification popups | Toggle | `T_POPUPS` | Shows the notification pill for new notifications |
+| Popup timeout | Choice | `C_NOTIF_TIMEOUT` | Notification pill timeout (2.5 / 5 / 8 / 12 s) |
 | History section | Section | — | — |
 | Clear notification history | Action | `A_CLEAR_NOTIF` | Empties the notification store |
 
@@ -187,6 +190,8 @@ new alpha on their next start. The battery info row shows an estimated time left
 | Row | Kind | ID | Behavior |
 |---|---|---|---|
 | Battery | Info | `I_BATTERY` | Read-only percentage, charging state or estimated time left / “No battery” |
+| Battery health | Info | `I_BATTERY_HEALTH` | Health % and full / design capacity in Wh |
+| Charge cycles | Info | `I_BATTERY_CYCLES` | Sysfs `cycle_count` |
 | Power saver | Toggle | `T_POWER_SAVER` | Lower brightness to ≤30% and disable Hyprland animations + blur; restores previous values when off |
 | Lock screen | Action | `A_LOCK` | `hyprlock` |
 | Suspend | Action | `A_SUSPEND` | `systemctl suspend` |
@@ -276,8 +281,10 @@ pub struct Dash {
 Implemented: Notifications page (DND, popup toggle, clear history), Network airplane mode +
 disconnect Wi-Fi, Sound & Display audio device subpage + microphone mute, GTK dark style toggle,
 Folders quick-open actions, Desktop runtime Hyprland controls, Power battery info + suspend /
-restart / power off, microphone volume, active connection summary, clock seconds, music hover
-toggle, default browser picker, cursor size, additional Hyprland border/opacity/input controls,
+restart / power off, microphone volume, active connection summary, clock seconds, clock date,
+timer presets, music hover toggle, notification timeout, default browser picker, cursor size,
+battery health/cycles, system info and dependency health page, global settings search, keyboard
+navigation, per-page/all reset, additional Hyprland border/opacity/input controls,
 cursor/icon/GTK theme pickers and theme installer, hidden tray app IDs, the `audio.rs` PipeWire
 worker/polling backend, the smooth content-pane transition, and the floating rounded notch sidebar
 rail.

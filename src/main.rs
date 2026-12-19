@@ -159,6 +159,19 @@ fn read_battery() -> Option<Batt> {
             .ok()
             .and_then(|v| v.trim().parse().ok())
             .unwrap_or(0);
+        let full_wh: f32 = std::fs::read_to_string(p.join("energy_full"))
+            .ok()
+            .and_then(|v| v.trim().parse::<i64>().ok())
+            .map(|v| v as f32 / 1_000_000.0)
+            .unwrap_or(0.0);
+        let design_wh: f32 = std::fs::read_to_string(p.join("energy_full_design"))
+            .ok()
+            .and_then(|v| v.trim().parse::<i64>().ok())
+            .map(|v| v as f32 / 1_000_000.0)
+            .unwrap_or(0.0);
+        let cycles: Option<u32> = std::fs::read_to_string(p.join("cycle_count"))
+            .ok()
+            .and_then(|v| v.trim().parse().ok());
         let energy_now: i64 = std::fs::read_to_string(p.join("energy_now"))
             .ok()
             .and_then(|v| v.trim().parse().ok())
@@ -168,10 +181,19 @@ fn read_battery() -> Option<Batt> {
         } else {
             None
         };
+        let health_pct = if design_wh > 0.0 {
+            ((full_wh / design_wh) * 100.0).round() as u32
+        } else {
+            0
+        };
         return Some(Batt {
             pct,
             charging,
             mins_left,
+            full_wh,
+            design_wh,
+            health_pct,
+            cycles,
         });
     }
     None
@@ -547,6 +569,11 @@ impl App {
                 self.dash.set_cat = self.settings_back.take().unwrap_or(0);
                 self.dash.set_page = None;
                 self.dash.set_armed = None;
+                self.dash.set_search.clear();
+                self.dash.set_search_edit = false;
+                self.dash.set_search_cursor = 0;
+                self.dash.set_search_anchor = None;
+                self.dash.set_focus = None;
                 self.dash.poll_n = 0;
                 self.dash.gtk_dark = sys::read_gtk_dark();
                 self.dash.cursor_theme = sys::read_cursor_theme();
@@ -557,6 +584,7 @@ impl App {
                 self.refresh_icon_themes();
                 self.refresh_gtk_themes();
                 self.refresh_browsers();
+                self.dash.sys_info = sys::collect_sys_info();
                 if let Some(size) = sys::read_cursor_size() {
                     self.dash.cursor_size = ((size - sys::CURSOR_MIN)
                         / (sys::CURSOR_MAX - sys::CURSOR_MIN))
@@ -582,6 +610,11 @@ impl App {
                 self.dash.set_buf.clear();
                 self.dash.set_page = None;
                 self.dash.set_armed = None;
+                self.dash.set_search.clear();
+                self.dash.set_search_edit = false;
+                self.dash.set_search_cursor = 0;
+                self.dash.set_search_anchor = None;
+                self.dash.set_focus = None;
                 if s != St::Dashboard {
                     self.dpgen += 1;
                 }
@@ -684,7 +717,8 @@ impl App {
             || (self.island.state == St::Dashboard
                 && self.dash.view == DView::WifiPassword
                 && self.dash.flow == Flow::Password)
-            || (self.island.state == St::Settings && self.dash.set_edit.is_some());
+            || (self.island.state == St::Settings
+                && (self.dash.set_edit.is_some() || self.dash.set_search_edit));
         if want != self.kb_exclusive {
             if !want {
                 self.stop_repeat();
@@ -1943,6 +1977,10 @@ impl App {
                 self.redraw();
             }
             St::Settings => {
+                if self.dash.set_search_edit {
+                    self.search_key(ev);
+                    return;
+                }
                 if let Some(id) = self.dash.set_edit {
                     match ev.keysym {
                         Keysym::Escape => {
@@ -1989,18 +2027,76 @@ impl App {
                         }
                     }
                     self.redraw();
-                } else if ev.keysym == Keysym::Escape {
-                    if self.dash.set_page.is_some() {
-                        self.dash.set_page = None;
-                        self.dash.set_armed = None;
-                        self.island.snap_dash_scroll();
-                        self.island.pulse();
-                        self.redraw();
-                    } else {
-                        self.go(St::Dashboard);
-                    }
+                    return;
                 }
-                return;
+                match ev.keysym {
+                    Keysym::Up | Keysym::Down => {
+                        let dir = if ev.keysym == Keysym::Down { 1 } else { -1 };
+                        let len = self.settings_focus_acts().len();
+                        if len > 0 {
+                            let next = match self.dash.set_focus {
+                                None => {
+                                    if dir > 0 {
+                                        0
+                                    } else {
+                                        len - 1
+                                    }
+                                }
+                                Some(cur) => {
+                                    if dir > 0 {
+                                        (cur + 1) % len
+                                    } else if cur == 0 {
+                                        len - 1
+                                    } else {
+                                        cur - 1
+                                    }
+                                }
+                            };
+                            self.dash.set_focus = Some(next);
+                            self.redraw();
+                        }
+                        return;
+                    }
+                    Keysym::Return | Keysym::KP_Enter => {
+                        if let Some(i) = self.dash.set_focus {
+                            let acts = self.settings_focus_acts();
+                            if let Some(a) = acts.get(i).copied() {
+                                if let Some(hit) = self
+                                    .hits
+                                    .iter()
+                                    .find(|h| h.act == a)
+                                    .copied()
+                                {
+                                    self.click(
+                                        (hit.x + hit.w / 2.0) as f64,
+                                        (hit.y + hit.h / 2.0) as f64,
+                                    );
+                                }
+                            }
+                        }
+                        return;
+                    }
+                    Keysym::Escape => {
+                        if !self.dash.set_search.trim().is_empty() {
+                            self.dash.set_search.clear();
+                            self.dash.set_search_cursor = 0;
+                            self.dash.set_search_anchor = None;
+                            self.dash.set_focus = None;
+                            self.redraw();
+                        } else if self.dash.set_page.is_some() {
+                            self.dash.set_page = None;
+                            self.dash.set_armed = None;
+                            self.dash.set_focus = None;
+                            self.island.snap_dash_scroll();
+                            self.island.pulse();
+                            self.redraw();
+                        } else {
+                            self.go(St::Dashboard);
+                        }
+                        return;
+                    }
+                    _ => return,
+                }
             }
             St::Dashboard => {
                 if self.dash.view != DView::WifiPassword || self.dash.flow != Flow::Password {
@@ -2265,6 +2361,7 @@ impl App {
                                 net::wifi_status(self.net_tx.clone());
                                 net::bt_poll(self.net_tx.clone());
                                 net::net_summary(self.net_tx.clone());
+                                self.dash.sys_info = sys::collect_sys_info();
                                 if self.dash.drag.is_none() {
                                     self.refresh_hypr_settings();
                                 }
@@ -2693,7 +2790,7 @@ impl App {
             };
         }
         self.go(St::NotificationPill);
-        self.set_deadline(2500, St::NotificationPill);
+        self.set_deadline(self.cfg.notification_timeout_ms as u64, St::NotificationPill);
     }
 
     fn after_remove(&mut self) {
@@ -2981,9 +3078,338 @@ impl App {
         }
     }
 
+
+
+    fn byte_at_char(s: &str, idx: usize) -> usize {
+        s.char_indices().nth(idx).map(|(b, _)| b).unwrap_or(s.len())
+    }
+
+    fn search_sel(&self) -> Option<(usize, usize)> {
+        let len = self.dash.set_search.chars().count();
+        let anchor = self.dash.set_search_anchor?.min(len);
+        let cur = self.dash.set_search_cursor.min(len);
+        if anchor == cur {
+            None
+        } else {
+            Some((anchor.min(cur), anchor.max(cur)))
+        }
+    }
+
+    fn search_delete_range(&mut self, a: usize, b: usize) {
+        let (a, b) = (a.min(b), a.max(b));
+        let s = &mut self.dash.set_search;
+        let ba = Self::byte_at_char(s, a);
+        let bb = Self::byte_at_char(s, b);
+        s.replace_range(ba..bb, "");
+        self.dash.set_search_cursor = a;
+        self.dash.set_search_anchor = None;
+    }
+
+    fn search_delete_selection(&mut self) -> bool {
+        if let Some((a, b)) = self.search_sel() {
+            self.search_delete_range(a, b);
+            true
+        } else {
+            false
+        }
+    }
+
+    fn search_insert(&mut self, text: &str) {
+        let text: String = text.chars().filter(|c| !c.is_control()).collect();
+        if text.is_empty() {
+            return;
+        }
+        self.search_delete_selection();
+        let cur = self.dash.set_search_cursor;
+        let len = self.dash.set_search.chars().count();
+        let room = 64usize.saturating_sub(len);
+        if room == 0 {
+            return;
+        }
+        let add: String = text.chars().take(room).collect();
+        let nchars = add.chars().count();
+        let b = Self::byte_at_char(&self.dash.set_search, cur.min(len));
+        self.dash.set_search.insert_str(b, &add);
+        self.dash.set_search_cursor = (cur + nchars).min(64);
+        self.dash.set_search_anchor = None;
+    }
+
+    fn prev_word(s: &str, cur: usize) -> usize {
+        let chars: Vec<char> = s.chars().collect();
+        let mut i = cur.min(chars.len());
+        while i > 0 && chars[i - 1].is_whitespace() {
+            i -= 1;
+        }
+        while i > 0 && !chars[i - 1].is_whitespace() {
+            i -= 1;
+        }
+        i
+    }
+
+    fn next_word(s: &str, cur: usize) -> usize {
+        let chars: Vec<char> = s.chars().collect();
+        let mut i = cur.min(chars.len());
+        while i < chars.len() && chars[i].is_whitespace() {
+            i += 1;
+        }
+        while i < chars.len() && !chars[i].is_whitespace() {
+            i += 1;
+        }
+        while i < chars.len() && chars[i].is_whitespace() {
+            i += 1;
+        }
+        i
+    }
+
+    fn search_key(&mut self, ev: KeyEvent) -> bool {
+        let ctrl = self.mods.ctrl;
+        let shift = self.mods.shift;
+        let len = self.dash.set_search.chars().count();
+        let cur = self.dash.set_search_cursor.min(len);
+        match ev.keysym {
+            Keysym::Escape => {
+                self.dash.set_search.clear();
+                self.dash.set_search_edit = false;
+                self.dash.set_search_cursor = 0;
+                self.dash.set_search_anchor = None;
+                self.dash.set_focus = None;
+                self.apply_kb_focus();
+                self.redraw();
+                return true;
+            }
+            Keysym::Return | Keysym::KP_Enter => {
+                self.dash.set_search_edit = false;
+                self.dash.set_search_anchor = None;
+                self.dash.set_search_cursor = len;
+                self.dash.set_focus = None;
+                self.apply_kb_focus();
+                self.redraw();
+                return true;
+            }
+            Keysym::a | Keysym::A if ctrl => {
+                self.dash.set_search_anchor = Some(0);
+                self.dash.set_search_cursor = len;
+            }
+            Keysym::c | Keysym::C if ctrl => {
+                if let Some((a, b)) = self.search_sel() {
+                    let text: String = self
+                        .dash
+                        .set_search
+                        .chars()
+                        .skip(a)
+                        .take(b - a)
+                        .collect();
+                    sys::clipboard_set(&text);
+                }
+            }
+            Keysym::x | Keysym::X if ctrl => {
+                if let Some((a, b)) = self.search_sel() {
+                    let text: String = self
+                        .dash
+                        .set_search
+                        .chars()
+                        .skip(a)
+                        .take(b - a)
+                        .collect();
+                    sys::clipboard_set(&text);
+                    self.search_delete_range(a, b);
+                }
+            }
+            Keysym::v | Keysym::V if ctrl => {
+                if let Some(t) = sys::clipboard_get() {
+                    self.search_insert(&t);
+                }
+            }
+            Keysym::u | Keysym::U if ctrl => {
+                self.search_delete_range(0, len);
+            }
+            Keysym::w | Keysym::W if ctrl => {
+                if !self.search_delete_selection() {
+                    let a = Self::prev_word(&self.dash.set_search, cur);
+                    if a < cur {
+                        self.search_delete_range(a, cur);
+                    }
+                }
+            }
+            Keysym::BackSpace => {
+                if !self.search_delete_selection() {
+                    if ctrl {
+                        let a = Self::prev_word(&self.dash.set_search, cur);
+                        if a < cur {
+                            self.search_delete_range(a, cur);
+                        }
+                    } else if cur > 0 {
+                        self.search_delete_range(cur - 1, cur);
+                    }
+                }
+            }
+            Keysym::Delete => {
+                if !self.search_delete_selection() {
+                    if ctrl {
+                        let b = Self::next_word(&self.dash.set_search, cur);
+                        if b > cur {
+                            self.search_delete_range(cur, b);
+                        }
+                    } else if cur < len {
+                        self.search_delete_range(cur, cur + 1);
+                    }
+                }
+            }
+            Keysym::Left => {
+                let next = if let Some((a, _)) = self.search_sel().filter(|_| !shift) {
+                    a
+                } else {
+                    cur.saturating_sub(1)
+                };
+                if shift {
+                    self.dash.set_search_anchor.get_or_insert(cur);
+                } else {
+                    self.dash.set_search_anchor = None;
+                }
+                self.dash.set_search_cursor = next;
+            }
+            Keysym::Right => {
+                let next = if let Some((_, b)) = self.search_sel().filter(|_| !shift) {
+                    b
+                } else {
+                    (cur + 1).min(len)
+                };
+                if shift {
+                    self.dash.set_search_anchor.get_or_insert(cur);
+                } else {
+                    self.dash.set_search_anchor = None;
+                }
+                self.dash.set_search_cursor = next;
+            }
+            Keysym::Home => {
+                if shift {
+                    self.dash.set_search_anchor.get_or_insert(cur);
+                } else {
+                    self.dash.set_search_anchor = None;
+                }
+                self.dash.set_search_cursor = 0;
+            }
+            Keysym::End => {
+                if shift {
+                    self.dash.set_search_anchor.get_or_insert(cur);
+                } else {
+                    self.dash.set_search_anchor = None;
+                }
+                self.dash.set_search_cursor = len;
+            }
+            _ => {
+                if ctrl {
+                    return true;
+                }
+                let Some(t) = &ev.utf8 else { return true };
+                let t: String = t.chars().filter(|c| !c.is_control()).collect();
+                if t.is_empty() {
+                    return true;
+                }
+                self.search_insert(&t);
+            }
+        }
+        self.dash.set_focus = None;
+        self.redraw();
+        true
+    }
+
+    fn slider_kind_for_row(id: u8) -> Option<u8> {
+        Some(match id {
+            config::S_BRIGHT => 0,
+            config::S_VOLUME => 1,
+            config::S_GAPS => 2,
+            config::S_ROUNDING => 3,
+            config::S_MIC_VOLUME => 4,
+            config::S_CURSOR => 5,
+            config::S_ACTIVE_OPACITY => 6,
+            config::S_INACTIVE_OPACITY => 7,
+            config::S_BORDER => 8,
+            config::S_POINTER_SENS => 9,
+            config::S_REPEAT_RATE => 10,
+            config::S_REPEAT_DELAY => 11,
+            _ => return None,
+        })
+    }
+
+    fn row_focus_act(row: &config::Row) -> Option<Act> {
+        Some(match row.kind {
+            config::RowKind::Toggle => Act::SetToggle(row.id),
+            config::RowKind::Choice => Act::SetChoice(row.id),
+            config::RowKind::Text => Act::SetText(row.id),
+            config::RowKind::Action => Act::SetAction(row.id),
+            config::RowKind::Slider => Act::Slider(Self::slider_kind_for_row(row.id)?),
+            config::RowKind::Section | config::RowKind::Info => return None,
+        })
+    }
+
+    /// Actionable items on the current Settings view in top-to-bottom order; matches the visual
+    /// keyboard focus order in `island::draw_settings*`.
+    fn settings_focus_acts(&self) -> Vec<Act> {
+        let mut acts = Vec::new();
+        if let Some(page) = self.dash.set_page {
+            match page {
+                SetPage::AudioOut => {
+                    for i in 0..self.dash.audio.sinks.len() {
+                        acts.push(Act::SetAudioDevice(0, i as u16));
+                    }
+                }
+                SetPage::AudioIn => {
+                    for i in 0..self.dash.audio.sources.len() {
+                        acts.push(Act::SetAudioDevice(1, i as u16));
+                    }
+                }
+                SetPage::CursorTheme => {
+                    for i in 0..self.dash.cursor_themes.len() {
+                        acts.push(Act::SetThemeChoice(0, i as u16));
+                    }
+                }
+                SetPage::IconTheme => {
+                    for i in 0..self.dash.icon_themes.len() {
+                        acts.push(Act::SetThemeChoice(1, i as u16));
+                    }
+                }
+                SetPage::GtkTheme => {
+                    for i in 0..self.dash.gtk_themes.len() {
+                        acts.push(Act::SetThemeChoice(2, i as u16));
+                    }
+                }
+                SetPage::DefaultBrowser => {
+                    for i in 0..self.dash.browsers.len() {
+                        acts.push(Act::SetBrowser(i as u16));
+                    }
+                }
+            }
+        } else if !self.dash.set_search.trim().is_empty() {
+            for (_, row) in config::search_rows(&self.dash.set_search) {
+                if let Some(a) = Self::row_focus_act(row) {
+                    acts.push(a);
+                }
+            }
+        } else {
+            let cat = self.dash.set_cat.min(config::CATEGORIES.len().saturating_sub(1));
+            for row in config::CATEGORIES[cat].rows {
+                if let Some(a) = Self::row_focus_act(row) {
+                    acts.push(a);
+                }
+            }
+            if config::category_resettable(cat) {
+                acts.push(Act::SetAction(config::A_RESET_CATEGORY));
+            }
+        }
+        acts
+    }
+
     fn click(&mut self, x: f64, y: f64) {
         let found = self.hits.iter().find(|h| h.contains(x, y)).copied();
         let act = found.map(|h| h.act);
+        if self.island.state == St::Settings
+            && self.dash.set_search_edit
+            && act != Some(Act::SettingsSearch)
+        {
+            self.dash.set_search_edit = false;
+            self.apply_kb_focus();
+        }
         match act {
             Some(Act::ToggleCalendar) => self.toggle_calendar(),
             Some(Act::CalPrev) => self.cal_shift_month(-1),
@@ -3149,9 +3575,18 @@ impl App {
                         self.dash.set_buf.clear();
                         self.apply_kb_focus();
                         self.redraw();
+                    } else if !self.dash.set_search.trim().is_empty() {
+                        self.dash.set_search.clear();
+                        self.dash.set_search_edit = false;
+                        self.dash.set_search_cursor = 0;
+                        self.dash.set_search_anchor = None;
+                        self.dash.set_focus = None;
+                        self.apply_kb_focus();
+                        self.redraw();
                     } else if self.dash.set_page.is_some() {
                         self.dash.set_page = None;
                         self.dash.set_armed = None;
+                        self.dash.set_focus = None;
                         self.island.snap_dash_scroll();
                         self.island.pulse();
                         self.redraw();
@@ -3178,10 +3613,22 @@ impl App {
                     }
                 }
             }
+            Some(Act::SettingsSearch) => {
+                self.dash.set_search_edit = true;
+                self.dash.set_search_cursor = self.dash.set_search.chars().count();
+                self.dash.set_search_anchor = None;
+                self.dash.set_edit = None;
+                self.dash.set_page = None;
+                self.dash.set_armed = None;
+                self.dash.set_focus = None;
+                self.apply_kb_focus();
+                self.redraw();
+            }
             Some(Act::SettingsPageBack) => {
                 if self.island.state == St::Settings && self.dash.set_page.is_some() {
                     self.dash.set_page = None;
                     self.dash.set_armed = None;
+                    self.dash.set_focus = None;
                     self.island.snap_dash_scroll();
                     self.island.pulse();
                     self.redraw();
@@ -3192,6 +3639,11 @@ impl App {
                 self.dash.set_cat = i as usize;
                 self.dash.set_page = None;
                 self.dash.set_armed = None;
+                self.dash.set_search.clear();
+                self.dash.set_search_edit = false;
+                self.dash.set_search_cursor = 0;
+                self.dash.set_search_anchor = None;
+                self.dash.set_focus = None;
                 self.island.snap_dash_scroll();
                 self.island.pulse();
                 self.redraw();
@@ -3277,17 +3729,32 @@ impl App {
                         self.redraw();
                     }
                 }
+                config::A_RESET_ALL => {
+                    if self.dash.set_armed == Some(id) {
+                        let c = config::Config::default();
+                        config::save(&c);
+                        self.cfg_mtime = config::mtime();
+                        self.dash.set_armed = None;
+                        self.dash.set_focus = None;
+                        self.apply_config();
+                    } else {
+                        self.dash.set_armed = Some(id);
+                        self.redraw();
+                    }
+                }
                 other => {
                     self.dash.set_armed = None;
                     match other {
                         config::A_WIFI => {
-                            let cat = self.dash.set_cat;
+                            let cat = config::category_of_row(other)
+                                .unwrap_or(self.dash.set_cat);
                             self.go(St::Dashboard);
                             self.settings_back = Some(cat);
                             self.dash_set_view(DView::Wifi);
                         }
                         config::A_BT => {
-                            let cat = self.dash.set_cat;
+                            let cat = config::category_of_row(other)
+                                .unwrap_or(self.dash.set_cat);
                             self.go(St::Dashboard);
                             self.settings_back = Some(cat);
                             self.dash_set_view(DView::Bt);
@@ -3306,6 +3773,13 @@ impl App {
                             self.redraw();
                         }
                         config::A_AUDIO_OUT | config::A_AUDIO_IN => {
+                            if let Some(ci) = config::category_of_row(other) {
+                                self.dash.set_cat = ci;
+                            }
+                            self.dash.set_search.clear();
+                            self.dash.set_search_cursor = 0;
+                            self.dash.set_search_anchor = None;
+                            self.dash.set_focus = None;
                             self.dash.set_page = Some(if other == config::A_AUDIO_OUT {
                                 SetPage::AudioOut
                             } else {
@@ -3316,6 +3790,13 @@ impl App {
                             self.redraw();
                         }
                         config::A_CURSOR_THEME => {
+                            if let Some(ci) = config::category_of_row(other) {
+                                self.dash.set_cat = ci;
+                            }
+                            self.dash.set_search.clear();
+                            self.dash.set_search_cursor = 0;
+                            self.dash.set_search_anchor = None;
+                            self.dash.set_focus = None;
                             self.refresh_cursor_themes();
                             self.dash.set_page = Some(SetPage::CursorTheme);
                             self.island.snap_dash_scroll();
@@ -3323,6 +3804,13 @@ impl App {
                             self.redraw();
                         }
                         config::A_ICON_THEME => {
+                            if let Some(ci) = config::category_of_row(other) {
+                                self.dash.set_cat = ci;
+                            }
+                            self.dash.set_search.clear();
+                            self.dash.set_search_cursor = 0;
+                            self.dash.set_search_anchor = None;
+                            self.dash.set_focus = None;
                             self.refresh_icon_themes();
                             self.dash.set_page = Some(SetPage::IconTheme);
                             self.island.snap_dash_scroll();
@@ -3330,6 +3818,13 @@ impl App {
                             self.redraw();
                         }
                         config::A_GTK_THEME => {
+                            if let Some(ci) = config::category_of_row(other) {
+                                self.dash.set_cat = ci;
+                            }
+                            self.dash.set_search.clear();
+                            self.dash.set_search_cursor = 0;
+                            self.dash.set_search_anchor = None;
+                            self.dash.set_focus = None;
                             self.refresh_gtk_themes();
                             self.dash.set_page = Some(SetPage::GtkTheme);
                             self.island.snap_dash_scroll();
@@ -3337,6 +3832,13 @@ impl App {
                             self.redraw();
                         }
                         config::A_DEFAULT_BROWSER => {
+                            if let Some(ci) = config::category_of_row(other) {
+                                self.dash.set_cat = ci;
+                            }
+                            self.dash.set_search.clear();
+                            self.dash.set_search_cursor = 0;
+                            self.dash.set_search_anchor = None;
+                            self.dash.set_focus = None;
                             self.refresh_browsers();
                             self.dash.set_page = Some(SetPage::DefaultBrowser);
                             self.island.snap_dash_scroll();
@@ -3360,6 +3862,17 @@ impl App {
                         config::A_OPEN_GIF => self.go(St::GifPicker),
                         config::A_HYPR_RELOAD => {
                             hypr::reload();
+                            self.redraw();
+                        }
+                        config::A_RESET_CATEGORY => {
+                            self.dash.set_focus = None;
+                            let cat = self.dash.set_cat;
+                            let mut c = config::get();
+                            if config::reset_category(&mut c, cat) {
+                                config::save(&c);
+                                self.cfg_mtime = config::mtime();
+                                self.apply_config();
+                            }
                             self.redraw();
                         }
                         _ => {}
@@ -3545,8 +4058,14 @@ impl App {
             }
             Some(Act::Slider(_)) => {}
             Some(Act::TimerPreset(i)) => {
-                let m = [1, 5, 10, 15, 20, 30][(i as usize).min(5)];
-                self.timer.set_preset(m);
+                let m = self
+                    .cfg
+                    .timer_presets
+                    .get(i as usize)
+                    .copied()
+                    .or_else(|| self.cfg.timer_presets.last().copied())
+                    .unwrap_or(5);
+                self.timer.set_preset(m as i64);
                 self.redraw();
             }
             Some(Act::TimerFocus(f)) => {
@@ -5042,4 +5561,14 @@ mod frame_tests {
         let (drew, _) = pump(got, pending, true, true); // late release in the same period
         assert!(!drew);
     }
+    #[test]
+    fn search_word_jumps_handle_spaces_and_unicode() {
+        assert_eq!(super::App::prev_word("hello world", 11), 6);
+        assert_eq!(super::App::prev_word("hello   ", 8), 0);
+        assert_eq!(super::App::prev_word("", 0), 0);
+        assert_eq!(super::App::next_word("hello world", 0), 6);
+        assert_eq!(super::App::next_word("hello   world", 5), 13);
+        assert_eq!(super::App::prev_word("héllo wörld", 11), 6);
+    }
+
 }

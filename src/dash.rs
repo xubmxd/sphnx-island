@@ -59,6 +59,12 @@ pub struct Dash {
     /// Settings: audio device subpage, armed destructive action and cached GTK dark state.
     pub set_page: Option<SetPage>,
     pub set_armed: Option<u8>,
+    pub set_search: String,
+    pub set_search_edit: bool,
+    pub set_search_cursor: usize,
+    pub set_search_anchor: Option<usize>,
+    /// Keyboard focus index into the current page's actionable rows.
+    pub set_focus: Option<usize>,
     pub gtk_dark: Option<bool>,
     /// Live PipeWire sink/source state for the Settings audio rows and device list.
     pub audio: crate::audio::AudioState,
@@ -76,6 +82,7 @@ pub struct Dash {
     pub theme_install_status: String,
     pub browsers: Vec<(String, String)>,
     pub default_browser: String,
+    pub sys_info: crate::sys::SysInfo,
     /// Settings -> Desktop: normalized runtime Hyprland values and effect toggles.
     pub gaps: f32,
     pub rounding: f32,
@@ -117,6 +124,11 @@ impl Dash {
             set_buf: String::new(),
             set_page: None,
             set_armed: None,
+            set_search: String::new(),
+            set_search_edit: false,
+            set_search_cursor: 0,
+            set_search_anchor: None,
+            set_focus: None,
             gtk_dark: None,
             audio: crate::audio::AudioState::default(),
             net_summary: "Disconnected".into(),
@@ -131,6 +143,7 @@ impl Dash {
             theme_install_status: String::new(),
             browsers: Vec::new(),
             default_browser: String::new(),
+            sys_info: crate::sys::SysInfo::default(),
             gaps: 0.0,
             rounding: 0.0,
             active_opacity: 1.0,
@@ -165,6 +178,11 @@ impl Dash {
         self.set_buf.clear();
         self.set_page = None;
         self.set_armed = None;
+        self.set_search.clear();
+        self.set_search_edit = false;
+        self.set_search_cursor = 0;
+        self.set_search_anchor = None;
+        self.set_focus = None;
         self.gtk_dark = None;
         self.hypr_anim = None;
         self.hypr_blur = None;

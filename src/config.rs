@@ -42,6 +42,12 @@ pub struct Config {
     pub music_hover_expand: bool,
     /// power saver mode: lower brightness, disable Hyprland animations/blur
     pub power_saver: bool,
+    /// show the date in the compact clock pill
+    pub clock_date: bool,
+    /// notification pill timeout in milliseconds
+    pub notification_timeout_ms: u32,
+    /// quick timer preset buttons in minutes
+    pub timer_presets: Vec<u32>,
     /// visual appearance preset (Classic, Notch, or Curved Notch)
     pub appearance: Appearance,
     /// use pywal's palette from ~/.cache/wal/colors.json; off = Tide fallback colours
@@ -73,6 +79,9 @@ impl Default for Config {
             clock_seconds: false,
             music_hover_expand: true,
             power_saver: false,
+            clock_date: false,
+            notification_timeout_ms: 2500,
+            timer_presets: vec![1, 5, 10, 15, 20, 30],
             appearance: Appearance::Classic,
             pywal: true,
             tray_enabled: true,
@@ -189,13 +198,16 @@ pub const T_POPUPS: u8 = 12;
 pub const T_SECONDS: u8 = 13;
 pub const T_MUSIC_HOVER: u8 = 14;
 pub const T_POWER_SAVER: u8 = 15;
-pub const TOGGLES: usize = 16;
+pub const T_CLOCK_DATE: u8 = 16;
+pub const TOGGLES: usize = 17;
 pub const X_WALLPAPER: u8 = 20;
 pub const X_GIF: u8 = 21;
 pub const X_AGENT_CMD: u8 = 22;
 pub const X_THEME_INSTALL: u8 = 23;
 pub const X_TRAY_HIDDEN: u8 = 24;
+pub const X_TIMER_PRESETS: u8 = 25;
 pub const C_APPEARANCE: u8 = 0;
+pub const C_NOTIF_TIMEOUT: u8 = 1;
 /// Live system toggles (not persisted in config.json).
 pub const T_WIFI: u8 = 100;
 pub const T_BT: u8 = 101;
@@ -239,9 +251,35 @@ pub const A_CURSOR_THEME: u8 = 134;
 pub const A_ICON_THEME: u8 = 135;
 pub const A_GTK_THEME: u8 = 136;
 pub const A_DEFAULT_BROWSER: u8 = 137;
+pub const A_RESET_CATEGORY: u8 = 138;
+pub const A_RESET_ALL: u8 = 139;
 /// Read-only info rows.
 pub const I_BATTERY: u8 = 140;
 pub const I_NETWORK: u8 = 141;
+pub const I_BATTERY_HEALTH: u8 = 142;
+pub const I_BATTERY_CYCLES: u8 = 143;
+// System / About info rows
+pub const I_HOST: u8 = 150;
+pub const I_KERNEL: u8 = 151;
+pub const I_HYPR: u8 = 152;
+pub const I_IP: u8 = 153;
+pub const I_UPTIME: u8 = 154;
+// Dependency check rows (order matches DEP_TOOLS)
+pub const I_DEP_BASE: u8 = 200;
+pub const DEP_TOOLS: [&str; 12] = [
+    "nmcli",
+    "bluetoothctl",
+    "pactl",
+    "wpctl",
+    "brightnessctl",
+    "hyprctl",
+    "curl",
+    "wget",
+    "tar",
+    "unzip",
+    "cava",
+    "lyricsmpris",
+];
 
 const fn r(kind: RowKind, label: &'static str, id: u8) -> Row {
     Row {
@@ -275,6 +313,7 @@ pub enum CatIcon {
     Sound,
     Desktop,
     System,
+    Info,
 }
 
 /// One sidebar page of the settings window.
@@ -289,7 +328,7 @@ pub struct Category {
 
 /// The settings window, sidebar top to bottom. The first group configures the island shell, the
 /// second controls the machine itself. Add a row to a category here + its getter/setter below.
-pub const CATEGORIES: [Category; 11] = [
+pub const CATEGORIES: [Category; 12] = [
     Category {
         name: "Islands",
         group: "ISLAND",
@@ -328,6 +367,12 @@ pub const CATEGORIES: [Category; 11] = [
                 T_POPUPS,
                 "Show a pill when a notification arrives",
             ),
+            rh(
+                RowKind::Choice,
+                "Popup timeout",
+                C_NOTIF_TIMEOUT,
+                "How long the notification pill stays on screen",
+            ),
             r(RowKind::Section, "HISTORY", 0),
             rh(
                 RowKind::Action,
@@ -365,6 +410,13 @@ pub const CATEGORIES: [Category; 11] = [
                 T_SECONDS,
                 "Include seconds on every shell clock",
             ),
+            rh(
+                RowKind::Toggle,
+                "Date in compact clock",
+                T_CLOCK_DATE,
+                "Show the date beside the time on the clock pill",
+            ),
+            r(RowKind::Text, "Timer presets (minutes)", X_TIMER_PRESETS),
         ],
     },
     Category {
@@ -599,8 +651,10 @@ pub const CATEGORIES: [Category; 11] = [
         icon: CatIcon::System,
         desc: "Battery status and session power actions.",
         rows: &[
-            r(RowKind::Section, "STATUS", 0),
+            r(RowKind::Section, "BATTERY", 0),
             r(RowKind::Info, "Battery", I_BATTERY),
+            r(RowKind::Info, "Battery health", I_BATTERY_HEALTH),
+            r(RowKind::Info, "Charge cycles", I_BATTERY_CYCLES),
             r(RowKind::Section, "POWER MODE", 0),
             rh(
                 RowKind::Toggle,
@@ -642,6 +696,40 @@ pub const CATEGORIES: [Category; 11] = [
             ),
         ],
     },
+    Category {
+        name: "System",
+        group: "SYSTEM",
+        icon: CatIcon::Info,
+        desc: "System information, dependency checks and settings reset.",
+        rows: &[
+            r(RowKind::Section, "SYSTEM INFORMATION", 0),
+            r(RowKind::Info, "Hostname", I_HOST),
+            r(RowKind::Info, "Kernel", I_KERNEL),
+            r(RowKind::Info, "Hyprland", I_HYPR),
+            r(RowKind::Info, "IP addresses", I_IP),
+            r(RowKind::Info, "Uptime", I_UPTIME),
+            r(RowKind::Section, "SETTINGS", 0),
+            rh(
+                RowKind::Action,
+                "Reset all settings",
+                A_RESET_ALL,
+                "Restore every island-shell setting to its default",
+            ),
+            r(RowKind::Section, "DEPENDENCIES", 0),
+            r(RowKind::Info, "nmcli", I_DEP_BASE + 0),
+            r(RowKind::Info, "bluetoothctl", I_DEP_BASE + 1),
+            r(RowKind::Info, "pactl", I_DEP_BASE + 2),
+            r(RowKind::Info, "wpctl", I_DEP_BASE + 3),
+            r(RowKind::Info, "brightnessctl", I_DEP_BASE + 4),
+            r(RowKind::Info, "hyprctl", I_DEP_BASE + 5),
+            r(RowKind::Info, "curl", I_DEP_BASE + 6),
+            r(RowKind::Info, "wget", I_DEP_BASE + 7),
+            r(RowKind::Info, "tar", I_DEP_BASE + 8),
+            r(RowKind::Info, "unzip", I_DEP_BASE + 9),
+            r(RowKind::Info, "cava", I_DEP_BASE + 10),
+            r(RowKind::Info, "lyricsmpris", I_DEP_BASE + 11)
+        ],
+    },
 ];
 
 pub fn toggle_value(c: &Config, id: u8) -> bool {
@@ -662,6 +750,7 @@ pub fn toggle_value(c: &Config, id: u8) -> bool {
         T_SECONDS => c.clock_seconds,
         T_MUSIC_HOVER => c.music_hover_expand,
         T_POWER_SAVER => c.power_saver,
+        T_CLOCK_DATE => c.clock_date,
         _ => false,
     }
 }
@@ -684,6 +773,7 @@ pub fn toggle_set(c: &mut Config, id: u8, v: bool) {
         T_SECONDS => c.clock_seconds = v,
         T_MUSIC_HOVER => c.music_hover_expand = v,
         T_POWER_SAVER => c.power_saver = v,
+        T_CLOCK_DATE => c.clock_date = v,
         _ => {}
     }
 }
@@ -694,14 +784,31 @@ pub fn text_get(c: &Config, id: u8) -> String {
         X_GIF => c.gif_dir.clone(),
         X_AGENT_CMD => c.agent_cmd.clone(),
         X_TRAY_HIDDEN => c.tray_hidden.join(", "),
+        X_TIMER_PRESETS => c
+            .timer_presets
+            .iter()
+            .map(|v| v.to_string())
+            .collect::<Vec<_>>()
+            .join(", "),
         _ => String::new(),
     }
 }
 
 /// Current display label of a `RowKind::Choice` setting.
+const TIMEOUT_CHOICES: [u32; 4] = [2500, 5000, 8000, 12000];
+
+fn timeout_label(ms: u32) -> String {
+    if ms % 1000 == 0 {
+        format!("{} s", ms / 1000)
+    } else {
+        format!("{:.1} s", ms as f32 / 1000.0)
+    }
+}
+
 pub fn choice_get(c: &Config, id: u8) -> String {
     match id {
         C_APPEARANCE => c.appearance.label().to_string(),
+        C_NOTIF_TIMEOUT => timeout_label(c.notification_timeout_ms),
         _ => String::new(),
     }
 }
@@ -710,6 +817,13 @@ pub fn choice_get(c: &Config, id: u8) -> String {
 pub fn choice_cycle(c: &mut Config, id: u8) {
     match id {
         C_APPEARANCE => c.appearance = c.appearance.next(),
+        C_NOTIF_TIMEOUT => {
+            let cur = TIMEOUT_CHOICES
+                .iter()
+                .position(|v| *v == c.notification_timeout_ms)
+                .unwrap_or(0);
+            c.notification_timeout_ms = TIMEOUT_CHOICES[(cur + 1) % TIMEOUT_CHOICES.len()];
+        }
         _ => {}
     }
 }
@@ -730,8 +844,109 @@ pub fn text_set(c: &mut Config, id: u8, v: String) {
                 .filter(|s| !s.is_empty())
                 .collect();
         }
+        X_TIMER_PRESETS => {
+            let vals: Vec<u32> = v
+                .split(',')
+                .filter_map(|s| s.trim().parse::<u32>().ok())
+                .filter(|n| *n >= 1 && *n <= 180)
+                .take(6)
+                .collect();
+            if !vals.is_empty() {
+                c.timer_presets = vals;
+            }
+        }
         _ => {}
     }
+}
+
+
+fn reset_id(c: &mut Config, id: u8) -> bool {
+    let d = Config::default();
+    match id {
+        T_OMNI => c.islands.omni = d.islands.omni,
+        T_MUSIC => c.islands.music = d.islands.music,
+        T_VISUAL => c.islands.visualizer = d.islands.visualizer,
+        T_LYRICS => c.islands.lyrics = d.islands.lyrics,
+        T_TIMER => c.islands.timer = d.islands.timer,
+        T_MUSIC_HOVER => c.music_hover_expand = d.music_hover_expand,
+        T_DND => c.dnd = d.dnd,
+        T_POPUPS => c.notification_popups = d.notification_popups,
+        T_24H => c.clock_24h = d.clock_24h,
+        T_SECONDS => c.clock_seconds = d.clock_seconds,
+        T_CLOCK_DATE => c.clock_date = d.clock_date,
+        T_TRAY => c.tray_enabled = d.tray_enabled,
+        T_PYWAL => c.pywal = d.pywal,
+        T_AGENT => c.agent_enabled = d.agent_enabled,
+        T_AGENT_AUTO => c.agent_auto = d.agent_auto,
+        T_AGENT_FULL => c.agent_full_access = d.agent_full_access,
+        T_POWER_SAVER => c.power_saver = d.power_saver,
+        C_APPEARANCE => c.appearance = d.appearance,
+        C_NOTIF_TIMEOUT => c.notification_timeout_ms = d.notification_timeout_ms,
+        X_WALLPAPER => c.wallpaper_dir = d.wallpaper_dir,
+        X_GIF => c.gif_dir = d.gif_dir,
+        X_AGENT_CMD => c.agent_cmd = d.agent_cmd,
+        X_TRAY_HIDDEN => c.tray_hidden = d.tray_hidden,
+        X_TIMER_PRESETS => c.timer_presets = d.timer_presets,
+        _ => return false,
+    }
+    true
+}
+
+pub fn category_resettable(cat: usize) -> bool {
+    CATEGORIES
+        .get(cat)
+        .map(|c| c.rows.iter().any(|r| {
+            let mut probe = Config::default();
+            reset_id(&mut probe, r.id)
+        }))
+        .unwrap_or(false)
+}
+
+/// Restore the default value of every config field owned by one Settings category.
+pub fn reset_category(c: &mut Config, cat: usize) -> bool {
+    let Some(category) = CATEGORIES.get(cat) else {
+        return false;
+    };
+    let mut changed = false;
+    for row in category.rows {
+        if reset_id(c, row.id) {
+            changed = true;
+        }
+    }
+    changed
+}
+
+
+/// Every non-section row whose label, hint or category name matches `query` (case-insensitive).
+pub fn search_rows(query: &str) -> Vec<(usize, &'static Row)> {
+    let q = query.trim().to_lowercase();
+    if q.is_empty() {
+        return Vec::new();
+    }
+    let mut out = Vec::new();
+    for (ci, cat) in CATEGORIES.iter().enumerate() {
+        let cat_match = cat.name.to_lowercase().contains(&q);
+        for row in cat.rows {
+            if row.kind == RowKind::Section {
+                continue;
+            }
+            if cat_match
+                || row.label.to_lowercase().contains(&q)
+                || row.hint.to_lowercase().contains(&q)
+            {
+                out.push((ci, row));
+            }
+        }
+    }
+    out
+}
+
+/// Category index that owns a config row id (used to restore the right category when a search
+/// result opens an in-Settings subpage).
+pub fn category_of_row(id: u8) -> Option<usize> {
+    CATEGORIES
+        .iter()
+        .position(|c| c.rows.iter().any(|r| r.id == id))
 }
 
 /// Row height in the settings list.
@@ -808,10 +1023,10 @@ mod tests {
 
     #[test]
     fn settings_are_grouped_into_island_and_system_pages() {
-        assert_eq!(CATEGORIES.len(), 11);
+        assert_eq!(CATEGORIES.len(), 12);
         let island = CATEGORIES.iter().filter(|c| c.group == "ISLAND").count();
         let system = CATEGORIES.iter().filter(|c| c.group == "SYSTEM").count();
-        assert_eq!((island, system), (7, 4));
+        assert_eq!((island, system), (7, 5));
         let desktop = CATEGORIES.iter().find(|c| c.name == "Desktop").unwrap();
         assert!(desktop.rows.iter().any(|r| r.id == S_GAPS));
         assert!(desktop.rows.iter().any(|r| r.id == S_ROUNDING));
@@ -835,6 +1050,9 @@ mod tests {
         assert!(islands.rows.iter().any(|r| r.id == T_MUSIC_HOVER));
         let power = CATEGORIES.iter().find(|c| c.name == "Power").unwrap();
         assert!(power.rows.iter().any(|r| r.id == T_POWER_SAVER));
+        let system = CATEGORIES.iter().find(|c| c.name == "System").unwrap();
+        assert!(system.rows.iter().any(|r| r.id == I_HOST));
+        assert!(system.rows.iter().any(|r| r.id == I_DEP_BASE));
         let tray = CATEGORIES.iter().find(|c| c.name == "System Tray").unwrap();
         assert!(tray.rows.iter().any(|r| r.id == X_TRAY_HIDDEN));
         let appearance = CATEGORIES.iter().find(|c| c.name == "Appearance").unwrap();
@@ -875,4 +1093,32 @@ mod tests {
         text_set(&mut c, X_GIF, " /data/gifs ".into());
         assert_eq!(c.gif_dir, "/data/gifs");
     }
+    #[test]
+    fn search_finds_rows_and_resets_restore_defaults() {
+        assert!(search_rows("Wi-Fi")
+            .iter()
+            .any(|(_, r)| r.id == T_WIFI));
+        assert!(search_rows("cursor")
+            .iter()
+            .any(|(_, r)| r.id == S_CURSOR));
+        assert!(search_rows("").is_empty());
+        let mut c = Config::default();
+        c.clock_24h = true;
+        c.notification_popups = false;
+        let time = CATEGORIES.iter().position(|x| x.name == "Time").unwrap();
+        assert!(reset_category(&mut c, time));
+        assert!(!c.clock_24h);
+        assert!(!c.notification_popups);
+        let notif = CATEGORIES.iter().position(|x| x.name == "Notifications").unwrap();
+        assert!(reset_category(&mut c, notif));
+        assert!(c.notification_popups);
+        let mut c = Config::default();
+        text_set(&mut c, X_TIMER_PRESETS, "2, 5, 12".into());
+        assert_eq!(c.timer_presets, vec![2, 5, 12]);
+        assert_eq!(text_get(&c, X_TIMER_PRESETS), "2, 5, 12");
+        let before = choice_get(&c, C_NOTIF_TIMEOUT);
+        choice_cycle(&mut c, C_NOTIF_TIMEOUT);
+        assert_ne!(choice_get(&c, C_NOTIF_TIMEOUT), before);
+    }
+
 }

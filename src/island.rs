@@ -136,6 +136,7 @@ pub enum Act {
     DashClose,
     DashBack,
     SettingsPageBack,
+    SettingsSearch,
     DashSettings,
     SetCat(u8),
     SetToggle(u8),
@@ -207,6 +208,10 @@ pub struct Batt {
     pub pct: u32,
     pub charging: bool,
     pub mins_left: Option<u32>,
+    pub full_wh: f32,
+    pub design_wh: f32,
+    pub health_pct: u32,
+    pub cycles: Option<u32>,
 }
 
 pub struct Ctx<'a> {
@@ -831,7 +836,14 @@ impl Island {
     /// Classic geometry of `st`: the island this state has without an appearance preset.
     fn base_targets_of(&self, cx: &Ctx, st: St) -> (f32, f32, f32) {
         match st {
-            St::Idle => (140.0, 40.0, 20.0),
+            St::Idle => {
+                if cx.cfg.clock_date {
+                    let t = idle_clock_text(cx);
+                    ((ui::width(cx.fonts, &ui::CLOCK, &t) + 48.0).max(140.0), 40.0, 20.0)
+                } else {
+                    (140.0, 40.0, 20.0)
+                }
+            }
             St::Omni => (Self::omni_parts(cx).4, 40.0, 20.0),
             // Tide expanded player: 410 x 165, radius 32
             St::OmniExpanded => (410.0, 165.0, 32.0),
@@ -1590,7 +1602,7 @@ impl Island {
     ) {
         match self.state {
             St::Idle => {
-                let t = cx.now.time_string();
+                let t = idle_clock_text(cx);
                 // The notch is the clock pill: the same time, in the same style, side by side.
                 ui::centered(
                     pm,
@@ -2860,9 +2872,10 @@ impl Island {
             h: 30.0,
             act: Act::TimerClose,
         });
-        // presets
-        let presets = [1, 5, 10, 15, 20, 30];
-        let pw = (w - 8.0 * 5.0) / 6.0;
+        // presets (configurable, 1..6 entries)
+        let presets = &cx.cfg.timer_presets;
+        let n = presets.len().max(1) as f32;
+        let pw = (w - 8.0 * (n - 1.0)) / n;
         let py = iy + 50.0;
         for (i, m) in presets.iter().enumerate() {
             let x = x0 + i as f32 * (pw + 8.0);
@@ -4071,7 +4084,7 @@ impl Island {
         // category list, grouped into ISLAND and SYSTEM headings
         let cats = &crate::config::CATEGORIES;
         let sel = cx.dash.set_cat.min(cats.len().saturating_sub(1));
-        let mut cy = if notch { sb_y + 58.0 } else { iy + 64.0 };
+        let mut cy = if notch { sb_y + 54.0 } else { iy + 60.0 };
         let group_x = if notch { sb_x + 14.0 } else { ix + 18.0 };
         let row_x = if notch { sb_x + 8.0 } else { ix + 12.0 };
         let row_w = if notch { sb_w - 16.0 } else { SIDEBAR_W - 24.0 };
@@ -4081,24 +4094,24 @@ impl Island {
         for (i, cat) in cats.iter().enumerate() {
             if cat.group != group {
                 if !group.is_empty() {
-                    cy += 8.0;
+                    cy += 6.0;
                 }
                 Self::bold(
                     pm,
                     cx,
                     10.0,
                     group_x,
-                    cy + 10.0,
+                    cy + 9.5,
                     th.c[8],
                     a * 0.75,
                     cat.group,
                 );
-                cy += 20.0;
+                cy += 18.0;
                 group = cat.group;
             }
             let x = row_x;
             let w = row_w;
-            let row_h = 32.0;
+            let row_h = 29.0;
             let on = i == sel;
             let hov = cx.hover == Some(Act::SetCat(i as u8));
             if on {
@@ -4132,7 +4145,7 @@ impl Island {
                 h: row_h,
                 act: Act::SetCat(i as u8),
             });
-            cy += 33.0;
+            cy += 30.0;
         }
 
         // sidebar footer: config file location
@@ -4180,6 +4193,34 @@ impl Island {
         let in_a = a * in_p;
         let in_dx = dir * 14.0 * (1.0 - in_p);
 
+        // Global search: replaces the normal category pane with grouped matching rows.
+        let query = cx.dash.set_search.trim();
+        if !query.is_empty() {
+            self.draw_settings_search_pane(pm, cx, ix, iy, iw, ih, a, query, hits);
+            let cover = crate::appearance::surface_bg(cx.cfg.appearance, th.c[0]);
+            fill_rect(pm, pane_x, iy, pane_w, 88.0, rgba(cover, a));
+            let n = crate::config::search_rows(query).len();
+            Self::bold(pm, cx, 20.0, px0, iy + 34.0, th.c[15], a, "Search");
+            let desc = format!(
+                "{} {} for \"{}\"",
+                n,
+                if n == 1 { "match" } else { "matches" },
+                query
+            );
+            draw_text(pm, &cx.fonts.regular, 12.0, px0, iy + 58.0, th.c[8], a, &desc);
+            line(
+                pm,
+                px0,
+                iy + 76.0,
+                px0 + pw,
+                iy + 76.0,
+                1.0,
+                rgba([255, 255, 255], 0.06 * a),
+            );
+            self.draw_settings_search_box(pm, cx, px0, iy, pw, a, hits);
+            return;
+        }
+
         // outgoing pane first (leaves quickly), then the incoming active pane
         if animating && old_a > 0.001 {
             if let Some(old) = prev {
@@ -4213,6 +4254,7 @@ impl Island {
                 act: Act::SettingsPageBack,
             });
         }
+        self.draw_settings_search_box(pm, cx, px0, iy, pw, a, hits);
     }
 
     /// Draw the rows (or audio device list) of one Settings view. `interactive` updates the
@@ -4234,7 +4276,6 @@ impl Island {
         hits: &mut Vec<Hit>,
     ) {
         let th = cx.theme;
-        let green = th.c[2];
         let accent = th.c[5];
         const SIDEBAR_W: f32 = 200.0;
         let cat_idx = view.cat.min(crate::config::CATEGORIES.len().saturating_sub(1));
@@ -4288,6 +4329,9 @@ impl Island {
                                 rgba([255, 255, 255], 0.05 * a)
                             };
                             fill_rrect(pm, px, y, pw, h, 12.0, bg);
+                            if interactive && cx.dash.set_focus == Some(i) {
+                                stroke_rrect(pm, px + 0.5, y + 0.5, pw - 1.0, h - 1.0, 12.0, 1.5, rgba(accent, a * 0.9));
+                            }
                             let room = if sel { pw - 32.0 - 36.0 } else { pw - 32.0 };
                             let label = elide(&cx.fonts.regular, 13.0, name, room.max(20.0));
                             draw_text(
@@ -4395,6 +4439,9 @@ impl Island {
                                 rgba([255, 255, 255], 0.05 * a)
                             };
                             fill_rrect(pm, px, y, pw, h, 12.0, bg);
+                            if interactive && cx.dash.set_focus == Some(i) {
+                                stroke_rrect(pm, px + 0.5, y + 0.5, pw - 1.0, h - 1.0, 12.0, 1.5, rgba(accent, a * 0.9));
+                            }
                             let room = if sel { pw - 32.0 - 36.0 } else { pw - 32.0 };
                             let label = elide(&cx.fonts.regular, 13.0, theme, room.max(20.0));
                             draw_text(
@@ -4484,6 +4531,9 @@ impl Island {
                             rgba([255, 255, 255], 0.05 * a)
                         };
                         fill_rrect(pm, px, y, pw, h, 12.0, bg);
+                        if interactive && cx.dash.set_focus == Some(i) {
+                            stroke_rrect(pm, px + 0.5, y + 0.5, pw - 1.0, h - 1.0, 12.0, 1.5, rgba(accent, a * 0.9));
+                        }
                         let label = if dev.desc.is_empty() {
                             dev.name.as_str()
                         } else {
@@ -4537,11 +4587,21 @@ impl Island {
 
         // rows (drawn before the header cover so scrolled rows slide under it)
         let rows = crate::config::CATEGORIES[cat_idx].rows;
-        let content: f32 = rows
+        let mut all_rows: Vec<&crate::config::Row> = rows.iter().collect();
+        let reset_row = crate::config::Row {
+            kind: crate::config::RowKind::Action,
+            label: "Reset this category",
+            id: crate::config::A_RESET_CATEGORY,
+            hint: "Restore the default values for this page",
+        };
+        if crate::config::category_resettable(cat_idx) {
+            all_rows.push(&reset_row);
+        }
+        let content: f32 = all_rows
             .iter()
-            .map(crate::config::row_height)
+            .map(|r| crate::config::row_height(r))
             .sum::<f32>()
-            + 8.0 * (rows.len().saturating_sub(1)) as f32;
+            + 8.0 * (all_rows.len().saturating_sub(1)) as f32;
         let max_scroll = (content - view_h).max(0.0);
         let shown = if interactive {
             self.dash_scroll = self.dash_scroll.clamp(0.0, max_scroll);
@@ -4553,13 +4613,295 @@ impl Island {
         };
         let mut y = top - shown;
 
-        for row in rows {
+        let mut focus_i = 0usize;
+        for row in all_rows {
             let h = crate::config::row_height(row);
-            let hint = row.hint;
+            let focusable = !matches!(
+                row.kind,
+                crate::config::RowKind::Section | crate::config::RowKind::Info
+            );
+            let focused =
+                interactive && focusable && cx.dash.set_focus == Some(focus_i);
+            if focusable {
+                focus_i += 1;
+            }
             let visible = y + h > top - 4.0 && y < top + view_h;
             if visible {
                 let hy = y.max(top);
                 let hb = (y + h).min(top + view_h);
+                self.draw_settings_row(pm, cx, px, pw, y, h, hy, hb, a, row, hits);
+                if focused {
+                    stroke_rrect(
+                        pm,
+                        px + 0.5,
+                        y + 0.5,
+                        pw - 1.0,
+                        h - 1.0,
+                        12.0,
+                        1.5,
+                        rgba(accent, a * 0.9),
+                    );
+                }
+            }
+            y += h + 8.0;
+        }
+
+    }
+
+    /// Search input drawn at the right of the Settings content header.
+    fn draw_settings_search_box(
+        &self,
+        pm: &mut Pixmap,
+        cx: &Ctx,
+        px0: f32,
+        iy: f32,
+        pw: f32,
+        a: f32,
+        hits: &mut Vec<Hit>,
+    ) {
+        let th = cx.theme;
+        let w = 190.0;
+        let h = 30.0;
+        let x = px0 + pw - w;
+        let y = iy + 17.0;
+        let editing = cx.dash.set_search_edit;
+        let hov = cx.hover == Some(Act::SettingsSearch);
+        let bg = if editing { 0.10 } else if hov { 0.08 } else { 0.06 };
+        fill_rrect(pm, x, y, w, h, 10.0, rgba([255, 255, 255], bg * a));
+        let (bc, ba) = if editing {
+            (th.c[4], a * 0.85)
+        } else {
+            ([255, 255, 255], a * 0.12)
+        };
+        stroke_rrect(pm, x + 0.5, y + 0.5, w - 1.0, h - 1.0, 10.0, 1.0, rgba(bc, ba));
+        let ic = rgba(th.c[8], a);
+        arc_stroke(pm, x + 16.0, y + 14.0, 4.0, 0.0, 360.0, 1.5, ic);
+        line(pm, x + 19.0, y + 17.0, x + 22.0, y + 20.0, 1.5, ic);
+        let tx = x + 32.0;
+        let max_w = w - 44.0;
+        if cx.dash.set_search.is_empty() {
+            draw_text(
+                pm,
+                &cx.fonts.regular,
+                12.0,
+                tx,
+                y + 15.5,
+                th.c[8],
+                a * 0.8,
+                "Search settings",
+            );
+            if editing {
+                line(
+                    pm,
+                    tx,
+                    y + 8.0,
+                    tx,
+                    y + 22.0,
+                    1.2,
+                    rgba(th.c[15], a * 0.8),
+                );
+            }
+        } else {
+            let chars: Vec<char> = cx.dash.set_search.chars().collect();
+            let len = chars.len();
+            let cursor = cx.dash.set_search_cursor.min(len);
+            let sel = cx
+                .dash
+                .set_search_anchor
+                .map(|a| a.min(len))
+                .filter(|a| *a != cursor)
+                .map(|a| (a.min(cursor), a.max(cursor)));
+            let width_range = |a: usize, b: usize| -> f32 {
+                if a >= b {
+                    0.0
+                } else {
+                    let sub: String = chars[a..b].iter().collect();
+                    text_width(&cx.fonts.regular, 12.0, &sub)
+                }
+            };
+            let mut start = 0usize;
+            while start < cursor && width_range(start, cursor) > max_w - 2.0 {
+                start += 1;
+            }
+            let mut end = cursor.max(start);
+            while end < len && width_range(start, end + 1) <= max_w {
+                end += 1;
+            }
+            if end <= start && start < len {
+                end = start + 1;
+            }
+            if let Some((sa, sb)) = sel {
+                let va = sa.max(start);
+                let vb = sb.min(end);
+                if vb > va {
+                    let sx = tx + width_range(start, va);
+                    let sw = width_range(va, vb);
+                    fill_rect(pm, sx, y + 5.5, sw, 19.0, rgba(th.c[4], 0.32 * a));
+                }
+            }
+            let shown: String = chars[start..end].iter().collect();
+            draw_text(
+                pm,
+                &cx.fonts.regular,
+                12.0,
+                tx,
+                y + 15.5,
+                th.c[15],
+                a,
+                &shown,
+            );
+            if editing {
+                let cx_pos = tx + width_range(start, cursor);
+                line(
+                    pm,
+                    cx_pos,
+                    y + 8.0,
+                    cx_pos,
+                    y + 22.0,
+                    1.2,
+                    rgba(th.c[15], a * 0.8),
+                );
+            }
+        }
+        hits.push(Hit {
+            x,
+            y,
+            w,
+            h,
+            act: Act::SettingsSearch,
+        });
+    }
+
+    /// Draw the grouped global-search result list.
+    #[allow(clippy::too_many_arguments)]
+    fn draw_settings_search_pane(
+        &mut self,
+        pm: &mut Pixmap,
+        cx: &Ctx,
+        ix: f32,
+        iy: f32,
+        iw: f32,
+        ih: f32,
+        a: f32,
+        query: &str,
+        hits: &mut Vec<Hit>,
+    ) {
+        let th = cx.theme;
+        let accent = th.c[5];
+        const SIDEBAR_W: f32 = 200.0;
+        let px = ix + SIDEBAR_W + 28.0;
+        let pw = (iw - SIDEBAR_W - 56.0).max(40.0);
+        let top = iy + 88.0;
+        let view_h = (ih - 88.0 - 20.0).max(0.0);
+        let matches = crate::config::search_rows(query);
+        if matches.is_empty() {
+            text_centered(
+                pm,
+                &cx.fonts.regular,
+                13.0,
+                px + pw / 2.0,
+                top + view_h / 2.0,
+                th.c[8],
+                a,
+                "No settings found",
+            );
+            self.settings_scroll_shown = 0.0;
+            return;
+        }
+        let mut content = 0.0;
+        let mut prev = false;
+        let mut last_ci = usize::MAX;
+        for (ci, row) in &matches {
+            if *ci != last_ci {
+                if prev {
+                    content += 8.0;
+                }
+                content += 22.0;
+                prev = true;
+                last_ci = *ci;
+            }
+            if prev {
+                content += 8.0;
+            }
+            content += crate::config::row_height(row);
+            prev = true;
+        }
+        let max_scroll = (content - view_h).max(0.0);
+        self.dash_scroll = self.dash_scroll.clamp(0.0, max_scroll);
+        self.dash_scroll_a.set(self.dash_scroll);
+        self.settings_scroll_shown = self.dash_scroll_a.value().clamp(0.0, max_scroll);
+        let mut y = top - self.settings_scroll_shown;
+        let mut prev = false;
+        let mut last_ci = usize::MAX;
+        let mut focus_i = 0usize;
+        for (ci, row) in &matches {
+            if *ci != last_ci {
+                if prev {
+                    y += 8.0;
+                }
+                let h = 22.0;
+                if y + h > top - 4.0 && y < top + view_h {
+                    let group = crate::config::CATEGORIES[*ci].name.to_uppercase();
+                    Self::bold(pm, cx, 10.0, px + 2.0, y + 8.0, th.c[8], a, &group);
+                }
+                y += h;
+                prev = true;
+                last_ci = *ci;
+            }
+            if prev {
+                y += 8.0;
+            }
+            let h = crate::config::row_height(row);
+            let focusable = !matches!(
+                row.kind,
+                crate::config::RowKind::Section | crate::config::RowKind::Info
+            );
+            let focused = focusable && cx.dash.set_focus == Some(focus_i);
+            if focusable {
+                focus_i += 1;
+            }
+            if y + h > top - 4.0 && y < top + view_h {
+                let hy = y.max(top);
+                let hb = (y + h).min(top + view_h);
+                self.draw_settings_row(pm, cx, px, pw, y, h, hy, hb, a, row, hits);
+                if focused {
+                    stroke_rrect(
+                        pm,
+                        px + 0.5,
+                        y + 0.5,
+                        pw - 1.0,
+                        h - 1.0,
+                        12.0,
+                        1.5,
+                        rgba(accent, a * 0.9),
+                    );
+                }
+            }
+            y += h;
+            prev = true;
+        }
+    }
+
+    /// Draw one settings row card at `(px, y)` with width `pw`/height `h`. Used by both the
+    /// category pane and the global search results list.
+    #[allow(clippy::too_many_arguments)]
+    fn draw_settings_row(
+        &self,
+        pm: &mut Pixmap,
+        cx: &Ctx,
+        px: f32,
+        pw: f32,
+        y: f32,
+        h: f32,
+        hy: f32,
+        hb: f32,
+        a: f32,
+        row: &crate::config::Row,
+        hits: &mut Vec<Hit>,
+    ) {
+        let th = cx.theme;
+        let green = th.c[2];
+        let hint = row.hint;
                 match row.kind {
                     crate::config::RowKind::Section => {
                         Self::bold(pm, cx, 10.0, px + 2.0, y + 8.0, th.c[8], a, row.label);
@@ -4569,9 +4911,6 @@ impl Island {
                         let bg = if hov { 0.09 } else { 0.05 };
                         fill_rrect(pm, px, y, pw, h, 12.0, rgba([255, 255, 255], bg * a));
                         let ty = if hint.is_empty() { y + h / 2.0 } else { y + 20.0 };
-                        // The right-side value + chevron are a single-line control: centre them
-                        // against the full row even when the left side has a title + hint.
-                        let ry = y + h / 2.0;
                         draw_text(
                             pm,
                             &cx.fonts.regular,
@@ -5048,24 +5387,54 @@ impl Island {
                             a,
                             row.label,
                         );
-                        let val = match row.id {
+                        let (val, vcol) = match row.id {
                             crate::config::I_BATTERY => match cx.batt {
                                 Some(b) => {
-                                    if let Some(m) = b.mins_left {
+                                    let v = if let Some(m) = b.mins_left {
                                         format!("{}% / {}h {:02}m left", b.pct, m / 60, m % 60)
                                     } else if b.charging {
                                         format!("{}% / Charging", b.pct)
                                     } else {
                                         format!("{}%", b.pct)
-                                    }
+                                    };
+                                    (v, th.c[8])
                                 }
-                                None => "No battery".to_string(),
+                                None => ("No battery".to_string(), th.c[8]),
                             },
-                            crate::config::I_NETWORK => cx.dash.net_summary.clone(),
-                            _ => String::new(),
+                            crate::config::I_BATTERY_HEALTH => match cx.batt {
+                                Some(b) if b.design_wh > 0.0 => (
+                                    format!(
+                                        "{}% · {:.1} / {:.1} Wh",
+                                        b.health_pct, b.full_wh, b.design_wh
+                                    ),
+                                    th.c[8],
+                                ),
+                                _ => ("No battery".to_string(), th.c[8]),
+                            },
+                            crate::config::I_BATTERY_CYCLES => match cx.batt.and_then(|b| b.cycles) {
+                                Some(c) => (c.to_string(), th.c[8]),
+                                None => ("N/A".to_string(), th.c[8]),
+                            },
+                            crate::config::I_NETWORK => (cx.dash.net_summary.clone(), th.c[8]),
+                            crate::config::I_HOST => (cx.dash.sys_info.host.clone(), th.c[8]),
+                            crate::config::I_KERNEL => (cx.dash.sys_info.kernel.clone(), th.c[8]),
+                            crate::config::I_HYPR => (cx.dash.sys_info.hyprland.clone(), th.c[8]),
+                            crate::config::I_IP => (cx.dash.sys_info.ips.clone(), th.c[8]),
+                            crate::config::I_UPTIME => (cx.dash.sys_info.uptime.clone(), th.c[8]),
+                            id if id >= crate::config::I_DEP_BASE => {
+                                let idx = (id - crate::config::I_DEP_BASE) as usize;
+                                match cx.dash.sys_info.deps.get(idx) {
+                                    Some((_, true)) => ("available".to_string(), th.c[2]),
+                                    Some((_, false)) => ("missing".to_string(), th.c[1]),
+                                    None => (String::new(), th.c[8]),
+                                }
+                            }
+                            _ => (String::new(), th.c[8]),
                         };
                         if !val.is_empty() {
-                            let shown = elide(&cx.fonts.regular, 12.0, &val, 190.0);
+                            let label_w = text_width(&cx.fonts.regular, 13.0, row.label);
+                            let max_w = (pw - 16.0 - 16.0 - label_w - 20.0).max(40.0);
+                            let shown = elide(&cx.fonts.regular, 12.0, &val, max_w);
                             let vw = text_width(&cx.fonts.regular, 12.0, &shown);
                             draw_text(
                                 pm,
@@ -5073,17 +5442,13 @@ impl Island {
                                 12.0,
                                 px + pw - 16.0 - vw,
                                 ty,
-                                th.c[8],
+                                vcol,
                                 a,
                                 &shown,
                             );
                         }
                     }
                 }
-            }
-            y += h + 8.0;
-        }
-
     }
 
     /// Draw the solid header cover plus the view title/subtitle for one pane.
@@ -5128,6 +5493,15 @@ impl Island {
             1.0,
             rgba([255, 255, 255], 0.06 * a),
         );
+    }
+}
+
+
+fn idle_clock_text(cx: &Ctx) -> String {
+    if cx.cfg.clock_date {
+        format!("{} • {}", cx.now.date_string(), cx.now.time_string())
+    } else {
+        cx.now.time_string()
     }
 }
 
@@ -5995,6 +6369,11 @@ fn cat_icon(pm: &mut Pixmap, kind: crate::config::CatIcon, cx: f32, cy: f32, s: 
         CatIcon::System => {
             arc_stroke(pm, cx, cy + 1.0, h * 0.8, -55.0, 235.0, 1.6, c);
             line(pm, cx, cy - h * 0.95, cx, cy - h * 0.05, 1.6, c);
+        }
+        CatIcon::Info => {
+            arc_stroke(pm, cx, cy, h * 0.95, 0.0, 360.0, 1.5, c);
+            fill_circle(pm, cx, cy - h * 0.42, h * 0.12, c);
+            line(pm, cx, cy - h * 0.1, cx, cy + h * 0.5, 1.6, c);
         }
     }
 }
@@ -7134,6 +7513,7 @@ mod tests {
             "a Settings subpage must expose a header back control"
         );
     }
+
 
 
 }

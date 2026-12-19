@@ -515,6 +515,103 @@ pub fn set_foot_power_saver(on: bool) {
     }
 }
 
+
+#[derive(Default, Clone)]
+pub struct SysInfo {
+    pub host: String,
+    pub kernel: String,
+    pub hyprland: String,
+    pub ips: String,
+    pub uptime: String,
+    pub deps: Vec<(String, bool)>,
+}
+
+fn command_output(prog: &str, args: &[&str]) -> Option<String> {
+    let out = Command::new(prog)
+        .args(args)
+        .stdin(Stdio::null())
+        .stderr(Stdio::null())
+        .output()
+        .ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    Some(String::from_utf8_lossy(&out.stdout).trim().to_string())
+}
+
+fn format_uptime(secs: u64) -> String {
+    let d = secs / 86400;
+    let h = (secs % 86400) / 3600;
+    let m = (secs % 3600) / 60;
+    if d > 0 {
+        format!("{d}d {h}h {m}m")
+    } else if h > 0 {
+        format!("{h}h {m}m")
+    } else {
+        format!("{m}m")
+    }
+}
+
+fn tool_available(name: &str) -> bool {
+    use std::os::unix::fs::PermissionsExt;
+    let mut paths: Vec<std::path::PathBuf> = std::env::var("PATH")
+        .map(|p| std::env::split_paths(&p).collect())
+        .unwrap_or_default();
+    if let Ok(home) = std::env::var("HOME") {
+        paths.push(std::path::PathBuf::from(home).join(".local/bin"));
+    }
+    for dir in paths {
+        let p = dir.join(name);
+        if let Ok(md) = std::fs::metadata(&p) {
+            if md.is_file() && (md.permissions().mode() & 0o111 != 0) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+pub fn collect_sys_info() -> SysInfo {
+    let host = std::fs::read_to_string("/etc/hostname")
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .or_else(|| std::env::var("HOSTNAME").ok())
+        .unwrap_or_else(|| "unknown".to_string());
+    let kernel = std::fs::read_to_string("/proc/sys/kernel/osrelease")
+        .ok()
+        .map(|s| s.trim().to_string())
+        .unwrap_or_else(|| "unknown".to_string());
+    let hyprland = command_output("hyprctl", &["version"])
+        .and_then(|s| {
+            let line = s.lines().next().unwrap_or("").to_string();
+            let mut it = line.split_whitespace();
+            match (it.next(), it.next()) {
+                (Some("Hyprland"), Some(v)) => Some(format!("Hyprland {v}")),
+                _ => Some(line).filter(|l| !l.is_empty()),
+            }
+        })
+        .unwrap_or_else(|| "not running".to_string());
+    let ips = command_output("hostname", &["-I"]).unwrap_or_default();
+    let uptime = std::fs::read_to_string("/proc/uptime")
+        .ok()
+        .and_then(|s| s.split_whitespace().next()?.parse::<f64>().ok())
+        .map(|s| format_uptime(s as u64))
+        .unwrap_or_else(|| "unknown".to_string());
+    let deps = crate::config::DEP_TOOLS
+        .iter()
+        .map(|t| (t.to_string(), tool_available(t)))
+        .collect();
+    SysInfo {
+        host,
+        kernel,
+        hyprland,
+        ips,
+        uptime,
+        deps,
+    }
+}
+
 /// Return freed heap pages to the OS (glibc). Cheap; used after big transient buffers.
 pub fn malloc_trim() {
     unsafe {
