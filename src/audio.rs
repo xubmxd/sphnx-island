@@ -18,6 +18,7 @@ pub struct AudioState {
     pub default_sink: String,
     pub default_source: String,
     pub mic_muted: bool,
+    pub mic_volume: f32,
     pub available: bool,
 }
 
@@ -29,6 +30,7 @@ impl Default for AudioState {
             default_sink: String::new(),
             default_source: String::new(),
             mic_muted: false,
+            mic_volume: 0.0,
             available: false,
         }
     }
@@ -154,16 +156,23 @@ fn read_state() -> AudioState {
     if default_source.is_empty() {
         default_source = sources.first().map(|d| d.name.clone()).unwrap_or_default();
     }
-    let mic_muted = run("wpctl", &["get-volume", "@DEFAULT_AUDIO_SOURCE@"])
+    let mic_out = run("wpctl", &["get-volume", "@DEFAULT_AUDIO_SOURCE@"])
         .filter(|(ok, _)| *ok)
-        .map(|(_, s)| s.contains("[MUTED]"))
-        .unwrap_or(false);
+        .map(|(_, s)| s)
+        .unwrap_or_default();
+    let mic_muted = mic_out.contains("[MUTED]");
+    let mic_volume = mic_out
+        .split_whitespace()
+        .nth(1)
+        .and_then(|v| v.parse::<f32>().ok())
+        .unwrap_or(0.0);
     AudioState {
         sinks,
         sources,
         default_sink,
         default_source,
         mic_muted,
+        mic_volume,
         available,
     }
 }
@@ -195,6 +204,23 @@ pub fn toggle_mic_mute(tx: Sender<AudioMsg>) {
         let _ = run(
             "wpctl",
             &["set-mute", "@DEFAULT_AUDIO_SOURCE@", "toggle"],
+        );
+        send_state(tx);
+    });
+}
+
+pub fn set_mic_volume(tx: Sender<AudioMsg>, volume: f32) {
+    spawn(move || {
+        let v = volume.clamp(0.0, 1.0);
+        let _ = run(
+            "wpctl",
+            &[
+                "set-volume",
+                "-l",
+                "1.0",
+                "@DEFAULT_AUDIO_SOURCE@",
+                &format!("{v:.2}"),
+            ],
         );
         send_state(tx);
     });

@@ -17,6 +17,7 @@ pub enum DView {
 pub enum SetPage {
     AudioOut,
     AudioIn,
+    CursorTheme,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -58,9 +59,18 @@ pub struct Dash {
     pub gtk_dark: Option<bool>,
     /// Live PipeWire sink/source state for the Settings audio rows and device list.
     pub audio: crate::audio::AudioState,
-    /// Settings -> Desktop: normalized runtime Hyprland gaps / rounding and effect toggles.
+    /// Settings -> Network: one-line active connection summary.
+    pub net_summary: String,
+    /// Settings -> Appearance: normalized cursor size + current GTK cursor theme.
+    pub cursor_size: f32,
+    pub cursor_theme: String,
+    pub cursor_themes: Vec<String>,
+    /// Settings -> Desktop: normalized runtime Hyprland values and effect toggles.
     pub gaps: f32,
     pub rounding: f32,
+    pub active_opacity: f32,
+    pub inactive_opacity: f32,
+    pub border_size: f32,
     pub hypr_anim: Option<bool>,
     pub hypr_blur: Option<bool>,
 }
@@ -93,8 +103,15 @@ impl Dash {
             set_armed: None,
             gtk_dark: None,
             audio: crate::audio::AudioState::default(),
+            net_summary: "Disconnected".into(),
+            cursor_size: 0.0,
+            cursor_theme: "default".into(),
+            cursor_themes: Vec::new(),
             gaps: 0.0,
             rounding: 0.0,
+            active_opacity: 1.0,
+            inactive_opacity: 0.375,
+            border_size: 0.0,
             hypr_anim: None,
             hypr_blur: None,
         }

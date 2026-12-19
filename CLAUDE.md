@@ -572,18 +572,23 @@ the system backends:
 - **Notifications**: `T_DND` / `T_POPUPS` config toggles suppress `show_pill()` in `on_notif`
 while still storing history; `A_CLEAR_NOTIF` empties the store.
 - **Network**: Wi-Fi / Bluetooth radio toggles (`T_WIFI`, `T_BT`), airplane mode (`T_AIRPLANE`
-flips both radios), disconnect Wi-Fi (`A_WIFI_DISC`), and action rows that open the dashboard's
-Wi-Fi / Bluetooth management views (`A_WIFI`, `A_BT`). Entering Settings polls `wifi_status` +
-`bt_poll` and the `DashPoll` timer keeps them fresh; `on_net` accepts `NetMsg` updates while
+flips both radios), disconnect Wi-Fi (`A_WIFI_DISC`), an `I_NETWORK` connection-summary info row
+(`NetMsg::Summary` from `nmcli device`), and action rows that open the dashboard's Wi-Fi /
+Bluetooth management views (`A_WIFI`, `A_BT`). Entering Settings polls `wifi_status` + `bt_poll`
++ `net_summary` and the `DashPoll` timer keeps them fresh; `on_net` accepts `NetMsg` updates while
 Settings is open, not just Dashboard.
-- **Sound & Display**: `S_VOLUME` / `S_BRIGHT` sliders, `T_MUTE`, `T_MIC_MUTE`, output/input
-device picker subpages (`A_AUDIO_OUT` / `A_AUDIO_IN` -> `Dash::set_page`) backed by `audio.rs`
-(`pactl list sinks/sources`, monitor filtering, `pactl set-default-*`, `wpctl` mic mute).
+- **Sound & Display**: `S_VOLUME` / `S_MIC_VOLUME` / `S_BRIGHT` sliders, `T_MUTE`, `T_MIC_MUTE`,
+output/input device picker subpages (`A_AUDIO_OUT` / `A_AUDIO_IN` -> `Dash::set_page`) backed by
+`audio.rs` (`pactl list sinks/sources`, monitor filtering, `pactl set-default-*`, `wpctl` mic
+mute/volume).
 - **Appearance**: also `T_GTK` (GTK `color-scheme` via `gsettings`).
 - **Folders**: also `A_OPEN_WALL` / `A_OPEN_GIF` quick-open actions.
 - **Desktop**: runtime Hyprland controls via `hyprctl repl 'hl.config({...})'` and `hyprctl
-getoption` (`T_ANIM`, `T_BLUR`, `S_GAPS`, `S_ROUNDING`, `A_HYPR_RELOAD`); runtime-only, not
-persisted. `gaps_out` reads as `css gap data:` on Hyprland 0.57.
+getoption` (`T_ANIM`, `T_BLUR`, `S_GAPS`, `S_ROUNDING`, `S_BORDER`, `S_ACTIVE_OPACITY`,
+`S_INACTIVE_OPACITY`, `A_HYPR_RELOAD`) plus `S_CURSOR` (cursor size) and `A_CURSOR_THEME`
+(in-Settings theme picker list from `~/.icons`, `~/.local/share/icons`, `/usr/share/icons`; applies
+via gsettings + `hyprctl setcursor`); Hyprland changes are runtime-only, not persisted. `gaps_out` reads as
+`css gap data:` on Hyprland 0.57; opacity options are `float:`.
 - **Power**: battery info, `A_LOCK` (`hyprlock`), `A_SUSPEND`, `A_POWER` (opens `St::Power`), and
 two-step confirmed `A_REBOOT` / `A_POWEROFF` (`Dash::set_armed`, clears on category/page/leave).
 

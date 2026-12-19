@@ -196,6 +196,11 @@ pub const S_VOLUME: u8 = 110;
 pub const S_BRIGHT: u8 = 111;
 pub const S_GAPS: u8 = 112;
 pub const S_ROUNDING: u8 = 113;
+pub const S_MIC_VOLUME: u8 = 114;
+pub const S_CURSOR: u8 = 115;
+pub const S_ACTIVE_OPACITY: u8 = 116;
+pub const S_INACTIVE_OPACITY: u8 = 117;
+pub const S_BORDER: u8 = 118;
 /// Action rows.
 pub const A_WIFI: u8 = 120;
 pub const A_BT: u8 = 121;
@@ -211,8 +216,10 @@ pub const A_OPEN_GIF: u8 = 130;
 pub const A_AUDIO_OUT: u8 = 131;
 pub const A_AUDIO_IN: u8 = 132;
 pub const A_HYPR_RELOAD: u8 = 133;
+pub const A_CURSOR_THEME: u8 = 134;
 /// Read-only info rows.
 pub const I_BATTERY: u8 = 140;
+pub const I_NETWORK: u8 = 141;
 
 const fn r(kind: RowKind, label: &'static str, id: u8) -> Row {
     Row {
@@ -398,6 +405,8 @@ pub const CATEGORIES: [Category; 11] = [
         icon: CatIcon::Network,
         desc: "Wi-Fi and Bluetooth radios, networks and devices.",
         rows: &[
+            r(RowKind::Section, "STATUS", 0),
+            r(RowKind::Info, "Connection", I_NETWORK),
             r(RowKind::Section, "WIRELESS", 0),
             rh(RowKind::Toggle, "Wi-Fi", T_WIFI, "Wireless network radio"),
             rh(
@@ -454,6 +463,7 @@ pub const CATEGORIES: [Category; 11] = [
                 A_AUDIO_IN,
                 "Default microphone or capture source",
             ),
+            r(RowKind::Slider, "Microphone volume", S_MIC_VOLUME),
             rh(
                 RowKind::Toggle,
                 "Mute microphone",
@@ -468,7 +478,7 @@ pub const CATEGORIES: [Category; 11] = [
         name: "Desktop",
         group: "SYSTEM",
         icon: CatIcon::Desktop,
-        desc: "Runtime Hyprland gaps, rounding and effects (reset on logout).",
+        desc: "Hyprland effects (runtime), cursor size and reload actions.",
         rows: &[
             r(RowKind::Section, "HYPRLAND", 0),
             rh(
@@ -486,6 +496,17 @@ pub const CATEGORIES: [Category; 11] = [
             r(RowKind::Section, "LAYOUT", 0),
             r(RowKind::Slider, "Window gaps", S_GAPS),
             r(RowKind::Slider, "Corner rounding", S_ROUNDING),
+            r(RowKind::Slider, "Border size", S_BORDER),
+            r(RowKind::Slider, "Active opacity", S_ACTIVE_OPACITY),
+            r(RowKind::Slider, "Inactive opacity", S_INACTIVE_OPACITY),
+            r(RowKind::Section, "CURSOR", 0),
+            r(RowKind::Slider, "Cursor size", S_CURSOR),
+            rh(
+                RowKind::Action,
+                "Cursor theme",
+                A_CURSOR_THEME,
+                "Choose the pointer theme for the desktop",
+            ),
             r(RowKind::Section, "ACTIONS", 0),
             rh(
                 RowKind::Action,
@@ -697,13 +718,21 @@ mod tests {
         assert!(desktop.rows.iter().any(|r| r.id == S_ROUNDING));
         assert!(desktop.rows.iter().any(|r| r.id == T_ANIM));
         assert!(desktop.rows.iter().any(|r| r.id == T_BLUR));
+        assert!(desktop.rows.iter().any(|r| r.id == S_ACTIVE_OPACITY));
+        assert!(desktop.rows.iter().any(|r| r.id == S_BORDER));
+        assert!(desktop.rows.iter().any(|r| r.id == S_CURSOR));
+        assert!(desktop.rows.iter().any(|r| r.id == A_CURSOR_THEME));
+        let appearance = CATEGORIES.iter().find(|c| c.name == "Appearance").unwrap();
+        assert!(!appearance.rows.iter().any(|r| r.id == S_CURSOR));
         let sound = CATEGORIES.iter().find(|c| c.name == "Sound & Display").unwrap();
         assert!(sound.rows.iter().any(|r| r.id == S_VOLUME));
         assert!(sound.rows.iter().any(|r| r.id == S_BRIGHT));
         assert!(sound.rows.iter().any(|r| r.id == A_AUDIO_OUT));
         assert!(sound.rows.iter().any(|r| r.id == A_AUDIO_IN));
         assert!(sound.rows.iter().any(|r| r.id == T_MIC_MUTE));
+        assert!(sound.rows.iter().any(|r| r.id == S_MIC_VOLUME));
         let net = CATEGORIES.iter().find(|c| c.name == "Network").unwrap();
+        assert!(net.rows.iter().any(|r| r.id == I_NETWORK));
         assert!(net.rows.iter().any(|r| r.id == T_WIFI));
         assert!(net.rows.iter().any(|r| r.id == T_BT));
         assert!(net.rows.iter().any(|r| r.id == T_AIRPLANE));

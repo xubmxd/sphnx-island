@@ -523,6 +523,13 @@ impl App {
                 self.dash.set_armed = None;
                 self.dash.poll_n = 0;
                 self.dash.gtk_dark = sys::read_gtk_dark();
+                self.dash.cursor_theme = sys::read_cursor_theme();
+                self.refresh_cursor_themes();
+                if let Some(size) = sys::read_cursor_size() {
+                    self.dash.cursor_size = ((size - sys::CURSOR_MIN)
+                        / (sys::CURSOR_MAX - sys::CURSOR_MIN))
+                        .clamp(0.0, 1.0);
+                }
                 if let Some(b) = sys::read_brightness() {
                     self.bright = b;
                 }
@@ -533,6 +540,7 @@ impl App {
                 audio::poll(self.audio_tx.clone());
                 net::wifi_status(self.net_tx.clone());
                 net::bt_poll(self.net_tx.clone());
+                net::net_summary(self.net_tx.clone());
                 self.refresh_hypr_settings();
                 self.dpgen += 1;
                 self.schedule(2000, TimerEv::DashPoll(self.dpgen));
@@ -766,12 +774,34 @@ impl App {
         self.redraw();
     }
 
+    fn refresh_cursor_themes(&mut self) {
+        let current = self.dash.cursor_theme.clone();
+        let mut themes = sys::list_cursor_themes();
+        if !current.is_empty() && !themes.iter().any(|t| *t == current) {
+            themes.insert(0, current);
+        }
+        self.dash.cursor_themes = themes;
+    }
+
     fn refresh_hypr_settings(&mut self) {
         if let Some(v) = hypr::get_gaps() {
             self.dash.gaps = (v / hypr::GAPS_MAX).clamp(0.0, 1.0);
         }
         if let Some(v) = hypr::get_rounding() {
             self.dash.rounding = (v / hypr::ROUNDING_MAX).clamp(0.0, 1.0);
+        }
+        if let Some(v) = hypr::get_border_size() {
+            self.dash.border_size = (v / hypr::BORDER_MAX).clamp(0.0, 1.0);
+        }
+        if let Some(v) = hypr::get_active_opacity() {
+            self.dash.active_opacity = ((v - hypr::ACTIVE_OPACITY_MIN)
+                / (hypr::ACTIVE_OPACITY_MAX - hypr::ACTIVE_OPACITY_MIN))
+                .clamp(0.0, 1.0);
+        }
+        if let Some(v) = hypr::get_inactive_opacity() {
+            self.dash.inactive_opacity = ((v - hypr::INACTIVE_OPACITY_MIN)
+                / (hypr::INACTIVE_OPACITY_MAX - hypr::INACTIVE_OPACITY_MIN))
+                .clamp(0.0, 1.0);
         }
         self.dash.hypr_anim = hypr::get_bool("animations:enabled");
         self.dash.hypr_blur = hypr::get_bool("decoration:blur:enabled");
@@ -838,6 +868,11 @@ impl App {
             }
             2 => self.dash.gaps = v,
             3 => self.dash.rounding = v,
+            4 => self.dash.audio.mic_volume = v,
+            5 => self.dash.cursor_size = v,
+            6 => self.dash.active_opacity = v,
+            7 => self.dash.inactive_opacity = v,
+            8 => self.dash.border_size = v,
             _ => {}
         }
         self.slider_pending = Some((k, v));
@@ -866,6 +901,25 @@ impl App {
                 )),
                 2 => hypr::set_gaps((v * hypr::GAPS_MAX).round() as i32),
                 3 => hypr::set_rounding((v * hypr::ROUNDING_MAX).round() as i32),
+                4 => audio::set_mic_volume(self.audio_tx.clone(), v),
+                5 => {
+                    let px = (sys::CURSOR_MIN
+                        + v * (sys::CURSOR_MAX - sys::CURSOR_MIN))
+                        .round() as i32;
+                    let theme = self.dash.cursor_theme.clone();
+                    sys::set_cursor_size(px, &theme);
+                }
+                6 => {
+                    let value = hypr::ACTIVE_OPACITY_MIN
+                        + v * (hypr::ACTIVE_OPACITY_MAX - hypr::ACTIVE_OPACITY_MIN);
+                    hypr::set_active_opacity(value);
+                }
+                7 => {
+                    let value = hypr::INACTIVE_OPACITY_MIN
+                        + v * (hypr::INACTIVE_OPACITY_MAX - hypr::INACTIVE_OPACITY_MIN);
+                    hypr::set_inactive_opacity(value);
+                }
+                8 => hypr::set_border_size((v * hypr::BORDER_MAX).round() as i32),
                 _ => {}
             }
         }
@@ -972,6 +1026,9 @@ impl App {
                 if open {
                     net::bt_poll(self.net_tx.clone());
                 }
+            }
+            NetMsg::Summary(s) => {
+                self.dash.net_summary = s;
             }
         }
         if open {
@@ -1994,6 +2051,7 @@ impl App {
                                 audio::poll(self.audio_tx.clone());
                                 net::wifi_status(self.net_tx.clone());
                                 net::bt_poll(self.net_tx.clone());
+                                net::net_summary(self.net_tx.clone());
                                 if self.dash.drag.is_none() {
                                     self.refresh_hypr_settings();
                                 }
@@ -3025,6 +3083,13 @@ impl App {
                             self.island.pulse();
                             self.redraw();
                         }
+                        config::A_CURSOR_THEME => {
+                            self.refresh_cursor_themes();
+                            self.dash.set_page = Some(SetPage::CursorTheme);
+                            self.island.snap_dash_scroll();
+                            self.island.pulse();
+                            self.redraw();
+                        }
                         config::A_POWER => self.go(St::Power),
                         config::A_LOCK => {
                             sys::run_detached("hyprlock");
@@ -3048,6 +3113,17 @@ impl App {
                     }
                 }
             },
+            Some(Act::SetCursorTheme(idx)) => {
+                if let Some(theme) = self.dash.cursor_themes.get(idx as usize).cloned() {
+                    self.dash.set_armed = None;
+                    self.dash.cursor_theme = theme.clone();
+                    let px = (sys::CURSOR_MIN
+                        + self.dash.cursor_size * (sys::CURSOR_MAX - sys::CURSOR_MIN))
+                        .round() as i32;
+                    sys::set_cursor_theme(&theme, px);
+                    self.redraw();
+                }
+            }
             Some(Act::SetAudioDevice(kind, idx)) => {
                 let dev = if kind == 0 {
                     self.dash.audio.sinks.get(idx as usize).cloned()

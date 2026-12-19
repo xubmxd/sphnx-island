@@ -43,6 +43,8 @@ pub enum NetMsg {
     },
     BtScanDone,
     BtCmdDone,
+    /// one-line summary of the active network connection
+    Summary(String),
 }
 
 fn run(prog: &str, args: &[&str]) -> Option<(bool, String)> {
@@ -77,6 +79,40 @@ pub fn nmcli_split(line: &str) -> Vec<String> {
     }
     out.push(cur);
     out
+}
+
+
+/// Read the active wired/wireless connection summary from NetworkManager.
+pub fn net_summary(tx: Sender<NetMsg>) {
+    spawn(move || {
+        let mut summary = String::new();
+        if let Some((_, s)) = run(
+            "nmcli",
+            &["-t", "-f", "DEVICE,TYPE,STATE,CONNECTION", "device"],
+        ) {
+            for l in s.lines() {
+                let f = nmcli_split(l);
+                if f.len() < 4 || !f[2].starts_with("connected") {
+                    continue;
+                }
+                let kind = f[1].as_str();
+                let kind = match kind {
+                    "wifi" => "Wi-Fi",
+                    "ethernet" => "Ethernet",
+                    _ => continue,
+                };
+                let name = if f[3].is_empty() { f[0].clone() } else { f[3].clone() };
+                let line = format!("{kind} · {name}");
+                if kind == "Ethernet" || summary.is_empty() {
+                    summary = line;
+                }
+            }
+        }
+        if summary.is_empty() {
+            summary = "Disconnected".to_string();
+        }
+        let _ = tx.send(NetMsg::Summary(summary));
+    });
 }
 
 fn spawn<F: FnOnce() + Send + 'static>(f: F) {

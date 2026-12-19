@@ -142,6 +142,7 @@ pub enum Act {
     SetText(u8),
     SetAction(u8),
     SetAudioDevice(u8, u16),
+    SetCursorTheme(u16),
     DashWifi,
     DashBt,
     WifiToggle,
@@ -303,6 +304,11 @@ pub struct Island {
     sl_vol: Tween,
     sl_gaps: Tween,
     sl_rounding: Tween,
+    sl_mic: Tween,
+    sl_cursor: Tween,
+    sl_active_opacity: Tween,
+    sl_inactive_opacity: Tween,
+    sl_border: Tween,
     osd: Tween,
     /// 0..1 selection per power item.
     power: [Tween; 4],
@@ -449,6 +455,11 @@ impl Island {
             sl_vol: Tween::new(0.0, 0.15, out_cubic),
             sl_gaps: Tween::new(0.0, 0.15, out_cubic),
             sl_rounding: Tween::new(0.0, 0.15, out_cubic),
+            sl_mic: Tween::new(0.0, 0.15, out_cubic),
+            sl_cursor: Tween::new(0.0, 0.15, out_cubic),
+            sl_active_opacity: Tween::new(1.0, 0.15, out_cubic),
+            sl_inactive_opacity: Tween::new(0.375, 0.15, out_cubic),
+            sl_border: Tween::new(0.0, 0.15, out_cubic),
             osd: Tween::new(0.0, 0.15, out_quad),
             power: [Tween::new(0.0, 0.2, out_quint); 4],
             notif_scroll_a: Tween::new(0.0, 0.2, out_quint),
@@ -664,6 +675,11 @@ impl Island {
             && self.sl_vol.done()
             && self.sl_gaps.done()
             && self.sl_rounding.done()
+            && self.sl_mic.done()
+            && self.sl_cursor.done()
+            && self.sl_active_opacity.done()
+            && self.sl_inactive_opacity.done()
+            && self.sl_border.done()
             && self.osd.done()
             && self.power.iter().all(|s| s.done())
             && self.notif_scroll_a.done()
@@ -1040,13 +1056,23 @@ impl Island {
                 0 => self.sl_bright.jump(v),
                 1 => self.sl_vol.jump(v),
                 2 => self.sl_gaps.jump(v),
-                _ => self.sl_rounding.jump(v),
+                3 => self.sl_rounding.jump(v),
+                4 => self.sl_mic.jump(v),
+                5 => self.sl_cursor.jump(v),
+                6 => self.sl_active_opacity.jump(v),
+                7 => self.sl_inactive_opacity.jump(v),
+                _ => self.sl_border.jump(v),
             }
         } else {
             self.sl_bright.set(cx.bright.max(0.0));
             self.sl_vol.set(cx.vol);
             self.sl_gaps.set(d.gaps);
             self.sl_rounding.set(d.rounding);
+            self.sl_mic.set(d.audio.mic_volume);
+            self.sl_cursor.set(d.cursor_size);
+            self.sl_active_opacity.set(d.active_opacity);
+            self.sl_inactive_opacity.set(d.inactive_opacity);
+            self.sl_border.set(d.border_size);
         }
         self.osd.set(cx.osd_value);
         for (i, s) in self.power.iter_mut().enumerate() {
@@ -1075,6 +1101,11 @@ impl Island {
                 &mut self.sl_vol,
                 &mut self.sl_gaps,
                 &mut self.sl_rounding,
+                &mut self.sl_mic,
+                &mut self.sl_cursor,
+                &mut self.sl_active_opacity,
+                &mut self.sl_inactive_opacity,
+                &mut self.sl_border,
                 &mut self.osd,
             ] {
                 let t = s.to;
@@ -1235,6 +1266,11 @@ impl Island {
         self.sl_vol.step(dt);
         self.sl_gaps.step(dt);
         self.sl_rounding.step(dt);
+        self.sl_mic.step(dt);
+        self.sl_cursor.step(dt);
+        self.sl_active_opacity.step(dt);
+        self.sl_inactive_opacity.step(dt);
+        self.sl_border.step(dt);
         self.osd.step(dt);
         self.notif_scroll_a.step(dt);
         self.dash_scroll_a.step(dt);
@@ -4163,9 +4199,85 @@ impl Island {
         let top = iy + 88.0;
         let view_h = (ih - 88.0 - 20.0).max(0.0);
 
-        // in-Settings device picker subpage (audio output / input)
+        // in-Settings picker subpages (audio output/input devices, cursor theme)
         if let Some(page) = view.page {
             use crate::dash::SetPage;
+            if page == SetPage::CursorTheme {
+                let themes = &cx.dash.cursor_themes;
+                let n = themes.len();
+                if n == 0 {
+                    text_centered(
+                        pm,
+                        &cx.fonts.regular,
+                        13.0,
+                        px + pw / 2.0,
+                        top + view_h / 2.0,
+                        th.c[8],
+                        a,
+                        "No cursor themes found",
+                    );
+                } else {
+                    let content = n as f32 * 48.0 + (n.saturating_sub(1) as f32) * 8.0;
+                    let max_scroll = (content - view_h).max(0.0);
+                    let shown = if interactive {
+                        self.dash_scroll = self.dash_scroll.clamp(0.0, max_scroll);
+                        self.dash_scroll_a.set(self.dash_scroll);
+                        self.settings_scroll_shown =
+                            self.dash_scroll_a.value().clamp(0.0, max_scroll);
+                        self.settings_scroll_shown
+                    } else {
+                        scroll_in.clamp(0.0, max_scroll)
+                    };
+                    let mut y = top - shown;
+                    for (i, theme) in themes.iter().enumerate() {
+                        let h = 48.0;
+                        if y + h > top - 4.0 && y < top + view_h {
+                            let hy = y.max(top);
+                            let hb = (y + h).min(top + view_h);
+                            let sel = *theme == cx.dash.cursor_theme;
+                            let hov = cx.hover == Some(Act::SetCursorTheme(i as u16));
+                            let bg = if sel {
+                                rgba(accent, 0.17 * a)
+                            } else if hov {
+                                rgba([255, 255, 255], 0.09 * a)
+                            } else {
+                                rgba([255, 255, 255], 0.05 * a)
+                            };
+                            fill_rrect(pm, px, y, pw, h, 12.0, bg);
+                            let room = if sel { pw - 32.0 - 36.0 } else { pw - 32.0 };
+                            let label = elide(&cx.fonts.regular, 13.0, theme, room.max(20.0));
+                            draw_text(
+                                pm,
+                                &cx.fonts.regular,
+                                13.0,
+                                px + 16.0,
+                                y + 28.0,
+                                th.c[15],
+                                a,
+                                &label,
+                            );
+                            if sel {
+                                let kx = px + pw - 24.0;
+                                let ky = y + 24.0;
+                                fill_circle(pm, kx, ky, 9.0, rgba(accent, a));
+                                line(pm, kx - 3.5, ky, kx - 1.0, ky + 2.5, 1.8, rgba(th.c[0], a));
+                                line(pm, kx - 1.0, ky + 2.5, kx + 4.0, ky - 3.0, 1.8, rgba(th.c[0], a));
+                            }
+                            if hb > hy {
+                                hits.push(Hit {
+                                    x: px,
+                                    y: hy,
+                                    w: pw,
+                                    h: hb - hy,
+                                    act: Act::SetCursorTheme(i as u16),
+                                });
+                            }
+                        }
+                        y += h + 8.0;
+                    }
+                }
+                return;
+            }
             let (kind, devices, current) = match page {
                 SetPage::AudioOut => (
                     0u8,
@@ -4177,6 +4289,7 @@ impl Island {
                     &cx.dash.audio.sources,
                     &cx.dash.audio.default_source,
                 ),
+                SetPage::CursorTheme => unreachable!(),
             };
             let n = devices.len();
             if n == 0 {
@@ -4501,12 +4614,19 @@ impl Island {
                         }
                     }
                     crate::config::RowKind::Slider => {
-                        let (kind, px_max) = match row.id {
-                            crate::config::S_BRIGHT => (0u8, 0.0),
-                            crate::config::S_VOLUME => (1u8, 0.0),
-                            crate::config::S_GAPS => (2u8, crate::hypr::GAPS_MAX),
-                            crate::config::S_ROUNDING => (3u8, crate::hypr::ROUNDING_MAX),
-                            _ => (1u8, 0.0),
+                        let (kind, dmin, dmax, unit) = match row.id {
+                            crate::config::S_BRIGHT => (0u8, 0.0, 100.0, "%"),
+                            crate::config::S_VOLUME => (1u8, 0.0, 100.0, "%"),
+                            crate::config::S_GAPS => (2u8, 0.0, crate::hypr::GAPS_MAX, " px"),
+                            crate::config::S_ROUNDING => {
+                                (3u8, 0.0, crate::hypr::ROUNDING_MAX, " px")
+                            }
+                            crate::config::S_MIC_VOLUME => (4u8, 0.0, 100.0, "%"),
+                            crate::config::S_CURSOR => (5u8, crate::sys::CURSOR_MIN, crate::sys::CURSOR_MAX, " px"),
+                            crate::config::S_ACTIVE_OPACITY => (6u8, 50.0, 100.0, "%"),
+                            crate::config::S_INACTIVE_OPACITY => (7u8, 20.0, 100.0, "%"),
+                            crate::config::S_BORDER => (8u8, 0.0, crate::hypr::BORDER_MAX, " px"),
+                            _ => (1u8, 0.0, 100.0, "%"),
                         };
                         let hov = cx.hover == Some(Act::Slider(kind));
                         let bg = if hov { 0.09 } else { 0.05 };
@@ -4515,7 +4635,12 @@ impl Island {
                             0 => self.sl_bright.value(),
                             1 => self.sl_vol.value(),
                             2 => self.sl_gaps.value(),
-                            _ => self.sl_rounding.value(),
+                            3 => self.sl_rounding.value(),
+                            4 => self.sl_mic.value(),
+                            5 => self.sl_cursor.value(),
+                            6 => self.sl_active_opacity.value(),
+                            7 => self.sl_inactive_opacity.value(),
+                            _ => self.sl_border.value(),
                         };
                         let level = level.clamp(0.0, 1.0);
                         draw_text(
@@ -4528,12 +4653,16 @@ impl Island {
                             a,
                             row.label,
                         );
-                        let val = if kind == 1 && cx.muted {
+                        let muted_here = (kind == 1 && cx.muted)
+                            || (kind == 4 && cx.dash.audio.mic_muted);
+                        let val = if muted_here {
                             "Muted".to_string()
-                        } else if kind >= 2 {
-                            format!("{} px", (level * px_max).round() as i32)
                         } else {
-                            format!("{}%", (level * 100.0).round() as i32)
+                            format!(
+                                "{}{}",
+                                (dmin + level * (dmax - dmin)).round() as i32,
+                                unit
+                            )
                         };
                         let vw = text_width(&cx.fonts.bold, 12.0, &val);
                         Self::bold(pm, cx, 12.0, px + pw - 16.0 - vw, y + 20.0, th.c[15], a, &val);
@@ -4552,11 +4681,7 @@ impl Island {
                         );
                         if level > 0.0 {
                             let fill = (tw * level).max(bar_h);
-                            let fill_col = if kind == 1 && cx.muted {
-                                th.c[8]
-                            } else {
-                                th.c[2]
-                            };
+                            let fill_col = if muted_here { th.c[8] } else { th.c[2] };
                             fill_rrect(
                                 pm,
                                 tx,
@@ -4626,6 +4751,7 @@ impl Island {
                             }
                             crate::config::A_AUDIO_OUT => cx.dash.audio.default_sink_desc(),
                             crate::config::A_AUDIO_IN => cx.dash.audio.default_source_desc(),
+                            crate::config::A_CURSOR_THEME => cx.dash.cursor_theme.clone(),
                             crate::config::A_CLEAR_NOTIF => {
                                 if cx.notifs.is_empty() {
                                     String::new()
@@ -4702,6 +4828,7 @@ impl Island {
                                 ),
                                 None => "No battery".to_string(),
                             },
+                            crate::config::I_NETWORK => cx.dash.net_summary.clone(),
                             _ => String::new(),
                         };
                         if !val.is_empty() {
@@ -4767,6 +4894,10 @@ fn settings_view_text(view: SettingsView) -> (&'static str, &'static str) {
             SetPage::AudioIn => (
                 "Input device",
                 "Choose the default microphone or capture source.",
+            ),
+            SetPage::CursorTheme => (
+                "Cursor theme",
+                "Choose the pointer theme for the desktop.",
             ),
         }
     } else {
@@ -6719,6 +6850,7 @@ mod tests {
         assert!(below.red() < 10, "rail should not touch the panel bottom: {below:?}");
         assert!(left.red() < 10, "rail should stay inset from the panel left: {left:?}");
     }
+
 
 
 }

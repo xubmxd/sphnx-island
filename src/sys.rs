@@ -134,6 +134,100 @@ pub fn set_gtk_dark(dark: bool) {
     ));
 }
 
+/// Cursor size slider range in pixels.
+pub const CURSOR_MIN: f32 = 16.0;
+pub const CURSOR_MAX: f32 = 48.0;
+
+pub fn read_cursor_theme() -> String {
+    let out = Command::new("gsettings")
+        .args(["get", "org.gnome.desktop.interface", "cursor-theme"])
+        .stdin(Stdio::null())
+        .stderr(Stdio::null())
+        .output()
+        .ok();
+    out.map(|o| {
+        String::from_utf8_lossy(&o.stdout)
+            .trim()
+            .trim_matches('\'')
+            .trim_matches('"')
+            .to_string()
+    })
+    .filter(|s| !s.is_empty())
+    .unwrap_or_else(|| "default".to_string())
+}
+
+pub fn read_cursor_size() -> Option<f32> {
+    let out = Command::new("gsettings")
+        .args(["get", "org.gnome.desktop.interface", "cursor-size"])
+        .stdin(Stdio::null())
+        .stderr(Stdio::null())
+        .output()
+        .ok()?;
+    String::from_utf8_lossy(&out.stdout)
+        .trim()
+        .parse::<f32>()
+        .ok()
+        .map(|v| v.clamp(CURSOR_MIN, CURSOR_MAX))
+}
+
+fn cursor_theme_arg(theme: &str) -> String {
+    let theme = theme.replace('\'', "");
+    if theme.is_empty() {
+        "default".to_string()
+    } else {
+        theme
+    }
+}
+
+/// Cursor themes installed in user or system icon directories (those with a `cursors/` folder).
+pub fn list_cursor_themes() -> Vec<String> {
+    let home = std::env::var("HOME").unwrap_or_default();
+    let dirs = [
+        format!("{home}/.icons"),
+        format!("{home}/.local/share/icons"),
+        "/usr/share/icons".to_string(),
+        "/usr/local/share/icons".to_string(),
+    ];
+    let mut out = Vec::new();
+    for dir in dirs {
+        let Ok(rd) = std::fs::read_dir(dir) else {
+            continue;
+        };
+        for e in rd.flatten() {
+            let p = e.path();
+            if !p.is_dir() || !p.join("cursors").is_dir() {
+                continue;
+            }
+            let Some(name) = e.file_name().into_string().ok() else {
+                continue;
+            };
+            if !name.starts_with('.') && !out.contains(&name) {
+                out.push(name);
+            }
+        }
+    }
+    out.sort_by(|a, b| a.to_lowercase().cmp(&b.to_lowercase()));
+    out
+}
+
+pub fn set_cursor_size(px: i32, theme: &str) {
+    let px = px.clamp(CURSOR_MIN as i32, CURSOR_MAX as i32);
+    run_detached(&format!(
+        "gsettings set org.gnome.desktop.interface cursor-size {px}"
+    ));
+    let theme = cursor_theme_arg(theme);
+    run_detached(&format!("hyprctl setcursor '{theme}' {px}"));
+}
+
+pub fn set_cursor_theme(theme: &str, px: i32) {
+    let px = px.clamp(CURSOR_MIN as i32, CURSOR_MAX as i32);
+    let theme = cursor_theme_arg(theme);
+    run_detached(&format!(
+        "gsettings set org.gnome.desktop.interface cursor-theme '{theme}'"
+    ));
+    run_detached(&format!("hyprctl setcursor '{theme}' {px}"));
+}
+
 /// Return freed heap pages to the OS (glibc). Cheap; used after big transient buffers.
 pub fn malloc_trim() {
     unsafe {

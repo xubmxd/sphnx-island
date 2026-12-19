@@ -8,6 +8,11 @@ use std::process::{Command, Stdio};
 /// Slider ranges for the runtime Hyprland controls exposed in Settings.
 pub const GAPS_MAX: f32 = 40.0;
 pub const ROUNDING_MAX: f32 = 24.0;
+pub const BORDER_MAX: f32 = 8.0;
+pub const ACTIVE_OPACITY_MIN: f32 = 0.5;
+pub const ACTIVE_OPACITY_MAX: f32 = 1.0;
+pub const INACTIVE_OPACITY_MIN: f32 = 0.2;
+pub const INACTIVE_OPACITY_MAX: f32 = 1.0;
 
 pub struct Hypr {
     pub ids: Vec<i32>,
@@ -46,9 +51,22 @@ fn parse_option(text: &str) -> Option<i32> {
     None
 }
 
+fn parse_float_option(text: &str) -> Option<f32> {
+    for line in text.lines() {
+        if let Some(v) = line.trim().strip_prefix("float:") {
+            return v.trim().parse().ok();
+        }
+    }
+    None
+}
+
 /// Raw `getoption` as an integer/bool value (bool is 0/1).
 pub fn get_option(key: &str) -> Option<i32> {
     parse_option(&request(&format!("getoption {key}"))?)
+}
+
+pub fn get_float_option(key: &str) -> Option<f32> {
+    parse_float_option(&request(&format!("getoption {key}"))?)
 }
 
 pub fn get_gaps() -> Option<f32> {
@@ -61,6 +79,18 @@ pub fn get_rounding() -> Option<f32> {
 
 pub fn get_bool(key: &str) -> Option<bool> {
     get_option(key).map(|v| v != 0)
+}
+
+pub fn get_border_size() -> Option<f32> {
+    get_option("general:border_size").map(|v| v as f32)
+}
+
+pub fn get_active_opacity() -> Option<f32> {
+    get_float_option("decoration:active_opacity")
+}
+
+pub fn get_inactive_opacity() -> Option<f32> {
+    get_float_option("decoration:inactive_opacity")
 }
 
 fn run(prog: &'static str, args: Vec<String>) {
@@ -89,6 +119,25 @@ pub fn set_gaps(px: i32) {
 pub fn set_rounding(px: i32) {
     let px = px.clamp(0, ROUNDING_MAX as i32);
     eval_lua(format!("hl.config({{ decoration = {{ rounding = {px} }} }})"));
+}
+
+pub fn set_border_size(px: i32) {
+    let px = px.clamp(0, BORDER_MAX as i32);
+    eval_lua(format!("hl.config({{ general = {{ border_size = {px} }} }})"));
+}
+
+pub fn set_active_opacity(value: f32) {
+    let value = value.clamp(ACTIVE_OPACITY_MIN, ACTIVE_OPACITY_MAX);
+    eval_lua(format!(
+        "hl.config({{ decoration = {{ active_opacity = {value:.2} }} }})"
+    ));
+}
+
+pub fn set_inactive_opacity(value: f32) {
+    let value = value.clamp(INACTIVE_OPACITY_MIN, INACTIVE_OPACITY_MAX);
+    eval_lua(format!(
+        "hl.config({{ decoration = {{ inactive_opacity = {value:.2} }} }})"
+    ));
 }
 
 pub fn set_animations(on: bool) {
@@ -188,7 +237,7 @@ impl Hypr {
 
 #[cfg(test)]
 mod tests {
-    use super::parse_option;
+    use super::{parse_float_option, parse_option};
 
     #[test]
     fn parses_hyprland_getoption_outputs() {
@@ -197,5 +246,6 @@ mod tests {
         assert_eq!(parse_option("bool: false\nset: true"), Some(0));
         assert_eq!(parse_option("css gap data: 3 3 3 3\nset: true"), Some(3));
         assert_eq!(parse_option("unknown"), None);
+        assert_eq!(parse_float_option("float: 0.500000\nset: true"), Some(0.5));
     }
 }

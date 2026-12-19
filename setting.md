@@ -86,6 +86,7 @@ Config fields: `dnd: bool` (default `false`), `notification_popups: bool` (defau
 | Bluetooth | Toggle | `T_BT` | `bluetoothctl power on/off` |
 | Bluetooth devices | Action | `A_BT` | Opens Dashboard Bluetooth view; back returns to Settings Network |
 | Airplane mode | Toggle | `T_AIRPLANE` | Turns both radios off together, or both on if both are already off |
+| Connection | Info | `I_NETWORK` | Active wired/wireless connection summary from `nmcli device` |
 
 `T_AIRPLANE` is derived state: `!wifi_enabled && !bt_powered`. The toggle knob is animated through
 the same shared 150 ms OutCubic micro-interaction tweeper as the other system switches.
@@ -98,6 +99,7 @@ the same shared 150 ms OutCubic micro-interaction tweeper as the other system sw
 | Mute audio | Toggle | `T_MUTE` | `wpctl set-mute @DEFAULT_AUDIO_SINK@ toggle` |
 | Output device | Action | `A_AUDIO_OUT` | Opens in-Settings device list (default sink) |
 | Input device | Action | `A_AUDIO_IN` | Opens in-Settings device list (default source) |
+| Microphone volume | Slider | `S_MIC_VOLUME` | `wpctl set-volume @DEFAULT_AUDIO_SOURCE@` |
 | Mute microphone | Toggle | `T_MIC_MUTE` | `wpctl set-mute @DEFAULT_AUDIO_SOURCE@ toggle` |
 | Brightness | Slider | `S_BRIGHT` | Existing brightnessctl / sysfs path |
 
@@ -147,6 +149,11 @@ not written to disk and reset on logout/reload.
 | Blur | Toggle | `T_BLUR` | `decoration:blur:enabled` |
 | Window gaps | Slider | `S_GAPS` | `general:gaps_out`, 0–40 px |
 | Corner rounding | Slider | `S_ROUNDING` | `decoration:rounding`, 0–24 px |
+| Border size | Slider | `S_BORDER` | `general:border_size`, 0–8 px |
+| Active opacity | Slider | `S_ACTIVE_OPACITY` | `decoration:active_opacity`, 50–100% |
+| Inactive opacity | Slider | `S_INACTIVE_OPACITY` | `decoration:inactive_opacity`, 20–100% |
+| Cursor size | Slider | `S_CURSOR` | 16–48 px via gsettings + `hyprctl setcursor` |
+| Cursor theme | Action | `A_CURSOR_THEME` | Opens in-Settings theme list; applies gsettings + `hyprctl setcursor` |
 | Reload Hyprland config | Action | `A_HYPR_RELOAD` | `hyprctl reload` |
 
 Read via `hyprctl getoption` over the Hyprland socket (handles `int:`, `bool:`, and 0.57's
@@ -246,8 +253,9 @@ pub struct Dash {
 Implemented: Notifications page (DND, popup toggle, clear history), Network airplane mode +
 disconnect Wi-Fi, Sound & Display audio device subpage + microphone mute, GTK dark style toggle,
 Folders quick-open actions, Desktop runtime Hyprland controls, Power battery info + suspend /
-restart / power off, the `audio.rs` PipeWire worker/polling backend, and compacted sidebar for
-11 categories.
+restart / power off, microphone volume, active connection summary, cursor size, additional
+Hyprland border/opacity controls, the `audio.rs` PipeWire worker/polling backend, the smooth
+content-pane transition, and the floating rounded notch sidebar rail.
 
 ## Navigation transition
 
