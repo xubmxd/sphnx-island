@@ -135,6 +135,7 @@ pub enum Act {
     OpenDashboard,
     DashClose,
     DashBack,
+    SettingsPageBack,
     DashSettings,
     SetCat(u8),
     SetToggle(u8),
@@ -4202,6 +4203,15 @@ impl Island {
             }
         }
         self.draw_settings_header(pm, cx, px0, iy, pw, in_a, cur, in_dx);
+        if cur.page.is_some() {
+            hits.push(Hit {
+                x: px0 - 2.0,
+                y: iy + 15.0,
+                w: 36.0,
+                h: 36.0,
+                act: Act::SettingsPageBack,
+            });
+        }
     }
 
     /// Draw the rows (or audio device list) of one Settings view. `interactive` updates the
@@ -5081,11 +5091,26 @@ impl Island {
         let th = cx.theme;
         let px = px0 + dx;
         let (title, desc) = settings_view_text(view);
-        Self::bold(pm, cx, 20.0, px, iy + 34.0, th.c[15], a, title);
-        draw_text(pm, &cx.fonts.regular, 12.0, px, iy + 58.0, th.c[8], a, desc);
+        let has_back = view.page.is_some();
+        let text_x = if has_back { px + 34.0 } else { px };
+        if has_back {
+            let bx = px + 15.0;
+            let by = iy + 32.0;
+            let hov = cx.hover == Some(Act::SettingsPageBack);
+            fill_circle(
+                pm,
+                bx,
+                by,
+                15.0,
+                rgba([255, 255, 255], if hov { 0.16 } else { 0.09 } * a),
+            );
+            chevron(pm, bx, by, 4.5, true, rgba(th.c[15], a));
+        }
+        Self::bold(pm, cx, 20.0, text_x, iy + 34.0, th.c[15], a, title);
+        draw_text(pm, &cx.fonts.regular, 12.0, text_x, iy + 58.0, th.c[8], a, desc);
         line(
             pm,
-            px,
+            text_x,
             iy + 76.0,
             px + pw,
             iy + 76.0,
@@ -7075,6 +7100,29 @@ mod tests {
         assert!(left.red() < 10, "rail should stay inset from the panel left: {left:?}");
     }
 
+
+
+    #[test]
+    fn settings_subpages_have_an_in_header_back_button() {
+        let _g = crate::gfx::lock_render();
+        let mut fx = Fx::new(crate::appearance::Appearance::Classic);
+        fx.dash.set_cat = 9;
+        fx.dash.set_page = Some(crate::dash::SetPage::CursorTheme);
+        let mut isl = Island::new();
+        let mut pm = Pixmap::new(SURF_W, SURF_H).unwrap();
+        isl.set_state(St::Settings, &fx.now);
+        let cx = fx.ctx();
+        let mut hits = Vec::new();
+        for _ in 0..35 {
+            isl.retarget(&cx);
+            isl.step(1.0 / 60.0);
+            hits = isl.render(&mut pm, &cx);
+        }
+        assert!(
+            hits.iter().any(|h| h.act == Act::SettingsPageBack),
+            "a Settings subpage must expose a header back control"
+        );
+    }
 
 
 }

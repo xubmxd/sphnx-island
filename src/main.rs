@@ -3095,6 +3095,15 @@ impl App {
                     }
                 }
             }
+            Some(Act::SettingsPageBack) => {
+                if self.island.state == St::Settings && self.dash.set_page.is_some() {
+                    self.dash.set_page = None;
+                    self.dash.set_armed = None;
+                    self.island.snap_dash_scroll();
+                    self.island.pulse();
+                    self.redraw();
+                }
+            }
             Some(Act::DashSettings) => self.go(St::Settings),
             Some(Act::SetCat(i)) => {
                 self.dash.set_cat = i as usize;

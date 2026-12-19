@@ -561,8 +561,9 @@ grouped into `ISLAND` (Islands, Notifications, Appearance, Time, System Tray, Ag
 selected category's rows (sidebar rows are 32 px / 33 px step so all 11 fit above the footer).
 `setting.md` documents the full control-center design. `Dash::set_cat` holds the selected
 category; `Act::SetCat(i)` switches it with the dashboard `pulse` fade. Back / Esc first cancels
-a text edit, then closes an in-Settings audio device subpage (`Dash::set_page`), then returns to
-the dashboard. The window uses the normal 400 ms OutQuint morph and content cross-fade. Rows
+a text edit, then closes an in-Settings picker subpage (`Dash::set_page`), then returns to the
+dashboard. Every picker subpage also draws its own circular back button in the content header
+(`Act::SettingsPageBack`) so the way back to the parent category is explicit. The window uses the normal 400 ms OutQuint morph and content cross-fade. Rows
 carry an optional hint line; `RowKind::Slider` rows drag the shared brightness/volume/gaps/
 rounding state (same `Act::Slider` drag path as the dashboard cards, kinds 0..3), `RowKind::Info`
 rows are read-only status (battery), and `RowKind::Action` rows navigate or run a session action.
