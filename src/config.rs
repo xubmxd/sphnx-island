@@ -36,6 +36,10 @@ pub struct Config {
     /// which islands take part in the swipe / nextIsland rotation (the clock is always there)
     pub islands: Islands,
     pub clock_24h: bool,
+    /// include seconds in the shell clocks
+    pub clock_seconds: bool,
+    /// expand the compact music pill when hovered
+    pub music_hover_expand: bool,
     /// visual appearance preset (Classic, Notch, or Curved Notch)
     pub appearance: Appearance,
     /// use pywal's palette from ~/.cache/wal/colors.json; off = Tide fallback colours
@@ -64,6 +68,8 @@ impl Default for Config {
         Config {
             islands: Islands::default(),
             clock_24h: false,
+            clock_seconds: false,
+            music_hover_expand: true,
             appearance: Appearance::Classic,
             pywal: true,
             tray_enabled: true,
@@ -177,10 +183,14 @@ pub const T_AGENT_FULL: u8 = 9;
 pub const T_VISUAL: u8 = 10;
 pub const T_DND: u8 = 11;
 pub const T_POPUPS: u8 = 12;
-pub const TOGGLES: usize = 13;
+pub const T_SECONDS: u8 = 13;
+pub const T_MUSIC_HOVER: u8 = 14;
+pub const TOGGLES: usize = 15;
 pub const X_WALLPAPER: u8 = 20;
 pub const X_GIF: u8 = 21;
 pub const X_AGENT_CMD: u8 = 22;
+pub const X_THEME_INSTALL: u8 = 23;
+pub const X_TRAY_HIDDEN: u8 = 24;
 pub const C_APPEARANCE: u8 = 0;
 /// Live system toggles (not persisted in config.json).
 pub const T_WIFI: u8 = 100;
@@ -191,6 +201,8 @@ pub const T_MIC_MUTE: u8 = 104;
 pub const T_GTK: u8 = 105;
 pub const T_ANIM: u8 = 106;
 pub const T_BLUR: u8 = 107;
+pub const T_NATURAL_SCROLL: u8 = 108;
+pub const T_TAP_CLICK: u8 = 109;
 /// Live system sliders.
 pub const S_VOLUME: u8 = 110;
 pub const S_BRIGHT: u8 = 111;
@@ -201,6 +213,9 @@ pub const S_CURSOR: u8 = 115;
 pub const S_ACTIVE_OPACITY: u8 = 116;
 pub const S_INACTIVE_OPACITY: u8 = 117;
 pub const S_BORDER: u8 = 118;
+pub const S_POINTER_SENS: u8 = 119;
+pub const S_REPEAT_RATE: u8 = 120;
+pub const S_REPEAT_DELAY: u8 = 121;
 /// Action rows.
 pub const A_WIFI: u8 = 120;
 pub const A_BT: u8 = 121;
@@ -217,6 +232,9 @@ pub const A_AUDIO_OUT: u8 = 131;
 pub const A_AUDIO_IN: u8 = 132;
 pub const A_HYPR_RELOAD: u8 = 133;
 pub const A_CURSOR_THEME: u8 = 134;
+pub const A_ICON_THEME: u8 = 135;
+pub const A_GTK_THEME: u8 = 136;
+pub const A_DEFAULT_BROWSER: u8 = 137;
 /// Read-only info rows.
 pub const I_BATTERY: u8 = 140;
 pub const I_NETWORK: u8 = 141;
@@ -279,6 +297,12 @@ pub const CATEGORIES: [Category; 11] = [
             rh(RowKind::Toggle, "Visualizer", T_VISUAL, "Live spectrum pill while audio plays"),
             rh(RowKind::Toggle, "Lyrics", T_LYRICS, "Synced lyrics pill from lyricsmpris"),
             rh(RowKind::Toggle, "Timer", T_TIMER, "Countdown timer island"),
+            rh(
+                RowKind::Toggle,
+                "Hover expands music",
+                T_MUSIC_HOVER,
+                "Open the player when hovering the compact pill",
+            ),
         ],
     },
     Category {
@@ -317,12 +341,6 @@ pub const CATEGORIES: [Category; 11] = [
         rows: &[
             rh(RowKind::Choice, "Appearance", C_APPEARANCE, "Classic, Notch or Curved Notch"),
             rh(RowKind::Toggle, "Pywal colors", T_PYWAL, "Follow the pywal wallpaper palette"),
-            rh(
-                RowKind::Toggle,
-                "GTK dark style",
-                T_GTK,
-                "Dark color scheme for GTK applications",
-            ),
         ],
     },
     Category {
@@ -330,24 +348,36 @@ pub const CATEGORIES: [Category; 11] = [
         group: "ISLAND",
         icon: CatIcon::Time,
         desc: "Clock format used by every island.",
-        rows: &[rh(
-            RowKind::Toggle,
-            "24-hour clock",
-            T_24H,
-            "Use 24-hour time on every clock",
-        )],
+        rows: &[
+            rh(
+                RowKind::Toggle,
+                "24-hour clock",
+                T_24H,
+                "Use 24-hour time on every clock",
+            ),
+            rh(
+                RowKind::Toggle,
+                "Show seconds",
+                T_SECONDS,
+                "Include seconds on every shell clock",
+            ),
+        ],
     },
     Category {
         name: "System Tray",
         group: "ISLAND",
         icon: CatIcon::Tray,
         desc: "Control the tray icons beside the island.",
-        rows: &[rh(
-            RowKind::Toggle,
-            "Show tray icons",
-            T_TRAY,
-            "StatusNotifier items beside the island",
-        )],
+        rows: &[
+            rh(
+                RowKind::Toggle,
+                "Show tray icons",
+                T_TRAY,
+                "StatusNotifier items beside the island",
+            ),
+            r(RowKind::Section, "HIDDEN", 0),
+            r(RowKind::Text, "Hidden tray app IDs", X_TRAY_HIDDEN),
+        ],
     },
     Category {
         name: "Agent",
@@ -499,6 +529,22 @@ pub const CATEGORIES: [Category; 11] = [
             r(RowKind::Slider, "Border size", S_BORDER),
             r(RowKind::Slider, "Active opacity", S_ACTIVE_OPACITY),
             r(RowKind::Slider, "Inactive opacity", S_INACTIVE_OPACITY),
+            r(RowKind::Section, "INPUT", 0),
+            r(RowKind::Slider, "Pointer sensitivity", S_POINTER_SENS),
+            rh(
+                RowKind::Toggle,
+                "Natural scrolling",
+                T_NATURAL_SCROLL,
+                "Invert touchpad scroll direction",
+            ),
+            rh(
+                RowKind::Toggle,
+                "Tap to click",
+                T_TAP_CLICK,
+                "Tap the touchpad to click",
+            ),
+            r(RowKind::Slider, "Keyboard repeat rate", S_REPEAT_RATE),
+            r(RowKind::Slider, "Keyboard repeat delay", S_REPEAT_DELAY),
             r(RowKind::Section, "CURSOR", 0),
             r(RowKind::Slider, "Cursor size", S_CURSOR),
             rh(
@@ -506,6 +552,33 @@ pub const CATEGORIES: [Category; 11] = [
                 "Cursor theme",
                 A_CURSOR_THEME,
                 "Choose the pointer theme for the desktop",
+            ),
+            r(RowKind::Section, "THEMES", 0),
+            rh(
+                RowKind::Action,
+                "Icon theme",
+                A_ICON_THEME,
+                "Application icons and file manager symbols",
+            ),
+            rh(
+                RowKind::Action,
+                "GTK theme",
+                A_GTK_THEME,
+                "Window and control theme for GTK applications",
+            ),
+            rh(
+                RowKind::Toggle,
+                "GTK dark style",
+                T_GTK,
+                "Dark color scheme for GTK applications",
+            ),
+            r(RowKind::Text, "Install theme (cursor / icon / GTK)", X_THEME_INSTALL),
+            r(RowKind::Section, "APPLICATIONS", 0),
+            rh(
+                RowKind::Action,
+                "Default browser",
+                A_DEFAULT_BROWSER,
+                "Application used to open web links",
             ),
             r(RowKind::Section, "ACTIONS", 0),
             rh(
@@ -575,6 +648,8 @@ pub fn toggle_value(c: &Config, id: u8) -> bool {
         T_AGENT_FULL => c.agent_full_access,
         T_DND => c.dnd,
         T_POPUPS => c.notification_popups,
+        T_SECONDS => c.clock_seconds,
+        T_MUSIC_HOVER => c.music_hover_expand,
         _ => false,
     }
 }
@@ -594,6 +669,8 @@ pub fn toggle_set(c: &mut Config, id: u8, v: bool) {
         T_AGENT_FULL => c.agent_full_access = v,
         T_DND => c.dnd = v,
         T_POPUPS => c.notification_popups = v,
+        T_SECONDS => c.clock_seconds = v,
+        T_MUSIC_HOVER => c.music_hover_expand = v,
         _ => {}
     }
 }
@@ -603,6 +680,7 @@ pub fn text_get(c: &Config, id: u8) -> String {
         X_WALLPAPER => c.wallpaper_dir.clone(),
         X_GIF => c.gif_dir.clone(),
         X_AGENT_CMD => c.agent_cmd.clone(),
+        X_TRAY_HIDDEN => c.tray_hidden.join(", "),
         _ => String::new(),
     }
 }
@@ -625,13 +703,20 @@ pub fn choice_cycle(c: &mut Config, id: u8) {
 
 pub fn text_set(c: &mut Config, id: u8, v: String) {
     let v = v.trim().to_string();
-    if v.is_empty() {
+    if v.is_empty() && id != X_TRAY_HIDDEN {
         return;
     }
     match id {
         X_WALLPAPER => c.wallpaper_dir = v,
         X_GIF => c.gif_dir = v,
         X_AGENT_CMD => c.agent_cmd = v,
+        X_TRAY_HIDDEN => {
+            c.tray_hidden = v
+                .split(',')
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty())
+                .collect();
+        }
         _ => {}
     }
 }
@@ -666,6 +751,7 @@ mod tests {
         assert!(c.agent_enabled && !c.agent_auto && !c.agent_full_access);
         assert!(c.agent_cmd.ends_with("--serve"));
         assert!(!c.dnd && c.notification_popups);
+        assert!(!c.clock_seconds && c.music_hover_expand);
         let c: Config = serde_json::from_str(r#"{"islands": {"lyrics": false}}"#).unwrap();
         assert!(!c.islands.lyrics && c.islands.music && c.islands.visualizer);
     }
@@ -722,8 +808,23 @@ mod tests {
         assert!(desktop.rows.iter().any(|r| r.id == S_BORDER));
         assert!(desktop.rows.iter().any(|r| r.id == S_CURSOR));
         assert!(desktop.rows.iter().any(|r| r.id == A_CURSOR_THEME));
+        assert!(desktop.rows.iter().any(|r| r.id == A_ICON_THEME));
+        assert!(desktop.rows.iter().any(|r| r.id == A_GTK_THEME));
+        assert!(desktop.rows.iter().any(|r| r.id == T_GTK));
+        assert!(desktop.rows.iter().any(|r| r.id == X_THEME_INSTALL));
+        assert!(desktop.rows.iter().any(|r| r.id == S_POINTER_SENS));
+        assert!(desktop.rows.iter().any(|r| r.id == T_NATURAL_SCROLL));
+        assert!(desktop.rows.iter().any(|r| r.id == S_REPEAT_RATE));
+        assert!(desktop.rows.iter().any(|r| r.id == A_DEFAULT_BROWSER));
+        let time = CATEGORIES.iter().find(|c| c.name == "Time").unwrap();
+        assert!(time.rows.iter().any(|r| r.id == T_SECONDS));
+        let islands = CATEGORIES.iter().find(|c| c.name == "Islands").unwrap();
+        assert!(islands.rows.iter().any(|r| r.id == T_MUSIC_HOVER));
+        let tray = CATEGORIES.iter().find(|c| c.name == "System Tray").unwrap();
+        assert!(tray.rows.iter().any(|r| r.id == X_TRAY_HIDDEN));
         let appearance = CATEGORIES.iter().find(|c| c.name == "Appearance").unwrap();
         assert!(!appearance.rows.iter().any(|r| r.id == S_CURSOR));
+        assert!(!appearance.rows.iter().any(|r| r.id == T_GTK));
         let sound = CATEGORIES.iter().find(|c| c.name == "Sound & Display").unwrap();
         assert!(sound.rows.iter().any(|r| r.id == S_VOLUME));
         assert!(sound.rows.iter().any(|r| r.id == S_BRIGHT));
@@ -739,6 +840,16 @@ mod tests {
         let notif = CATEGORIES.iter().find(|c| c.name == "Notifications").unwrap();
         assert!(notif.rows.iter().any(|r| r.id == T_DND));
         assert!(notif.rows.iter().any(|r| r.id == T_POPUPS));
+    }
+
+    #[test]
+    fn tray_hidden_ids_parse_and_can_be_cleared() {
+        let mut c = Config::default();
+        assert_eq!(text_get(&c, X_TRAY_HIDDEN), "nm-applet");
+        text_set(&mut c, X_TRAY_HIDDEN, "nm-applet, discord , ".into());
+        assert_eq!(c.tray_hidden, vec!["nm-applet", "discord"]);
+        text_set(&mut c, X_TRAY_HIDDEN, "  ".into());
+        assert!(c.tray_hidden.is_empty());
     }
 
     #[test]

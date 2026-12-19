@@ -142,7 +142,8 @@ pub enum Act {
     SetText(u8),
     SetAction(u8),
     SetAudioDevice(u8, u16),
-    SetCursorTheme(u16),
+    SetThemeChoice(u8, u16),
+    SetBrowser(u16),
     DashWifi,
     DashBt,
     WifiToggle,
@@ -293,8 +294,9 @@ pub struct Island {
     settings_scroll_shown: f32,
     settings_dir: f32,
     /// Animated 0..1 system toggle knobs: wifi, bluetooth, trusted device, airplane mode,
-    /// GTK dark style, microphone mute, Hyprland animations, Hyprland blur.
-    toggles: [Tween; 8],
+    /// GTK dark style, microphone mute, Hyprland animations, Hyprland blur, natural scrolling,
+    /// tap-to-click.
+    toggles: [Tween; 10],
     /// Settings-screen toggle knobs (one per `config::TOGGLES` row).
     knob_set: [Tween; crate::config::TOGGLES],
     /// System settings mute toggle knob.
@@ -309,6 +311,9 @@ pub struct Island {
     sl_active_opacity: Tween,
     sl_inactive_opacity: Tween,
     sl_border: Tween,
+    sl_sensitivity: Tween,
+    sl_repeat_rate: Tween,
+    sl_repeat_delay: Tween,
     osd: Tween,
     /// 0..1 selection per power item.
     power: [Tween; 4],
@@ -448,7 +453,7 @@ impl Island {
             settings_prev_scroll: 0.0,
             settings_scroll_shown: 0.0,
             settings_dir: 0.0,
-            toggles: [Tween::new(0.0, 0.15, out_cubic); 8],
+            toggles: [Tween::new(0.0, 0.15, out_cubic); 10],
             knob_set: [Tween::new(0.0, 0.15, out_cubic); crate::config::TOGGLES],
             knob_mute: Tween::new(0.0, 0.15, out_cubic),
             sl_bright: Tween::new(0.0, 0.15, out_cubic),
@@ -460,6 +465,9 @@ impl Island {
             sl_active_opacity: Tween::new(1.0, 0.15, out_cubic),
             sl_inactive_opacity: Tween::new(0.375, 0.15, out_cubic),
             sl_border: Tween::new(0.0, 0.15, out_cubic),
+            sl_sensitivity: Tween::new(0.5, 0.15, out_cubic),
+            sl_repeat_rate: Tween::new(0.214, 0.15, out_cubic),
+            sl_repeat_delay: Tween::new(0.667, 0.15, out_cubic),
             osd: Tween::new(0.0, 0.15, out_quad),
             power: [Tween::new(0.0, 0.2, out_quint); 4],
             notif_scroll_a: Tween::new(0.0, 0.2, out_quint),
@@ -680,6 +688,9 @@ impl Island {
             && self.sl_active_opacity.done()
             && self.sl_inactive_opacity.done()
             && self.sl_border.done()
+            && self.sl_sensitivity.done()
+            && self.sl_repeat_rate.done()
+            && self.sl_repeat_delay.done()
             && self.osd.done()
             && self.power.iter().all(|s| s.done())
             && self.notif_scroll_a.done()
@@ -1042,6 +1053,16 @@ impl Island {
         } else {
             0.0
         });
+        self.toggles[8].set(if d.hypr_natural_scroll.unwrap_or(false) {
+            1.0
+        } else {
+            0.0
+        });
+        self.toggles[9].set(if d.hypr_tap_click.unwrap_or(true) {
+            1.0
+        } else {
+            0.0
+        });
         for (i, s) in self.knob_set.iter_mut().enumerate() {
             s.set(if crate::config::toggle_value(cx.cfg, i as u8) {
                 1.0
@@ -1061,7 +1082,10 @@ impl Island {
                 5 => self.sl_cursor.jump(v),
                 6 => self.sl_active_opacity.jump(v),
                 7 => self.sl_inactive_opacity.jump(v),
-                _ => self.sl_border.jump(v),
+                8 => self.sl_border.jump(v),
+                9 => self.sl_sensitivity.jump(v),
+                10 => self.sl_repeat_rate.jump(v),
+                _ => self.sl_repeat_delay.jump(v),
             }
         } else {
             self.sl_bright.set(cx.bright.max(0.0));
@@ -1073,6 +1097,9 @@ impl Island {
             self.sl_active_opacity.set(d.active_opacity);
             self.sl_inactive_opacity.set(d.inactive_opacity);
             self.sl_border.set(d.border_size);
+            self.sl_sensitivity.set(d.sensitivity);
+            self.sl_repeat_rate.set(d.repeat_rate);
+            self.sl_repeat_delay.set(d.repeat_delay);
         }
         self.osd.set(cx.osd_value);
         for (i, s) in self.power.iter_mut().enumerate() {
@@ -1106,6 +1133,9 @@ impl Island {
                 &mut self.sl_active_opacity,
                 &mut self.sl_inactive_opacity,
                 &mut self.sl_border,
+                &mut self.sl_sensitivity,
+                &mut self.sl_repeat_rate,
+                &mut self.sl_repeat_delay,
                 &mut self.osd,
             ] {
                 let t = s.to;
@@ -1271,6 +1301,9 @@ impl Island {
         self.sl_active_opacity.step(dt);
         self.sl_inactive_opacity.step(dt);
         self.sl_border.step(dt);
+        self.sl_sensitivity.step(dt);
+        self.sl_repeat_rate.step(dt);
+        self.sl_repeat_delay.step(dt);
         self.osd.step(dt);
         self.notif_scroll_a.step(dt);
         self.dash_scroll_a.step(dt);
@@ -4202,8 +4235,115 @@ impl Island {
         // in-Settings picker subpages (audio output/input devices, cursor theme)
         if let Some(page) = view.page {
             use crate::dash::SetPage;
-            if page == SetPage::CursorTheme {
-                let themes = &cx.dash.cursor_themes;
+            if page == SetPage::DefaultBrowser {
+                let browsers = &cx.dash.browsers;
+                let n = browsers.len();
+                if n == 0 {
+                    text_centered(
+                        pm,
+                        &cx.fonts.regular,
+                        13.0,
+                        px + pw / 2.0,
+                        top + view_h / 2.0,
+                        th.c[8],
+                        a,
+                        "No web browsers found",
+                    );
+                } else {
+                    let content = n as f32 * 56.0 + (n.saturating_sub(1) as f32) * 8.0;
+                    let max_scroll = (content - view_h).max(0.0);
+                    let shown = if interactive {
+                        self.dash_scroll = self.dash_scroll.clamp(0.0, max_scroll);
+                        self.dash_scroll_a.set(self.dash_scroll);
+                        self.settings_scroll_shown =
+                            self.dash_scroll_a.value().clamp(0.0, max_scroll);
+                        self.settings_scroll_shown
+                    } else {
+                        scroll_in.clamp(0.0, max_scroll)
+                    };
+                    let mut y = top - shown;
+                    for (i, (name, id)) in browsers.iter().enumerate() {
+                        let h = 56.0;
+                        if y + h > top - 4.0 && y < top + view_h {
+                            let hy = y.max(top);
+                            let hb = (y + h).min(top + view_h);
+                            let sel = *id == cx.dash.default_browser;
+                            let hov = cx.hover == Some(Act::SetBrowser(i as u16));
+                            let bg = if sel {
+                                rgba(accent, 0.17 * a)
+                            } else if hov {
+                                rgba([255, 255, 255], 0.09 * a)
+                            } else {
+                                rgba([255, 255, 255], 0.05 * a)
+                            };
+                            fill_rrect(pm, px, y, pw, h, 12.0, bg);
+                            let room = if sel { pw - 32.0 - 36.0 } else { pw - 32.0 };
+                            let label = elide(&cx.fonts.regular, 13.0, name, room.max(20.0));
+                            draw_text(
+                                pm,
+                                &cx.fonts.regular,
+                                13.0,
+                                px + 16.0,
+                                y + 21.0,
+                                th.c[15],
+                                a,
+                                &label,
+                            );
+                            let sub = elide(&cx.fonts.regular, 11.0, id, room.max(20.0));
+                            draw_text(
+                                pm,
+                                &cx.fonts.regular,
+                                11.0,
+                                px + 16.0,
+                                y + 39.0,
+                                th.c[8],
+                                a * 0.95,
+                                &sub,
+                            );
+                            if sel {
+                                let kx = px + pw - 24.0;
+                                let ky = y + 28.0;
+                                fill_circle(pm, kx, ky, 9.0, rgba(accent, a));
+                                line(pm, kx - 3.5, ky, kx - 1.0, ky + 2.5, 1.8, rgba(th.c[0], a));
+                                line(pm, kx - 1.0, ky + 2.5, kx + 4.0, ky - 3.0, 1.8, rgba(th.c[0], a));
+                            }
+                            if hb > hy {
+                                hits.push(Hit {
+                                    x: px,
+                                    y: hy,
+                                    w: pw,
+                                    h: hb - hy,
+                                    act: Act::SetBrowser(i as u16),
+                                });
+                            }
+                        }
+                        y += h + 8.0;
+                    }
+                }
+                return;
+            }
+            let theme_page = match page {
+                SetPage::CursorTheme => Some((
+                    0u8,
+                    &cx.dash.cursor_themes,
+                    &cx.dash.cursor_theme,
+                    "No cursor themes found",
+                )),
+                SetPage::IconTheme => Some((
+                    1u8,
+                    &cx.dash.icon_themes,
+                    &cx.dash.icon_theme,
+                    "No icon themes found",
+                )),
+                SetPage::GtkTheme => Some((
+                    2u8,
+                    &cx.dash.gtk_themes,
+                    &cx.dash.gtk_theme,
+                    "No GTK themes found",
+                )),
+                _ => None,
+            };
+            if let Some((kind, themes, current, empty_msg)) = theme_page {
                 let n = themes.len();
                 if n == 0 {
                     text_centered(
@@ -4214,7 +4354,7 @@ impl Island {
                         top + view_h / 2.0,
                         th.c[8],
                         a,
-                        "No cursor themes found",
+                        empty_msg,
                     );
                 } else {
                     let content = n as f32 * 48.0 + (n.saturating_sub(1) as f32) * 8.0;
@@ -4234,8 +4374,8 @@ impl Island {
                         if y + h > top - 4.0 && y < top + view_h {
                             let hy = y.max(top);
                             let hb = (y + h).min(top + view_h);
-                            let sel = *theme == cx.dash.cursor_theme;
-                            let hov = cx.hover == Some(Act::SetCursorTheme(i as u16));
+                            let sel = *theme == *current;
+                            let hov = cx.hover == Some(Act::SetThemeChoice(kind, i as u16));
                             let bg = if sel {
                                 rgba(accent, 0.17 * a)
                             } else if hov {
@@ -4269,7 +4409,7 @@ impl Island {
                                     y: hy,
                                     w: pw,
                                     h: hb - hy,
-                                    act: Act::SetCursorTheme(i as u16),
+                                    act: Act::SetThemeChoice(kind, i as u16),
                                 });
                             }
                         }
@@ -4289,7 +4429,10 @@ impl Island {
                     &cx.dash.audio.sources,
                     &cx.dash.audio.default_source,
                 ),
-                SetPage::CursorTheme => unreachable!(),
+                SetPage::CursorTheme
+                | SetPage::IconTheme
+                | SetPage::GtkTheme
+                | SetPage::DefaultBrowser => unreachable!(),
             };
             let n = devices.len();
             if n == 0 {
@@ -4447,6 +4590,8 @@ impl Island {
                             crate::config::T_MIC_MUTE => self.toggles[5].value(),
                             crate::config::T_ANIM => self.toggles[6].value(),
                             crate::config::T_BLUR => self.toggles[7].value(),
+                            crate::config::T_NATURAL_SCROLL => self.toggles[8].value(),
+                            crate::config::T_TAP_CLICK => self.toggles[9].value(),
                             crate::config::T_MUTE => self.knob_mute.value(),
                             id => self
                                 .knob_set
@@ -4589,6 +4734,35 @@ impl Island {
                                 1.2,
                                 rgba(th.c[15], a * 0.8),
                             );
+                        } else if row.id == crate::config::X_THEME_INSTALL {
+                            let (text, col) = if cx.dash.theme_install_busy {
+                                ("Installing…".to_string(), th.c[4])
+                            } else if !cx.dash.theme_install_status.is_empty() {
+                                let col = if cx.dash.theme_install_status.starts_with("Failed") {
+                                    th.c[1]
+                                } else if cx.dash.theme_install_status.starts_with("Installed") {
+                                    th.c[2]
+                                } else {
+                                    th.c[8]
+                                };
+                                (cx.dash.theme_install_status.clone(), col)
+                            } else {
+                                (
+                                    "Path or URL to a theme archive (.zip / .tar.gz)".to_string(),
+                                    th.c[8],
+                                )
+                            };
+                            let shown = elide(&cx.fonts.regular, 12.0, &text, max_w);
+                            draw_text(
+                                pm,
+                                &cx.fonts.regular,
+                                12.0,
+                                tx,
+                                by + 14.0,
+                                col,
+                                a,
+                                &shown,
+                            );
                         } else {
                             let val = crate::config::text_get(cx.cfg, row.id);
                             let shown = elide_start(&cx.fonts.regular, 12.0, &val, max_w);
@@ -4626,6 +4800,24 @@ impl Island {
                             crate::config::S_ACTIVE_OPACITY => (6u8, 50.0, 100.0, "%"),
                             crate::config::S_INACTIVE_OPACITY => (7u8, 20.0, 100.0, "%"),
                             crate::config::S_BORDER => (8u8, 0.0, crate::hypr::BORDER_MAX, " px"),
+                            crate::config::S_POINTER_SENS => (
+                                9u8,
+                                crate::hypr::SENSITIVITY_MIN,
+                                crate::hypr::SENSITIVITY_MAX,
+                                "",
+                            ),
+                            crate::config::S_REPEAT_RATE => (
+                                10u8,
+                                crate::hypr::REPEAT_RATE_MIN,
+                                crate::hypr::REPEAT_RATE_MAX,
+                                " Hz",
+                            ),
+                            crate::config::S_REPEAT_DELAY => (
+                                11u8,
+                                crate::hypr::REPEAT_DELAY_MIN,
+                                crate::hypr::REPEAT_DELAY_MAX,
+                                " ms",
+                            ),
                             _ => (1u8, 0.0, 100.0, "%"),
                         };
                         let hov = cx.hover == Some(Act::Slider(kind));
@@ -4640,7 +4832,10 @@ impl Island {
                             5 => self.sl_cursor.value(),
                             6 => self.sl_active_opacity.value(),
                             7 => self.sl_inactive_opacity.value(),
-                            _ => self.sl_border.value(),
+                            8 => self.sl_border.value(),
+                            9 => self.sl_sensitivity.value(),
+                            10 => self.sl_repeat_rate.value(),
+                            _ => self.sl_repeat_delay.value(),
                         };
                         let level = level.clamp(0.0, 1.0);
                         draw_text(
@@ -4657,6 +4852,8 @@ impl Island {
                             || (kind == 4 && cx.dash.audio.mic_muted);
                         let val = if muted_here {
                             "Muted".to_string()
+                        } else if kind == 9 {
+                            format!("{:+.2}", dmin + level * (dmax - dmin))
                         } else {
                             format!(
                                 "{}{}",
@@ -4752,6 +4949,21 @@ impl Island {
                             crate::config::A_AUDIO_OUT => cx.dash.audio.default_sink_desc(),
                             crate::config::A_AUDIO_IN => cx.dash.audio.default_source_desc(),
                             crate::config::A_CURSOR_THEME => cx.dash.cursor_theme.clone(),
+                            crate::config::A_ICON_THEME => cx.dash.icon_theme.clone(),
+                            crate::config::A_GTK_THEME => cx.dash.gtk_theme.clone(),
+                            crate::config::A_DEFAULT_BROWSER => cx
+                                .dash
+                                .browsers
+                                .iter()
+                                .find(|(_, id)| *id == cx.dash.default_browser)
+                                .map(|(name, _)| name.clone())
+                                .unwrap_or_else(|| {
+                                    if cx.dash.default_browser.is_empty() {
+                                        "None".to_string()
+                                    } else {
+                                        cx.dash.default_browser.clone()
+                                    }
+                                }),
                             crate::config::A_CLEAR_NOTIF => {
                                 if cx.notifs.is_empty() {
                                     String::new()
@@ -4898,6 +5110,18 @@ fn settings_view_text(view: SettingsView) -> (&'static str, &'static str) {
             SetPage::CursorTheme => (
                 "Cursor theme",
                 "Choose the pointer theme for the desktop.",
+            ),
+            SetPage::IconTheme => (
+                "Icon theme",
+                "Choose the icon theme for applications.",
+            ),
+            SetPage::GtkTheme => (
+                "GTK theme",
+                "Choose the GTK theme for applications.",
+            ),
+            SetPage::DefaultBrowser => (
+                "Default browser",
+                "Choose the application used to open web links.",
             ),
         }
     } else {

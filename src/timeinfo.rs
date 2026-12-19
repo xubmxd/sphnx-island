@@ -7,6 +7,7 @@ pub struct Now {
     pub mday: u32, // 1..31
     pub hour: u32,
     pub min: u32,
+    pub sec: u32,
     pub wday: u32, // 0 = Sunday
 }
 
@@ -40,12 +41,14 @@ pub fn now() -> Now {
             mday: tm.tm_mday as u32,
             hour: tm.tm_hour as u32,
             min: tm.tm_min as u32,
+            sec: tm.tm_sec as u32,
             wday: tm.tm_wday as u32,
         }
     }
 }
 
 static CLOCK_24H: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+static CLOCK_SECONDS: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
 /// Live-applied from the settings (affects every clock the shell draws).
 pub fn set_24h(on: bool) {
@@ -56,34 +59,64 @@ pub fn is_24h() -> bool {
     CLOCK_24H.load(std::sync::atomic::Ordering::Relaxed)
 }
 
+pub fn set_seconds(on: bool) {
+    CLOCK_SECONDS.store(on, std::sync::atomic::Ordering::Relaxed);
+}
+
+pub fn show_seconds() -> bool {
+    CLOCK_SECONDS.load(std::sync::atomic::Ordering::Relaxed)
+}
+
 impl Now {
     /// Dashboard style: `9:41 pm` (12 h, lower case, no leading zero) or `21:41`.
     pub fn dash_time(&self) -> String {
         if is_24h() {
-            return format!("{:02}:{:02}", self.hour, self.min);
+            return if show_seconds() {
+                format!("{:02}:{:02}:{:02}", self.hour, self.min, self.sec)
+            } else {
+                format!("{:02}:{:02}", self.hour, self.min)
+            };
         }
         let h12 = match self.hour % 12 {
             0 => 12,
             h => h,
         };
-        format!(
-            "{}:{:02} {}",
-            h12,
-            self.min,
-            if self.hour >= 12 { "pm" } else { "am" }
-        )
+        if show_seconds() {
+            format!(
+                "{}:{:02}:{:02} {}",
+                h12,
+                self.min,
+                self.sec,
+                if self.hour >= 12 { "pm" } else { "am" }
+            )
+        } else {
+            format!(
+                "{}:{:02} {}",
+                h12,
+                self.min,
+                if self.hour >= 12 { "pm" } else { "am" }
+            )
+        }
     }
 
     pub fn time_string(&self) -> String {
         if is_24h() {
-            return format!("{:02}:{:02}", self.hour, self.min);
+            return if show_seconds() {
+                format!("{:02}:{:02}:{:02}", self.hour, self.min, self.sec)
+            } else {
+                format!("{:02}:{:02}", self.hour, self.min)
+            };
         }
         let h12 = match self.hour % 12 {
             0 => 12,
             h => h,
         };
         let ap = if self.hour >= 12 { "PM" } else { "AM" };
-        format!("{:02}:{:02} {}", h12, self.min, ap)
+        if show_seconds() {
+            format!("{:02}:{:02}:{:02} {}", h12, self.min, self.sec, ap)
+        } else {
+            format!("{:02}:{:02} {}", h12, self.min, ap)
+        }
     }
 
     pub fn date_string(&self) -> String {

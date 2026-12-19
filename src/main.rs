@@ -22,6 +22,7 @@ mod notes;
 mod notif;
 mod sys;
 mod theme;
+mod themes;
 mod thumb;
 mod timeinfo;
 mod timer;
@@ -35,6 +36,7 @@ mod wallpaper_ui;
 use agent::{AgentCmd, AgentEvent, AgentModel, AgentMsg, Decision};
 use apps::Launcher;
 use audio::AudioMsg;
+use themes::{ThemeMsg, ThemeType};
 use cal::CalModel;
 use dash::{DView, Dash, Flow, SetPage};
 use gifpicker::{GifMsg, GifPicker};
@@ -328,6 +330,7 @@ struct App {
     cfg_mtime: Option<std::time::SystemTime>,
     net_tx: smithay_client_toolkit::reexports::calloop::channel::Sender<NetMsg>,
     audio_tx: smithay_client_toolkit::reexports::calloop::channel::Sender<AudioMsg>,
+    theme_tx: smithay_client_toolkit::reexports::calloop::channel::Sender<ThemeMsg>,
     dpgen: u64,
     flow_gen: u64,
     slider_pending: Option<(u8, f32)>,
@@ -524,7 +527,13 @@ impl App {
                 self.dash.poll_n = 0;
                 self.dash.gtk_dark = sys::read_gtk_dark();
                 self.dash.cursor_theme = sys::read_cursor_theme();
+                self.dash.icon_theme = sys::read_icon_theme();
+                self.dash.gtk_theme = sys::read_gtk_theme();
+                self.dash.default_browser = sys::read_default_browser();
                 self.refresh_cursor_themes();
+                self.refresh_icon_themes();
+                self.refresh_gtk_themes();
+                self.refresh_browsers();
                 if let Some(size) = sys::read_cursor_size() {
                     self.dash.cursor_size = ((size - sys::CURSOR_MIN)
                         / (sys::CURSOR_MAX - sys::CURSOR_MIN))
@@ -690,6 +699,7 @@ impl App {
             }
         }
         timeinfo::set_24h(c.clock_24h);
+        timeinfo::set_seconds(c.clock_seconds);
         self.theme.set_pywal(c.pywal);
         self.island.set_enabled(
             c.islands.omni,
@@ -783,6 +793,33 @@ impl App {
         self.dash.cursor_themes = themes;
     }
 
+    fn refresh_icon_themes(&mut self) {
+        let current = self.dash.icon_theme.clone();
+        let mut themes = sys::list_icon_themes();
+        if !current.is_empty() && !themes.iter().any(|t| *t == current) {
+            themes.insert(0, current);
+        }
+        self.dash.icon_themes = themes;
+    }
+
+    fn refresh_gtk_themes(&mut self) {
+        let current = self.dash.gtk_theme.clone();
+        let mut themes = sys::list_gtk_themes();
+        if !current.is_empty() && !themes.iter().any(|t| *t == current) {
+            themes.insert(0, current);
+        }
+        self.dash.gtk_themes = themes;
+    }
+
+    fn refresh_browsers(&mut self) {
+        let current = self.dash.default_browser.clone();
+        let mut browsers = sys::list_web_browsers();
+        if !current.is_empty() && !browsers.iter().any(|(_, id)| *id == current) {
+            browsers.insert(0, (current.clone(), current));
+        }
+        self.dash.browsers = browsers;
+    }
+
     fn refresh_hypr_settings(&mut self) {
         if let Some(v) = hypr::get_gaps() {
             self.dash.gaps = (v / hypr::GAPS_MAX).clamp(0.0, 1.0);
@@ -803,8 +840,25 @@ impl App {
                 / (hypr::INACTIVE_OPACITY_MAX - hypr::INACTIVE_OPACITY_MIN))
                 .clamp(0.0, 1.0);
         }
+        if let Some(v) = hypr::get_sensitivity() {
+            self.dash.sensitivity = ((v - hypr::SENSITIVITY_MIN)
+                / (hypr::SENSITIVITY_MAX - hypr::SENSITIVITY_MIN))
+                .clamp(0.0, 1.0);
+        }
+        if let Some(v) = hypr::get_repeat_rate() {
+            self.dash.repeat_rate = ((v - hypr::REPEAT_RATE_MIN)
+                / (hypr::REPEAT_RATE_MAX - hypr::REPEAT_RATE_MIN))
+                .clamp(0.0, 1.0);
+        }
+        if let Some(v) = hypr::get_repeat_delay() {
+            self.dash.repeat_delay = ((v - hypr::REPEAT_DELAY_MIN)
+                / (hypr::REPEAT_DELAY_MAX - hypr::REPEAT_DELAY_MIN))
+                .clamp(0.0, 1.0);
+        }
         self.dash.hypr_anim = hypr::get_bool("animations:enabled");
         self.dash.hypr_blur = hypr::get_bool("decoration:blur:enabled");
+        self.dash.hypr_natural_scroll = hypr::get_bool("input:touchpad:natural_scroll");
+        self.dash.hypr_tap_click = hypr::get_bool("input:touchpad:tap-to-click");
     }
 
     fn poll_volume(&mut self) {
@@ -873,6 +927,9 @@ impl App {
             6 => self.dash.active_opacity = v,
             7 => self.dash.inactive_opacity = v,
             8 => self.dash.border_size = v,
+            9 => self.dash.sensitivity = v,
+            10 => self.dash.repeat_rate = v,
+            11 => self.dash.repeat_delay = v,
             _ => {}
         }
         self.slider_pending = Some((k, v));
@@ -920,6 +977,21 @@ impl App {
                     hypr::set_inactive_opacity(value);
                 }
                 8 => hypr::set_border_size((v * hypr::BORDER_MAX).round() as i32),
+                9 => {
+                    let value = hypr::SENSITIVITY_MIN
+                        + v * (hypr::SENSITIVITY_MAX - hypr::SENSITIVITY_MIN);
+                    hypr::set_sensitivity(value);
+                }
+                10 => {
+                    let hz = hypr::REPEAT_RATE_MIN
+                        + v * (hypr::REPEAT_RATE_MAX - hypr::REPEAT_RATE_MIN);
+                    hypr::set_repeat_rate(hz.round() as i32);
+                }
+                11 => {
+                    let ms = hypr::REPEAT_DELAY_MIN
+                        + v * (hypr::REPEAT_DELAY_MAX - hypr::REPEAT_DELAY_MIN);
+                    hypr::set_repeat_delay(ms.round() as i32);
+                }
                 _ => {}
             }
         }
@@ -945,6 +1017,49 @@ impl App {
             net::bt_cmd(tx, vec!["connect".into(), mac]);
         } else {
             net::bt_pair(tx, mac);
+        }
+    }
+
+    fn on_theme(&mut self, m: ThemeMsg) {
+        match m {
+            ThemeMsg::Done {
+                ok,
+                kind,
+                theme,
+                message,
+            } => {
+                self.dash.theme_install_busy = false;
+                if ok {
+                    match kind {
+                        ThemeType::Cursor => {
+                            self.dash.cursor_theme = theme.clone();
+                            self.refresh_cursor_themes();
+                            let px = (sys::CURSOR_MIN
+                                + self.dash.cursor_size
+                                    * (sys::CURSOR_MAX - sys::CURSOR_MIN))
+                                .round() as i32;
+                            sys::set_cursor_theme(&theme, px);
+                        }
+                        ThemeType::Icon => {
+                            self.dash.icon_theme = theme.clone();
+                            self.refresh_icon_themes();
+                            sys::set_icon_theme(&theme);
+                        }
+                        ThemeType::Gtk => {
+                            self.dash.gtk_theme = theme.clone();
+                            self.refresh_gtk_themes();
+                            sys::set_gtk_theme(&theme);
+                        }
+                    }
+                    self.dash.theme_install_status =
+                        format!("Installed {} theme {theme} and applied", kind.label());
+                } else {
+                    self.dash.theme_install_status = format!("Failed: {message}");
+                }
+                if self.island.state == St::Settings {
+                    self.redraw();
+                }
+            }
         }
     }
 
@@ -1753,14 +1868,25 @@ impl App {
                             self.apply_kb_focus();
                         }
                         Keysym::Return | Keysym::KP_Enter => {
-                            let mut c = config::get();
                             let v = std::mem::take(&mut self.dash.set_buf);
-                            config::text_set(&mut c, id, v);
-                            config::save(&c);
-                            self.cfg_mtime = config::mtime();
                             self.dash.set_edit = None;
-                            self.apply_config();
-                            self.apply_kb_focus();
+                            if id == config::X_THEME_INSTALL {
+                                let spec = v.trim().to_string();
+                                if !spec.is_empty() && !self.dash.theme_install_busy {
+                                    self.dash.theme_install_busy = true;
+                                    self.dash.theme_install_status = "Installing…".into();
+                                    themes::install_theme(self.theme_tx.clone(), spec);
+                                }
+                                self.apply_kb_focus();
+                                self.redraw();
+                            } else {
+                                let mut c = config::get();
+                                config::text_set(&mut c, id, v);
+                                config::save(&c);
+                                self.cfg_mtime = config::mtime();
+                                self.apply_config();
+                                self.apply_kb_focus();
+                            }
                         }
                         Keysym::BackSpace => {
                             self.dash.set_buf.pop();
@@ -1994,7 +2120,11 @@ impl App {
                 }
             }
             TimerEv::HoverExpand(g) => {
-                if g == self.hgen && self.hover && self.island.state == St::MusicCompact {
+                if g == self.hgen
+                    && self.hover
+                    && self.island.state == St::MusicCompact
+                    && config::get().music_hover_expand
+                {
                     self.go(St::MusicExpanded);
                     self.hover_expanded = true;
                 }
@@ -3020,6 +3150,16 @@ impl App {
                     self.dash.hypr_blur = Some(next);
                     hypr::set_blur(next);
                     self.redraw();
+                } else if id == config::T_NATURAL_SCROLL {
+                    let next = !self.dash.hypr_natural_scroll.unwrap_or(false);
+                    self.dash.hypr_natural_scroll = Some(next);
+                    hypr::set_natural_scroll(next);
+                    self.redraw();
+                } else if id == config::T_TAP_CLICK {
+                    let next = !self.dash.hypr_tap_click.unwrap_or(true);
+                    self.dash.hypr_tap_click = Some(next);
+                    hypr::set_tap_to_click(next);
+                    self.redraw();
                 } else {
                     let mut c = config::get();
                     let v = !config::toggle_value(&c, id);
@@ -3090,6 +3230,27 @@ impl App {
                             self.island.pulse();
                             self.redraw();
                         }
+                        config::A_ICON_THEME => {
+                            self.refresh_icon_themes();
+                            self.dash.set_page = Some(SetPage::IconTheme);
+                            self.island.snap_dash_scroll();
+                            self.island.pulse();
+                            self.redraw();
+                        }
+                        config::A_GTK_THEME => {
+                            self.refresh_gtk_themes();
+                            self.dash.set_page = Some(SetPage::GtkTheme);
+                            self.island.snap_dash_scroll();
+                            self.island.pulse();
+                            self.redraw();
+                        }
+                        config::A_DEFAULT_BROWSER => {
+                            self.refresh_browsers();
+                            self.dash.set_page = Some(SetPage::DefaultBrowser);
+                            self.island.snap_dash_scroll();
+                            self.island.pulse();
+                            self.redraw();
+                        }
                         config::A_POWER => self.go(St::Power),
                         config::A_LOCK => {
                             sys::run_detached("hyprlock");
@@ -3113,14 +3274,40 @@ impl App {
                     }
                 }
             },
-            Some(Act::SetCursorTheme(idx)) => {
-                if let Some(theme) = self.dash.cursor_themes.get(idx as usize).cloned() {
+            Some(Act::SetBrowser(idx)) => {
+                if let Some((_, id)) = self.dash.browsers.get(idx as usize).cloned() {
                     self.dash.set_armed = None;
-                    self.dash.cursor_theme = theme.clone();
-                    let px = (sys::CURSOR_MIN
-                        + self.dash.cursor_size * (sys::CURSOR_MAX - sys::CURSOR_MIN))
-                        .round() as i32;
-                    sys::set_cursor_theme(&theme, px);
+                    self.dash.default_browser = id.clone();
+                    sys::set_default_browser(&id);
+                    self.redraw();
+                }
+            }
+            Some(Act::SetThemeChoice(kind, idx)) => {
+                self.dash.set_armed = None;
+                let theme = match kind {
+                    0 => self.dash.cursor_themes.get(idx as usize).cloned(),
+                    1 => self.dash.icon_themes.get(idx as usize).cloned(),
+                    _ => self.dash.gtk_themes.get(idx as usize).cloned(),
+                };
+                if let Some(theme) = theme {
+                    match kind {
+                        0 => {
+                            self.dash.cursor_theme = theme.clone();
+                            let px = (sys::CURSOR_MIN
+                                + self.dash.cursor_size
+                                    * (sys::CURSOR_MAX - sys::CURSOR_MIN))
+                                .round() as i32;
+                            sys::set_cursor_theme(&theme, px);
+                        }
+                        1 => {
+                            self.dash.icon_theme = theme.clone();
+                            sys::set_icon_theme(&theme);
+                        }
+                        _ => {
+                            self.dash.gtk_theme = theme.clone();
+                            sys::set_gtk_theme(&theme);
+                        }
+                    }
                     self.redraw();
                 }
             }
@@ -3359,7 +3546,13 @@ impl App {
         }
         if self.ticks % 2 == 0 {
             let n = timeinfo::now();
-            if n != self.now {
+            let time_changed = n.year != self.now.year
+                || n.mon != self.now.mon
+                || n.mday != self.now.mday
+                || n.hour != self.now.hour
+                || n.min != self.now.min
+                || (timeinfo::show_seconds() && n.sec != self.now.sec);
+            if time_changed {
                 self.now = n;
                 if self.cal.open {
                     self.cal.refresh_left(&n);
@@ -3835,7 +4028,7 @@ impl PointerHandler for App {
                 PointerEventKind::Enter { .. } => {
                     self.hover = true;
                     self.hgen += 1;
-                    if self.island.state == St::MusicCompact {
+                    if self.island.state == St::MusicCompact && self.cfg.music_hover_expand {
                         self.schedule(250, TimerEv::HoverExpand(self.hgen));
                     }
                 }
@@ -4338,6 +4531,7 @@ fn main() {
 
     let (ntx2, nrx2) = channel::<NetMsg>();
     let (aud_tx, aud_rx) = channel::<AudioMsg>();
+    let (thtx, thrx) = channel::<ThemeMsg>();
     let (wtx, wrx) = channel::<WallMsg>();
     let (ttx, trx) = channel::<TrayMsg>();
     let (tray_cmd_tx, tray_cmd_rx) = std::sync::mpsc::channel::<TrayCmd>();
@@ -4345,6 +4539,7 @@ fn main() {
     let (atx, arx) = channel::<AgentMsg>();
     let (agent_tx, agent_rx) = std::sync::mpsc::channel::<AgentCmd>();
     timeinfo::set_24h(cfg.clock_24h);
+    timeinfo::set_seconds(cfg.clock_seconds);
     let agent_enabled = cfg.agent_enabled;
     let agent_cmd = cfg.agent_cmd.clone();
     let mut app = App {
@@ -4386,6 +4581,7 @@ fn main() {
         cfg_mtime: config::mtime(),
         net_tx: ntx2,
         audio_tx: aud_tx,
+        theme_tx: thtx,
         dpgen: 0,
         flow_gen: 0,
         slider_pending: None,
@@ -4545,6 +4741,14 @@ fn main() {
         }
     })
     .expect("audio channel");
+
+    // cursor theme installer results -> calloop
+    lh.insert_source(thrx, |ev, _, app| {
+        if let ChanEvent::Msg(m) = ev {
+            app.on_theme(m);
+        }
+    })
+    .expect("theme channel");
 
     // system tray: StatusNotifier host/watcher thread -> calloop
     lh.insert_source(trx, |ev, _, app| {

@@ -40,7 +40,7 @@ The existing Settings window already provides:
 
 1. **Islands** — rotation toggles (Omni, Music, Visualizer, Lyrics, Timer)
 2. **Notifications** — Do Not Disturb, popup toggle, clear history
-3. **Appearance** — appearance preset, pywal colors, GTK dark style
+3. **Appearance** — appearance preset, pywal colors
 4. **Time** — 24-hour clock
 5. **System Tray** — tray icons
 6. **Agent** — bubble, auto-approve, full access, agent command
@@ -123,7 +123,6 @@ Add a system toggle:
 
 | Row | Kind | ID | Behavior |
 |---|---|---|---|
-| GTK dark style | Toggle | `T_GTK` | Sets `org.gnome.desktop.interface color-scheme` to `prefer-dark` / `default` |
 
 Read on entering Settings with `gsettings get`; write optimistically on click and spawn
 `gsettings set` detached.
@@ -152,13 +151,28 @@ not written to disk and reset on logout/reload.
 | Border size | Slider | `S_BORDER` | `general:border_size`, 0–8 px |
 | Active opacity | Slider | `S_ACTIVE_OPACITY` | `decoration:active_opacity`, 50–100% |
 | Inactive opacity | Slider | `S_INACTIVE_OPACITY` | `decoration:inactive_opacity`, 20–100% |
+| Pointer sensitivity | Slider | `S_POINTER_SENS` | `input:sensitivity`, -1.0 to +1.0 |
+| Natural scrolling | Toggle | `T_NATURAL_SCROLL` | `input:touchpad:natural_scroll` |
+| Tap to click | Toggle | `T_TAP_CLICK` | `input:touchpad:tap-to-click` |
+| Keyboard repeat rate | Slider | `S_REPEAT_RATE` | `input:repeat_rate`, 10–80 Hz |
+| Keyboard repeat delay | Slider | `S_REPEAT_DELAY` | `input:repeat_delay`, 200–800 ms |
 | Cursor size | Slider | `S_CURSOR` | 16–48 px via gsettings + `hyprctl setcursor` |
-| Cursor theme | Action | `A_CURSOR_THEME` | Opens in-Settings theme list; applies gsettings + `hyprctl setcursor` |
+| Cursor theme | Action | `A_CURSOR_THEME` | Opens in-Settings cursor theme list; applies gsettings + `hyprctl setcursor` |
+| Icon theme | Action | `A_ICON_THEME` | Opens icon theme list; applies `gsettings icon-theme` |
+| GTK theme | Action | `A_GTK_THEME` | Opens GTK theme list; applies `gsettings gtk-theme` |
+| GTK dark style | Toggle | `T_GTK` | Sets `org.gnome.desktop.interface color-scheme` to `prefer-dark` / `default` |
+| Install theme | Text | `X_THEME_INSTALL` | Local path or http(s) URL to an archive/folder; auto-detects cursor / icon / GTK and applies it |
+| Default browser | Action | `A_DEFAULT_BROWSER` | Opens browser picker; applies via `xdg-settings` / `xdg-mime` |
 | Reload Hyprland config | Action | `A_HYPR_RELOAD` | `hyprctl reload` |
 
 Read via `hyprctl getoption` over the Hyprland socket (handles `int:`, `bool:`, and 0.57's
 `css gap data:` for `gaps_out`). Changes are applied optimistically through a short-lived
 `hyprctl repl` thread; Settings refreshes the cached values while open.
+
+### System Tray
+
+- `X_TRAY_HIDDEN` text row edits the comma-separated hidden StatusNotifier item IDs
+  (`config.tray_hidden`); applying it re-filters the tray immediately.
 
 ### Power
 
@@ -253,9 +267,25 @@ pub struct Dash {
 Implemented: Notifications page (DND, popup toggle, clear history), Network airplane mode +
 disconnect Wi-Fi, Sound & Display audio device subpage + microphone mute, GTK dark style toggle,
 Folders quick-open actions, Desktop runtime Hyprland controls, Power battery info + suspend /
-restart / power off, microphone volume, active connection summary, cursor size, additional
-Hyprland border/opacity controls, the `audio.rs` PipeWire worker/polling backend, the smooth
-content-pane transition, and the floating rounded notch sidebar rail.
+restart / power off, microphone volume, active connection summary, clock seconds, music hover
+toggle, default browser picker, cursor size, additional Hyprland border/opacity/input controls,
+cursor/icon/GTK theme pickers and theme installer, hidden tray app IDs, the `audio.rs` PipeWire
+worker/polling backend, the smooth content-pane transition, and the floating rounded notch sidebar
+rail.
+
+## Theme installer
+
+The **Install theme** field accepts a local archive/folder path or an `http(s)` archive URL. The
+background worker (`themes.rs`) downloads with `curl` (fallback `wget`), extracts with `tar` or
+`unzip`, finds the extracted theme root (a folder with `cursors/`, `gtk-2.0/3.0/4.0/` or
+`index.theme`) and auto-detects its type:
+
+- cursor theme (`cursors/`) -> `~/.local/share/icons/<theme>`, applied via `gsettings` + `hyprctl setcursor`
+- icon theme (`index.theme` + icon folders) -> `~/.local/share/icons/<theme>`, applied via `gsettings icon-theme`
+- GTK theme (`gtk-3.0/` or `gtk-4.0/`) -> `~/.local/share/themes/<theme>`, applied via `gsettings gtk-theme`
+
+Symlinks are preserved and the existing installed copy is replaced. Success refreshes the matching
+picker and applies the theme live; failures are shown in the field.
 
 ## Navigation transition
 

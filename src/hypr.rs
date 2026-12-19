@@ -13,6 +13,12 @@ pub const ACTIVE_OPACITY_MIN: f32 = 0.5;
 pub const ACTIVE_OPACITY_MAX: f32 = 1.0;
 pub const INACTIVE_OPACITY_MIN: f32 = 0.2;
 pub const INACTIVE_OPACITY_MAX: f32 = 1.0;
+pub const SENSITIVITY_MIN: f32 = -1.0;
+pub const SENSITIVITY_MAX: f32 = 1.0;
+pub const REPEAT_RATE_MIN: f32 = 10.0;
+pub const REPEAT_RATE_MAX: f32 = 80.0;
+pub const REPEAT_DELAY_MIN: f32 = 200.0;
+pub const REPEAT_DELAY_MAX: f32 = 800.0;
 
 pub struct Hypr {
     pub ids: Vec<i32>,
@@ -93,6 +99,18 @@ pub fn get_inactive_opacity() -> Option<f32> {
     get_float_option("decoration:inactive_opacity")
 }
 
+pub fn get_sensitivity() -> Option<f32> {
+    get_float_option("input:sensitivity")
+}
+
+pub fn get_repeat_rate() -> Option<f32> {
+    get_option("input:repeat_rate").map(|v| v as f32)
+}
+
+pub fn get_repeat_delay() -> Option<f32> {
+    get_option("input:repeat_delay").map(|v| v as f32)
+}
+
 fn run(prog: &'static str, args: Vec<String>) {
     let _ = std::thread::Builder::new()
         .name("hypr-cmd".into())
@@ -138,6 +156,35 @@ pub fn set_inactive_opacity(value: f32) {
     eval_lua(format!(
         "hl.config({{ decoration = {{ inactive_opacity = {value:.2} }} }})"
     ));
+}
+
+pub fn set_sensitivity(value: f32) {
+    let value = value.clamp(SENSITIVITY_MIN, SENSITIVITY_MAX);
+    eval_lua(format!(
+        "hl.config({{ input = {{ sensitivity = {value:.2} }} }})"
+    ));
+}
+
+pub fn set_natural_scroll(on: bool) {
+    eval_lua(format!(
+        "hl.config({{ input = {{ touchpad = {{ natural_scroll = {on} }} }} }})"
+    ));
+}
+
+pub fn set_tap_to_click(on: bool) {
+    eval_lua(format!(
+        "hl.config({{ input = {{ touchpad = {{ tap_to_click = {on} }} }} }})"
+    ));
+}
+
+pub fn set_repeat_rate(hz: i32) {
+    let hz = hz.clamp(REPEAT_RATE_MIN as i32, REPEAT_RATE_MAX as i32);
+    eval_lua(format!("hl.config({{ input = {{ repeat_rate = {hz} }} }})"));
+}
+
+pub fn set_repeat_delay(ms: i32) {
+    let ms = ms.clamp(REPEAT_DELAY_MIN as i32, REPEAT_DELAY_MAX as i32);
+    eval_lua(format!("hl.config({{ input = {{ repeat_delay = {ms} }} }})"));
 }
 
 pub fn set_animations(on: bool) {

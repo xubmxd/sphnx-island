@@ -228,6 +228,213 @@ pub fn set_cursor_theme(theme: &str, px: i32) {
     run_detached(&format!("hyprctl setcursor '{theme}' {px}"));
 }
 
+
+fn read_gsettings_string(schema: &str, key: &str) -> Option<String> {
+    let out = Command::new("gsettings")
+        .args(["get", schema, key])
+        .stdin(Stdio::null())
+        .stderr(Stdio::null())
+        .output()
+        .ok()?;
+    let s = String::from_utf8_lossy(&out.stdout)
+        .trim()
+        .trim_matches('\'')
+        .trim_matches('"')
+        .to_string();
+    if s.is_empty() {
+        None
+    } else {
+        Some(s)
+    }
+}
+
+pub fn read_icon_theme() -> String {
+    read_gsettings_string("org.gnome.desktop.interface", "icon-theme")
+        .unwrap_or_else(|| "Adwaita".to_string())
+}
+
+pub fn read_gtk_theme() -> String {
+    read_gsettings_string("org.gnome.desktop.interface", "gtk-theme")
+        .unwrap_or_else(|| "Adwaita".to_string())
+}
+
+pub fn set_icon_theme(theme: &str) {
+    let theme = theme.replace('\'', "");
+    run_detached(&format!(
+        "gsettings set org.gnome.desktop.interface icon-theme '{theme}'"
+    ));
+}
+
+pub fn set_gtk_theme(theme: &str) {
+    let theme = theme.replace('\'', "");
+    run_detached(&format!(
+        "gsettings set org.gnome.desktop.interface gtk-theme '{theme}'"
+    ));
+}
+
+/// Icon themes installed in user or system icon directories. Cursor-only themes (only `cursors/`)
+/// are excluded; normal icon themes carry `index.theme` plus icon size/category folders.
+pub fn list_icon_themes() -> Vec<String> {
+    let home = std::env::var("HOME").unwrap_or_default();
+    let dirs = [
+        format!("{home}/.icons"),
+        format!("{home}/.local/share/icons"),
+        "/usr/share/icons".to_string(),
+        "/usr/local/share/icons".to_string(),
+    ];
+    let mut out = Vec::new();
+    for dir in dirs {
+        let Ok(rd) = std::fs::read_dir(dir) else {
+            continue;
+        };
+        for e in rd.flatten() {
+            let p = e.path();
+            if !p.is_dir() || !p.join("index.theme").is_file() {
+                continue;
+            }
+            let has_icons = std::fs::read_dir(&p)
+                .map(|rd| {
+                    rd.flatten().any(|c| {
+                        c.path().is_dir() && c.file_name().to_string_lossy() != "cursors"
+                    })
+                })
+                .unwrap_or(false);
+            if !has_icons {
+                continue;
+            }
+            let Some(name) = e.file_name().into_string().ok() else {
+                continue;
+            };
+            if !name.starts_with('.') && !out.contains(&name) {
+                out.push(name);
+            }
+        }
+    }
+    out.sort_by(|a, b| a.to_lowercase().cmp(&b.to_lowercase()));
+    out
+}
+
+/// GTK themes installed in user or system theme directories (those with a gtk-2.0/3.0/4.0 dir).
+pub fn list_gtk_themes() -> Vec<String> {
+    let home = std::env::var("HOME").unwrap_or_default();
+    let dirs = [
+        format!("{home}/.themes"),
+        format!("{home}/.local/share/themes"),
+        "/usr/share/themes".to_string(),
+        "/usr/local/share/themes".to_string(),
+    ];
+    let mut out = Vec::new();
+    for dir in dirs {
+        let Ok(rd) = std::fs::read_dir(dir) else {
+            continue;
+        };
+        for e in rd.flatten() {
+            let p = e.path();
+            if !p.is_dir() {
+                continue;
+            }
+            if !["gtk-2.0", "gtk-3.0", "gtk-4.0"].iter().any(|d| p.join(d).is_dir()) {
+                continue;
+            }
+            let Some(name) = e.file_name().into_string().ok() else {
+                continue;
+            };
+            if !name.starts_with('.') && !out.contains(&name) {
+                out.push(name);
+            }
+        }
+    }
+    out.sort_by(|a, b| a.to_lowercase().cmp(&b.to_lowercase()));
+    out
+}
+
+
+fn parse_desktop_entry(path: &std::path::Path) -> Option<(String, String)> {
+    let text = std::fs::read_to_string(path).ok()?;
+    let mut in_entry = false;
+    let mut name: Option<String> = None;
+    let mut categories = String::new();
+    let mut hidden = false;
+    for line in text.lines() {
+        let l = line.trim();
+        if l.starts_with('[') {
+            in_entry = l == "[Desktop Entry]";
+            continue;
+        }
+        if !in_entry {
+            continue;
+        }
+        if let Some(v) = l.strip_prefix("Name=") {
+            name.get_or_insert_with(|| v.trim().to_string());
+        } else if let Some(v) = l.strip_prefix("Categories=") {
+            categories = v.trim().to_string();
+        } else if l == "NoDisplay=true" || l == "Hidden=true" {
+            hidden = true;
+        }
+    }
+    if hidden {
+        return None;
+    }
+    let name = name?;
+    let is_browser = categories
+        .split(';')
+        .any(|c| c.trim() == "WebBrowser");
+    if !is_browser {
+        return None;
+    }
+    let id = path.file_name()?.to_str()?.to_string();
+    Some((name, id))
+}
+
+/// Installed web browsers from `.desktop` entries (user overrides win over system ones).
+pub fn list_web_browsers() -> Vec<(String, String)> {
+    let home = std::env::var("HOME").unwrap_or_default();
+    let dirs = [
+        format!("{home}/.local/share/applications"),
+        "/usr/share/applications".to_string(),
+        "/usr/local/share/applications".to_string(),
+    ];
+    let mut out: Vec<(String, String)> = Vec::new();
+    for dir in dirs {
+        let Ok(rd) = std::fs::read_dir(dir) else {
+            continue;
+        };
+        for e in rd.flatten() {
+            let p = e.path();
+            if p.extension().and_then(|x| x.to_str()) != Some("desktop") {
+                continue;
+            }
+            if let Some(entry) = parse_desktop_entry(&p) {
+                if !out.iter().any(|(_, id)| *id == entry.1) {
+                    out.push(entry);
+                }
+            }
+        }
+    }
+    out.sort_by(|a, b| a.0.to_lowercase().cmp(&b.0.to_lowercase()));
+    out
+}
+
+pub fn read_default_browser() -> String {
+    let out = Command::new("xdg-settings")
+        .args(["get", "default-web-browser"])
+        .stdin(Stdio::null())
+        .stderr(Stdio::null())
+        .output()
+        .ok();
+    out.map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_default()
+}
+
+pub fn set_default_browser(desktop_id: &str) {
+    let id = desktop_id.replace('\'', "");
+    run_detached(&format!("xdg-settings set default-web-browser '{id}'"));
+    for scheme in ["x-scheme-handler/http", "x-scheme-handler/https"] {
+        run_detached(&format!("xdg-mime default '{id}' {scheme}"));
+    }
+}
+
 /// Return freed heap pages to the OS (glibc). Cheap; used after big transient buffers.
 pub fn malloc_trim() {
     unsafe {

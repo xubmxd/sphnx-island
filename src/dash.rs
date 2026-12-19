@@ -18,6 +18,9 @@ pub enum SetPage {
     AudioOut,
     AudioIn,
     CursorTheme,
+    IconTheme,
+    GtkTheme,
+    DefaultBrowser,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -65,6 +68,14 @@ pub struct Dash {
     pub cursor_size: f32,
     pub cursor_theme: String,
     pub cursor_themes: Vec<String>,
+    pub icon_theme: String,
+    pub icon_themes: Vec<String>,
+    pub gtk_theme: String,
+    pub gtk_themes: Vec<String>,
+    pub theme_install_busy: bool,
+    pub theme_install_status: String,
+    pub browsers: Vec<(String, String)>,
+    pub default_browser: String,
     /// Settings -> Desktop: normalized runtime Hyprland values and effect toggles.
     pub gaps: f32,
     pub rounding: f32,
@@ -73,6 +84,11 @@ pub struct Dash {
     pub border_size: f32,
     pub hypr_anim: Option<bool>,
     pub hypr_blur: Option<bool>,
+    pub hypr_natural_scroll: Option<bool>,
+    pub hypr_tap_click: Option<bool>,
+    pub sensitivity: f32,
+    pub repeat_rate: f32,
+    pub repeat_delay: f32,
 }
 
 impl Dash {
@@ -107,6 +123,14 @@ impl Dash {
             cursor_size: 0.0,
             cursor_theme: "default".into(),
             cursor_themes: Vec::new(),
+            icon_theme: "Adwaita".into(),
+            icon_themes: Vec::new(),
+            gtk_theme: "Adwaita".into(),
+            gtk_themes: Vec::new(),
+            theme_install_busy: false,
+            theme_install_status: String::new(),
+            browsers: Vec::new(),
+            default_browser: String::new(),
             gaps: 0.0,
             rounding: 0.0,
             active_opacity: 1.0,
@@ -114,6 +138,11 @@ impl Dash {
             border_size: 0.0,
             hypr_anim: None,
             hypr_blur: None,
+            hypr_natural_scroll: None,
+            hypr_tap_click: None,
+            sensitivity: 0.5,
+            repeat_rate: 0.214,
+            repeat_delay: 0.667,
         }
     }
 
@@ -139,6 +168,9 @@ impl Dash {
         self.gtk_dark = None;
         self.hypr_anim = None;
         self.hypr_blur = None;
+        self.hypr_natural_scroll = None;
+        self.hypr_tap_click = None;
+        self.theme_install_busy = false;
     }
 
     pub fn set_bt(&mut self, available: bool, powered: bool, mut devices: Vec<BtDevice>) {

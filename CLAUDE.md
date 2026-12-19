@@ -571,6 +571,8 @@ the system backends:
 
 - **Notifications**: `T_DND` / `T_POPUPS` config toggles suppress `show_pill()` in `on_notif`
 while still storing history; `A_CLEAR_NOTIF` empties the store.
+- **System Tray**: `X_TRAY_HIDDEN` text row edits the comma-separated `tray_hidden` IDs; saving
+  triggers `TrayCmd::SetActive` so the list re-filters immediately.
 - **Network**: Wi-Fi / Bluetooth radio toggles (`T_WIFI`, `T_BT`), airplane mode (`T_AIRPLANE`
 flips both radios), disconnect Wi-Fi (`A_WIFI_DISC`), an `I_NETWORK` connection-summary info row
 (`NetMsg::Summary` from `nmcli device`), and action rows that open the dashboard's Wi-Fi /
@@ -581,14 +583,20 @@ Settings is open, not just Dashboard.
 output/input device picker subpages (`A_AUDIO_OUT` / `A_AUDIO_IN` -> `Dash::set_page`) backed by
 `audio.rs` (`pactl list sinks/sources`, monitor filtering, `pactl set-default-*`, `wpctl` mic
 mute/volume).
-- **Appearance**: also `T_GTK` (GTK `color-scheme` via `gsettings`).
 - **Folders**: also `A_OPEN_WALL` / `A_OPEN_GIF` quick-open actions.
 - **Desktop**: runtime Hyprland controls via `hyprctl repl 'hl.config({...})'` and `hyprctl
 getoption` (`T_ANIM`, `T_BLUR`, `S_GAPS`, `S_ROUNDING`, `S_BORDER`, `S_ACTIVE_OPACITY`,
-`S_INACTIVE_OPACITY`, `A_HYPR_RELOAD`) plus `S_CURSOR` (cursor size) and `A_CURSOR_THEME`
-(in-Settings theme picker list from `~/.icons`, `~/.local/share/icons`, `/usr/share/icons`; applies
-via gsettings + `hyprctl setcursor`); Hyprland changes are runtime-only, not persisted. `gaps_out` reads as
+`S_INACTIVE_OPACITY`, `S_POINTER_SENS`, `S_REPEAT_RATE`, `S_REPEAT_DELAY`, `T_NATURAL_SCROLL`,
+`T_TAP_CLICK`, `A_HYPR_RELOAD`) plus `T_GTK`, `S_CURSOR`, and theme pickers
+(`A_CURSOR_THEME`, `A_ICON_THEME`, `A_GTK_THEME` -> `SetPage::CursorTheme/IconTheme/GtkTheme`;
+lists come from icon/theme directories and apply via `gsettings`, cursor also `hyprctl setcursor`).
+`X_THEME_INSTALL` runs `themes.rs`: downloads/extracts a local path or URL archive, finds the theme
+root with `cursors/`, `gtk-2.0/3.0/4.0/` or `index.theme`, auto-detects cursor/icon/GTK, installs into
+`~/.local/share/icons` or `~/.local/share/themes`, refreshes the matching picker and applies it.
+Hyprland changes are runtime-only, not persisted. `gaps_out` reads as
 `css gap data:` on Hyprland 0.57; opacity options are `float:`.
+- **Desktop / Applications**: `A_DEFAULT_BROWSER` opens an in-Settings picker built from
+  `.desktop` entries with `Categories=...WebBrowser`, applies via `xdg-settings set default-web-browser` + `xdg-mime` for http/https.
 - **Power**: battery info, `A_LOCK` (`hyprlock`), `A_SUSPEND`, `A_POWER` (opens `St::Power`), and
 two-step confirmed `A_REBOOT` / `A_POWEROFF` (`Dash::set_armed`, clears on category/page/leave).
 
@@ -607,7 +615,10 @@ blink the entire panel. The audio device subpage uses the same transition with a
 drill-in/back direction.
 
 - island rotation flags (`Island::set_enabled` for omni/music/visualizer/timer),
-- 24-hour clock (`timeinfo::set_24h`, every clock reads it on draw),
+- 24-hour clock and seconds (`timeinfo::set_24h` / `set_seconds`; every clock reads them on draw;
+  the 500 ms tick only redraws every second when `show_seconds()` is on),
+- music compact hover expand (`T_MUSIC_HOVER` -> `config.music_hover_expand`, checked before
+  scheduling/acting on `TimerEv::HoverExpand`),
 - pywal colours (`Theme::set_pywal`; off = the static Tide Island fallback palette, on =
   `~/.cache/wal/colors.json` when present, still polled by mtime for live wallpaper changes).
   The fallback panel is near-black `#131417` rather than Tide's `#202125`: this shell paints the
