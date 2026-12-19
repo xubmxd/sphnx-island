@@ -141,6 +141,7 @@ pub enum Act {
     SetChoice(u8),
     SetText(u8),
     SetAction(u8),
+    SetAudioDevice(u8, u16),
     DashWifi,
     DashBt,
     WifiToggle,
@@ -247,6 +248,14 @@ pub struct Ctx<'a> {
     pub hover: Option<Act>,
 }
 
+/// Which page is currently shown in the Settings content pane. Used to snapshot the outgoing
+/// page for the short cross-fade/slide when the user switches categories or opens a subpage.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+struct SettingsView {
+    cat: usize,
+    page: Option<crate::dash::SetPage>,
+}
+
 pub struct Island {
     pub state: St,
     pub sel: Sel,
@@ -276,8 +285,15 @@ pub struct Island {
     remeasure: bool,
     /// Content fade for changes that keep the island shape (dashboard views).
     pulse: Tween,
-    /// Animated 0..1 toggle knobs: wifi, bluetooth, trusted device.
-    toggles: [Tween; 3],
+    /// Settings content-pane transition state: current view, outgoing snapshot, direction.
+    settings_view: Option<SettingsView>,
+    settings_prev: Option<SettingsView>,
+    settings_prev_scroll: f32,
+    settings_scroll_shown: f32,
+    settings_dir: f32,
+    /// Animated 0..1 system toggle knobs: wifi, bluetooth, trusted device, airplane mode,
+    /// GTK dark style, microphone mute, Hyprland animations, Hyprland blur.
+    toggles: [Tween; 8],
     /// Settings-screen toggle knobs (one per `config::TOGGLES` row).
     knob_set: [Tween; crate::config::TOGGLES],
     /// System settings mute toggle knob.
@@ -285,6 +301,8 @@ pub struct Island {
     /// Animated slider levels, so jumps read as movement instead of a flicker.
     sl_bright: Tween,
     sl_vol: Tween,
+    sl_gaps: Tween,
+    sl_rounding: Tween,
     osd: Tween,
     /// 0..1 selection per power item.
     power: [Tween; 4],
@@ -419,11 +437,18 @@ impl Island {
             target_cache: None,
             remeasure: false,
             pulse: Tween::new(1.0, 0.23, out_cubic),
-            toggles: [Tween::new(0.0, 0.15, out_cubic); 3],
+            settings_view: None,
+            settings_prev: None,
+            settings_prev_scroll: 0.0,
+            settings_scroll_shown: 0.0,
+            settings_dir: 0.0,
+            toggles: [Tween::new(0.0, 0.15, out_cubic); 8],
             knob_set: [Tween::new(0.0, 0.15, out_cubic); crate::config::TOGGLES],
             knob_mute: Tween::new(0.0, 0.15, out_cubic),
             sl_bright: Tween::new(0.0, 0.15, out_cubic),
             sl_vol: Tween::new(0.0, 0.15, out_cubic),
+            sl_gaps: Tween::new(0.0, 0.15, out_cubic),
+            sl_rounding: Tween::new(0.0, 0.15, out_cubic),
             osd: Tween::new(0.0, 0.15, out_quad),
             power: [Tween::new(0.0, 0.2, out_quint); 4],
             notif_scroll_a: Tween::new(0.0, 0.2, out_quint),
@@ -637,6 +662,8 @@ impl Island {
             && self.knob_mute.done()
             && self.sl_bright.done()
             && self.sl_vol.done()
+            && self.sl_gaps.done()
+            && self.sl_rounding.done()
             && self.osd.done()
             && self.power.iter().all(|s| s.done())
             && self.notif_scroll_a.done()
@@ -875,6 +902,50 @@ impl Island {
     }
 
     pub fn retarget(&mut self, cx: &Ctx) {
+        // Settings navigation: snapshot the outgoing page so a category/subpage switch can
+        // cross-fade and slide instead of blinking the whole window.
+        let cur_settings = if self.state == St::Settings {
+            Some(SettingsView {
+                cat: cx
+                    .dash
+                    .set_cat
+                    .min(crate::config::CATEGORIES.len().saturating_sub(1)),
+                page: cx.dash.set_page,
+            })
+        } else {
+            None
+        };
+        if cur_settings != self.settings_view {
+            if self.state == St::Settings {
+                if let (Some(old), Some(new)) = (self.settings_view, cur_settings) {
+                    self.settings_prev = Some(old);
+                    self.settings_prev_scroll = self.settings_scroll_shown;
+                    self.settings_dir = if old.page.is_none() && new.page.is_some() {
+                        1.0
+                    } else if old.page.is_some() && new.page.is_none() {
+                        -1.0
+                    } else if new.cat > old.cat {
+                        1.0
+                    } else if new.cat < old.cat {
+                        -1.0
+                    } else {
+                        0.0
+                    };
+                    if self.pulse.done() {
+                        self.pulse.restart(0.0, 1.0);
+                    }
+                } else {
+                    self.settings_prev = None;
+                }
+            } else {
+                self.settings_prev = None;
+            }
+            self.settings_view = cur_settings;
+        }
+        if self.settings_prev.is_some() && self.pulse.done() {
+            self.settings_prev = None;
+        }
+
         // ---- calendar cards ----
         // Update the note state before measuring the destination: the island width follows the
         // note as soon as it starts opening or closing, not when its reveal finishes. Waiting for
@@ -934,6 +1005,27 @@ impl Island {
         } else {
             0.0
         });
+        self.toggles[3].set(if !d.wifi_enabled && !d.bt_powered {
+            1.0
+        } else {
+            0.0
+        });
+        self.toggles[4].set(if d.gtk_dark.unwrap_or(false) {
+            1.0
+        } else {
+            0.0
+        });
+        self.toggles[5].set(if d.audio.mic_muted { 1.0 } else { 0.0 });
+        self.toggles[6].set(if d.hypr_anim.unwrap_or(true) {
+            1.0
+        } else {
+            0.0
+        });
+        self.toggles[7].set(if d.hypr_blur.unwrap_or(true) {
+            1.0
+        } else {
+            0.0
+        });
         for (i, s) in self.knob_set.iter_mut().enumerate() {
             s.set(if crate::config::toggle_value(cx.cfg, i as u8) {
                 1.0
@@ -944,14 +1036,17 @@ impl Island {
         self.knob_mute.set(if cx.muted { 1.0 } else { 0.0 });
         if let Some((k, _, _, v)) = d.drag {
             // Under the finger the value must be exact, not eased.
-            if k == 0 {
-                self.sl_bright.jump(v);
-            } else {
-                self.sl_vol.jump(v);
+            match k {
+                0 => self.sl_bright.jump(v),
+                1 => self.sl_vol.jump(v),
+                2 => self.sl_gaps.jump(v),
+                _ => self.sl_rounding.jump(v),
             }
         } else {
             self.sl_bright.set(cx.bright.max(0.0));
             self.sl_vol.set(cx.vol);
+            self.sl_gaps.set(d.gaps);
+            self.sl_rounding.set(d.rounding);
         }
         self.osd.set(cx.osd_value);
         for (i, s) in self.power.iter_mut().enumerate() {
@@ -975,7 +1070,13 @@ impl Island {
                 let t = s.to;
                 s.jump(t);
             }
-            for s in [&mut self.sl_bright, &mut self.sl_vol, &mut self.osd] {
+            for s in [
+                &mut self.sl_bright,
+                &mut self.sl_vol,
+                &mut self.sl_gaps,
+                &mut self.sl_rounding,
+                &mut self.osd,
+            ] {
                 let t = s.to;
                 s.jump(t);
             }
@@ -1132,6 +1233,8 @@ impl Island {
         }
         self.sl_bright.step(dt);
         self.sl_vol.step(dt);
+        self.sl_gaps.step(dt);
+        self.sl_rounding.step(dt);
         self.osd.step(dt);
         self.notif_scroll_a.step(dt);
         self.dash_scroll_a.step(dt);
@@ -2280,7 +2383,8 @@ impl Island {
                     bc,
                 );
             }
-            power_icon(pm, i, x, cy, scale, rgba(th.c[15], al), rgba(th.c[0], al));
+            let bg = crate::appearance::surface_bg(cx.cfg.appearance, th.c[0]);
+            power_icon(pm, i, x, cy, scale, rgba(th.c[15], al), rgba(bg, al));
             let (lbl, col) = if armed {
                 ("Confirm?", th.c[1])
             } else {
@@ -2974,7 +3078,8 @@ impl Island {
             );
         }
         fill_circle(pm, gcx, gcy, 6.2, ic);
-        fill_circle(pm, gcx, gcy, 2.4, rgba(th.c[0], a));
+        let bg = crate::appearance::surface_bg(cx.cfg.appearance, th.c[0]);
+        fill_circle(pm, gcx, gcy, 2.4, rgba(bg, a));
         hits.push(Hit {
             x: gcx - 16.0,
             y: gcy - 16.0,
@@ -3821,44 +3926,72 @@ impl Island {
         a: f32,
         hits: &mut Vec<Hit>,
     ) {
-        let a = a * self.pulse.value();
         let th = cx.theme;
-        let green = th.c[2];
         let accent = th.c[5];
         const SIDEBAR_W: f32 = 200.0;
 
-        // sidebar background + divider
-        fill_rect(
-            pm,
-            ix,
-            iy,
-            SIDEBAR_W,
-            ih,
-            rgba([255, 255, 255], 0.035 * a),
-        );
-        line(
-            pm,
-            ix + SIDEBAR_W,
-            iy + 12.0,
-            ix + SIDEBAR_W,
-            iy + ih - 12.0,
-            1.0,
-            rgba([255, 255, 255], 0.06 * a),
-        );
+        // Sidebar. Classic keeps the flat full-height column with a hairline divider. Both Notch
+        // presets inset a floating rounded rail inside the black panel instead: the rail sits
+        // 15 px from the panel edge (10 px inside the padded content rect) parallel to the
+        // bottom corner curve, so the sidebar reads as part of the notch design instead of a
+        // square strip clipped by the silhouette.
+        let notch = cx.cfg.appearance.is_notch();
+        let (sb_x, sb_y, sb_w, sb_h, sb_r) = if notch {
+            (ix + 10.0, iy + 10.0, 186.0, ih - 20.0, 22.0)
+        } else {
+            (ix, iy, SIDEBAR_W, ih, 0.0)
+        };
+        if notch {
+            fill_rrect(
+                pm,
+                sb_x,
+                sb_y,
+                sb_w,
+                sb_h,
+                sb_r,
+                rgba([255, 255, 255], 0.045 * a),
+            );
+            stroke_rrect(
+                pm,
+                sb_x + 0.5,
+                sb_y + 0.5,
+                sb_w - 1.0,
+                sb_h - 1.0,
+                sb_r,
+                1.0,
+                rgba([255, 255, 255], 0.07 * a),
+            );
+        } else {
+            fill_rect(pm, sb_x, sb_y, sb_w, sb_h, rgba([255, 255, 255], 0.035 * a));
+            line(
+                pm,
+                ix + SIDEBAR_W,
+                iy + 12.0,
+                ix + SIDEBAR_W,
+                iy + ih - 12.0,
+                1.0,
+                rgba([255, 255, 255], 0.06 * a),
+            );
+        }
 
         // sidebar header: back button + window title
+        let (hdr_cx, hdr_cy, title_x) = if notch {
+            (sb_x + 28.0, sb_y + 30.0, sb_x + 52.0)
+        } else {
+            (ix + 32.0, iy + 32.0, ix + 58.0)
+        };
         fill_circle(
             pm,
-            ix + 32.0,
-            iy + 32.0,
+            hdr_cx,
+            hdr_cy,
             16.0,
             rgba([255, 255, 255], 0.1 * a),
         );
-        chevron(pm, ix + 32.0, iy + 32.0, 5.0, true, rgba(th.c[15], a));
-        Self::bold(pm, cx, 17.0, ix + 58.0, iy + 32.0, th.c[15], a, "Settings");
+        chevron(pm, hdr_cx, hdr_cy, 5.0, true, rgba(th.c[15], a));
+        Self::bold(pm, cx, 17.0, title_x, hdr_cy, th.c[15], a, "Settings");
         hits.push(Hit {
-            x: ix + 12.0,
-            y: iy + 12.0,
+            x: hdr_cx - 20.0,
+            y: hdr_cy - 20.0,
             w: 40.0,
             h: 40.0,
             act: Act::DashBack,
@@ -3867,7 +4000,12 @@ impl Island {
         // category list, grouped into ISLAND and SYSTEM headings
         let cats = &crate::config::CATEGORIES;
         let sel = cx.dash.set_cat.min(cats.len().saturating_sub(1));
-        let mut cy = iy + 64.0;
+        let mut cy = if notch { sb_y + 58.0 } else { iy + 64.0 };
+        let group_x = if notch { sb_x + 14.0 } else { ix + 18.0 };
+        let row_x = if notch { sb_x + 8.0 } else { ix + 12.0 };
+        let row_w = if notch { sb_w - 16.0 } else { SIDEBAR_W - 24.0 };
+        let icon_dx = if notch { 20.0 } else { 22.0 };
+        let text_dx = if notch { 40.0 } else { 42.0 };
         let mut group = "";
         for (i, cat) in cats.iter().enumerate() {
             if cat.group != group {
@@ -3878,18 +4016,18 @@ impl Island {
                     pm,
                     cx,
                     10.0,
-                    ix + 18.0,
+                    group_x,
                     cy + 10.0,
                     th.c[8],
                     a * 0.75,
                     cat.group,
                 );
-                cy += 22.0;
+                cy += 20.0;
                 group = cat.group;
             }
-            let x = ix + 12.0;
-            let w = SIDEBAR_W - 24.0;
-            let row_h = 36.0;
+            let x = row_x;
+            let w = row_w;
+            let row_h = 32.0;
             let on = i == sel;
             let hov = cx.hover == Some(Act::SetCat(i as u8));
             if on {
@@ -3901,12 +4039,21 @@ impl Island {
             cat_icon(
                 pm,
                 cat.icon,
-                x + 22.0,
+                x + icon_dx,
                 cy + row_h / 2.0,
                 16.0,
                 rgba(if on { accent } else { col }, a),
             );
-            Self::bold(pm, cx, 13.0, x + 42.0, cy + row_h / 2.0, col, a, cat.name);
+            Self::bold(
+                pm,
+                cx,
+                13.0,
+                x + text_dx,
+                cy + row_h / 2.0,
+                col,
+                a,
+                cat.name,
+            );
             hits.push(Hit {
                 x,
                 y: cy,
@@ -3914,41 +4061,230 @@ impl Island {
                 h: row_h,
                 act: Act::SetCat(i as u8),
             });
-            cy += 39.0;
+            cy += 33.0;
         }
 
         // sidebar footer: config file location
         let path = "~/.config/island-shell/config.json";
-        let shown = elide_start(&cx.fonts.regular, 10.0, path, SIDEBAR_W - 32.0);
+        let (footer_x, footer_y, footer_w) = if notch {
+            (sb_x + 18.0, sb_y + sb_h - 18.0, sb_w - 32.0)
+        } else {
+            (ix + 16.0, iy + ih - 22.0, SIDEBAR_W - 32.0)
+        };
+        let shown = elide_start(&cx.fonts.regular, 10.0, path, footer_w);
         draw_text(
             pm,
             &cx.fonts.regular,
             10.0,
-            ix + 16.0,
-            iy + ih - 22.0,
+            footer_x,
+            footer_y,
             th.c[8],
             a * 0.8,
             &shown,
         );
 
         // content pane geometry
-        let cat = &cats[sel];
-        let px = ix + SIDEBAR_W + 28.0;
+        let px0 = ix + SIDEBAR_W + 28.0;
+        let pw = (iw - SIDEBAR_W - 56.0).max(40.0);
+        let pane_x = ix + SIDEBAR_W + 1.0;
+        let pane_w = iw - SIDEBAR_W - 1.0;
+        let t = self.pulse.value().clamp(0.0, 1.0);
+        let cur = SettingsView {
+            cat: sel,
+            page: cx.dash.set_page,
+        };
+        let prev = self.settings_prev;
+        let animating = prev.is_some() && t < 1.0;
+        let dir = self.settings_dir;
+        // The outgoing page clears out very quickly, then the incoming page glides in: a full
+        // crossfade ghosted two different row layouts over each other at the same positions.
+        let out_p = if animating { (t * 4.0).min(1.0) } else { 1.0 };
+        let in_p = if animating {
+            ((t - 0.12) / 0.88).clamp(0.0, 1.0)
+        } else {
+            1.0
+        };
+        let old_a = a * (1.0 - out_p);
+        let old_dx = -dir * 10.0 * out_p;
+        let in_a = a * in_p;
+        let in_dx = dir * 14.0 * (1.0 - in_p);
+
+        // outgoing pane first (leaves quickly), then the incoming active pane
+        if animating && old_a > 0.001 {
+            if let Some(old) = prev {
+                let old_scroll = self.settings_prev_scroll;
+                let mut discard = Vec::new();
+                self.draw_settings_pane(
+                    pm, cx, ix, iy, iw, ih, old_a, old, old_scroll, old_dx, false,
+                    &mut discard,
+                );
+            }
+        }
+        self.draw_settings_pane(
+            pm, cx, ix, iy, iw, ih, in_a, cur, 0.0, in_dx, true, hits,
+        );
+
+        // solid header background hides scrolled rows; headers fade/slide over it
+        let cover = crate::appearance::surface_bg(cx.cfg.appearance, th.c[0]);
+        fill_rect(pm, pane_x, iy, pane_w, 88.0, rgba(cover, a));
+        if animating && old_a > 0.001 {
+            if let Some(old) = prev {
+                self.draw_settings_header(pm, cx, px0, iy, pw, old_a, old, old_dx);
+            }
+        }
+        self.draw_settings_header(pm, cx, px0, iy, pw, in_a, cur, in_dx);
+    }
+
+    /// Draw the rows (or audio device list) of one Settings view. `interactive` updates the
+    /// shared scroll state and pushes hits; the outgoing pane during a transition passes false.
+    #[allow(clippy::too_many_arguments)]
+    fn draw_settings_pane(
+        &mut self,
+        pm: &mut Pixmap,
+        cx: &Ctx,
+        ix: f32,
+        iy: f32,
+        iw: f32,
+        ih: f32,
+        a: f32,
+        view: SettingsView,
+        scroll_in: f32,
+        dx: f32,
+        interactive: bool,
+        hits: &mut Vec<Hit>,
+    ) {
+        let th = cx.theme;
+        let green = th.c[2];
+        let accent = th.c[5];
+        const SIDEBAR_W: f32 = 200.0;
+        let cat_idx = view.cat.min(crate::config::CATEGORIES.len().saturating_sub(1));
+        let px = ix + SIDEBAR_W + 28.0 + dx;
         let pw = (iw - SIDEBAR_W - 56.0).max(40.0);
         let top = iy + 88.0;
         let view_h = (ih - 88.0 - 20.0).max(0.0);
 
+        // in-Settings device picker subpage (audio output / input)
+        if let Some(page) = view.page {
+            use crate::dash::SetPage;
+            let (kind, devices, current) = match page {
+                SetPage::AudioOut => (
+                    0u8,
+                    &cx.dash.audio.sinks,
+                    &cx.dash.audio.default_sink,
+                ),
+                SetPage::AudioIn => (
+                    1u8,
+                    &cx.dash.audio.sources,
+                    &cx.dash.audio.default_source,
+                ),
+            };
+            let n = devices.len();
+            if n == 0 {
+                text_centered(
+                    pm,
+                    &cx.fonts.regular,
+                    13.0,
+                    px + pw / 2.0,
+                    top + view_h / 2.0,
+                    th.c[8],
+                    a,
+                    "No audio devices found",
+                );
+            } else {
+                let content = n as f32 * 56.0 + (n.saturating_sub(1) as f32) * 8.0;
+                let max_scroll = (content - view_h).max(0.0);
+                let shown = if interactive {
+                    self.dash_scroll = self.dash_scroll.clamp(0.0, max_scroll);
+                    self.dash_scroll_a.set(self.dash_scroll);
+                    self.settings_scroll_shown = self.dash_scroll_a.value().clamp(0.0, max_scroll);
+                    self.settings_scroll_shown
+                } else {
+                    scroll_in.clamp(0.0, max_scroll)
+                };
+                let mut y = top - shown;
+                for (i, dev) in devices.iter().enumerate() {
+                    let h = 56.0;
+                    if y + h > top - 4.0 && y < top + view_h {
+                        let hy = y.max(top);
+                        let hb = (y + h).min(top + view_h);
+                        let sel = !current.is_empty() && dev.name == *current;
+                        let hov = cx.hover == Some(Act::SetAudioDevice(kind, i as u16));
+                        let bg = if sel {
+                            rgba(accent, 0.17 * a)
+                        } else if hov {
+                            rgba([255, 255, 255], 0.09 * a)
+                        } else {
+                            rgba([255, 255, 255], 0.05 * a)
+                        };
+                        fill_rrect(pm, px, y, pw, h, 12.0, bg);
+                        let label = if dev.desc.is_empty() {
+                            dev.name.as_str()
+                        } else {
+                            dev.desc.as_str()
+                        };
+                        let room = if sel { pw - 32.0 - 36.0 } else { pw - 32.0 };
+                        let shown = elide(&cx.fonts.regular, 13.0, label, room.max(20.0));
+                        draw_text(
+                            pm,
+                            &cx.fonts.regular,
+                            13.0,
+                            px + 16.0,
+                            y + 21.0,
+                            th.c[15],
+                            a,
+                            &shown,
+                        );
+                        let sub = elide(&cx.fonts.regular, 11.0, &dev.name, room.max(20.0));
+                        draw_text(
+                            pm,
+                            &cx.fonts.regular,
+                            11.0,
+                            px + 16.0,
+                            y + 39.0,
+                            th.c[8],
+                            a * 0.95,
+                            &sub,
+                        );
+                        if sel {
+                            let kx = px + pw - 24.0;
+                            let ky = y + 28.0;
+                            fill_circle(pm, kx, ky, 9.0, rgba(accent, a));
+                            line(pm, kx - 3.5, ky, kx - 1.0, ky + 2.5, 1.8, rgba(th.c[0], a));
+                            line(pm, kx - 1.0, ky + 2.5, kx + 4.0, ky - 3.0, 1.8, rgba(th.c[0], a));
+                        }
+                        if hb > hy {
+                            hits.push(Hit {
+                                x: px,
+                                y: hy,
+                                w: pw,
+                                h: hb - hy,
+                                act: Act::SetAudioDevice(kind, i as u16),
+                            });
+                        }
+                    }
+                    y += h + 8.0;
+                }
+            }
+            return;
+        }
+
         // rows (drawn before the header cover so scrolled rows slide under it)
-        let rows = cat.rows;
+        let rows = crate::config::CATEGORIES[cat_idx].rows;
         let content: f32 = rows
             .iter()
             .map(crate::config::row_height)
             .sum::<f32>()
             + 8.0 * (rows.len().saturating_sub(1)) as f32;
         let max_scroll = (content - view_h).max(0.0);
-        self.dash_scroll = self.dash_scroll.clamp(0.0, max_scroll);
-        self.dash_scroll_a.set(self.dash_scroll);
-        let mut y = top - self.dash_scroll_a.value().clamp(0.0, max_scroll);
+        let shown = if interactive {
+            self.dash_scroll = self.dash_scroll.clamp(0.0, max_scroll);
+            self.dash_scroll_a.set(self.dash_scroll);
+            self.settings_scroll_shown = self.dash_scroll_a.value().clamp(0.0, max_scroll);
+            self.settings_scroll_shown
+        } else {
+            scroll_in.clamp(0.0, max_scroll)
+        };
+        let mut y = top - shown;
 
         for row in rows {
             let h = crate::config::row_height(row);
@@ -3993,6 +4329,11 @@ impl Island {
                         let knob = match row.id {
                             crate::config::T_WIFI => self.toggles[0].value(),
                             crate::config::T_BT => self.toggles[1].value(),
+                            crate::config::T_AIRPLANE => self.toggles[3].value(),
+                            crate::config::T_GTK => self.toggles[4].value(),
+                            crate::config::T_MIC_MUTE => self.toggles[5].value(),
+                            crate::config::T_ANIM => self.toggles[6].value(),
+                            crate::config::T_BLUR => self.toggles[7].value(),
                             crate::config::T_MUTE => self.knob_mute.value(),
                             id => self
                                 .knob_set
@@ -4160,14 +4501,21 @@ impl Island {
                         }
                     }
                     crate::config::RowKind::Slider => {
-                        let kind = if row.id == crate::config::S_BRIGHT { 0u8 } else { 1u8 };
+                        let (kind, px_max) = match row.id {
+                            crate::config::S_BRIGHT => (0u8, 0.0),
+                            crate::config::S_VOLUME => (1u8, 0.0),
+                            crate::config::S_GAPS => (2u8, crate::hypr::GAPS_MAX),
+                            crate::config::S_ROUNDING => (3u8, crate::hypr::ROUNDING_MAX),
+                            _ => (1u8, 0.0),
+                        };
                         let hov = cx.hover == Some(Act::Slider(kind));
                         let bg = if hov { 0.09 } else { 0.05 };
                         fill_rrect(pm, px, y, pw, h, 12.0, rgba([255, 255, 255], bg * a));
-                        let level = if kind == 0 {
-                            self.sl_bright.value()
-                        } else {
-                            self.sl_vol.value()
+                        let level = match kind {
+                            0 => self.sl_bright.value(),
+                            1 => self.sl_vol.value(),
+                            2 => self.sl_gaps.value(),
+                            _ => self.sl_rounding.value(),
                         };
                         let level = level.clamp(0.0, 1.0);
                         draw_text(
@@ -4182,6 +4530,8 @@ impl Island {
                         );
                         let val = if kind == 1 && cx.muted {
                             "Muted".to_string()
+                        } else if kind >= 2 {
+                            format!("{} px", (level * px_max).round() as i32)
                         } else {
                             format!("{}%", (level * 100.0).round() as i32)
                         };
@@ -4231,8 +4581,13 @@ impl Island {
                     }
                     crate::config::RowKind::Action => {
                         let hov = cx.hover == Some(Act::SetAction(row.id));
-                        let bg = if hov { 0.09 } else { 0.05 };
-                        fill_rrect(pm, px, y, pw, h, 12.0, rgba([255, 255, 255], bg * a));
+                        let armed = cx.dash.set_armed == Some(row.id);
+                        let bg = if armed {
+                            rgba(th.c[1], 0.14 * a)
+                        } else {
+                            rgba([255, 255, 255], if hov { 0.09 } else { 0.05 } * a)
+                        };
+                        fill_rrect(pm, px, y, pw, h, 12.0, bg);
                         let ty = if hint.is_empty() { y + h / 2.0 } else { y + 20.0 };
                         draw_text(
                             pm,
@@ -4244,7 +4599,7 @@ impl Island {
                             a,
                             row.label,
                         );
-                        let val = match row.id {
+                        let mut val = match row.id {
                             crate::config::A_WIFI => {
                                 if cx.dash.wifi_enabled {
                                     cx.dash.wifi_ssid.clone()
@@ -4259,12 +4614,34 @@ impl Island {
                                     "Off".to_string()
                                 }
                             }
+                            crate::config::A_WIFI_DISC => {
+                                if cx.dash.wifi_enabled
+                                    && !cx.dash.wifi_ssid.is_empty()
+                                    && cx.dash.wifi_ssid != "Disconnected"
+                                {
+                                    cx.dash.wifi_ssid.clone()
+                                } else {
+                                    "Not connected".to_string()
+                                }
+                            }
+                            crate::config::A_AUDIO_OUT => cx.dash.audio.default_sink_desc(),
+                            crate::config::A_AUDIO_IN => cx.dash.audio.default_source_desc(),
+                            crate::config::A_CLEAR_NOTIF => {
+                                if cx.notifs.is_empty() {
+                                    String::new()
+                                } else {
+                                    format!("{} stored", cx.notifs.len())
+                                }
+                            }
                             _ => String::new(),
                         };
+                        if armed {
+                            val = "Click again to confirm".to_string();
+                        }
                         let chev_x = px + pw - 16.0;
                         let mut right_edge = chev_x - 8.0;
                         if !val.is_empty() {
-                            let shown = elide(&cx.fonts.regular, 12.0, &val, 160.0);
+                            let shown = elide(&cx.fonts.regular, 12.0, &val, 190.0);
                             let vw = text_width(&cx.fonts.regular, 12.0, &shown);
                             draw_text(
                                 pm,
@@ -4272,7 +4649,7 @@ impl Island {
                                 12.0,
                                 chev_x - 12.0 - vw,
                                 ty,
-                                th.c[8],
+                                if armed { th.c[1] } else { th.c[8] },
                                 a,
                                 &shown,
                             );
@@ -4303,25 +4680,70 @@ impl Island {
                             });
                         }
                     }
+                    crate::config::RowKind::Info => {
+                        fill_rrect(pm, px, y, pw, h, 12.0, rgba([255, 255, 255], 0.05 * a));
+                        let ty = y + h / 2.0;
+                        draw_text(
+                            pm,
+                            &cx.fonts.regular,
+                            13.0,
+                            px + 16.0,
+                            ty,
+                            th.c[15],
+                            a,
+                            row.label,
+                        );
+                        let val = match row.id {
+                            crate::config::I_BATTERY => match cx.batt {
+                                Some(b) => format!(
+                                    "{}%{}",
+                                    b.pct,
+                                    if b.charging { " / Charging" } else { "" }
+                                ),
+                                None => "No battery".to_string(),
+                            },
+                            _ => String::new(),
+                        };
+                        if !val.is_empty() {
+                            let shown = elide(&cx.fonts.regular, 12.0, &val, 190.0);
+                            let vw = text_width(&cx.fonts.regular, 12.0, &shown);
+                            draw_text(
+                                pm,
+                                &cx.fonts.regular,
+                                12.0,
+                                px + pw - 16.0 - vw,
+                                ty,
+                                th.c[8],
+                                a,
+                                &shown,
+                            );
+                        }
+                    }
                 }
             }
             y += h + 8.0;
         }
 
-        // header cover + content header drawn last so scrolled rows slide under it
-        let cover = crate::appearance::surface_bg(cx.cfg.appearance, th.c[0]);
-        fill_rect(pm, ix + SIDEBAR_W + 1.0, iy, iw - SIDEBAR_W - 1.0, 88.0, rgba(cover, a));
-        Self::bold(pm, cx, 20.0, px, iy + 34.0, th.c[15], a, cat.name);
-        draw_text(
-            pm,
-            &cx.fonts.regular,
-            12.0,
-            px,
-            iy + 58.0,
-            th.c[8],
-            a,
-            cat.desc,
-        );
+    }
+
+    /// Draw the solid header cover plus the view title/subtitle for one pane.
+    #[allow(clippy::too_many_arguments)]
+    fn draw_settings_header(
+        &self,
+        pm: &mut Pixmap,
+        cx: &Ctx,
+        px0: f32,
+        iy: f32,
+        pw: f32,
+        a: f32,
+        view: SettingsView,
+        dx: f32,
+    ) {
+        let th = cx.theme;
+        let px = px0 + dx;
+        let (title, desc) = settings_view_text(view);
+        Self::bold(pm, cx, 20.0, px, iy + 34.0, th.c[15], a, title);
+        draw_text(pm, &cx.fonts.regular, 12.0, px, iy + 58.0, th.c[8], a, desc);
         line(
             pm,
             px,
@@ -4331,6 +4753,26 @@ impl Island {
             1.0,
             rgba([255, 255, 255], 0.06 * a),
         );
+    }
+}
+
+fn settings_view_text(view: SettingsView) -> (&'static str, &'static str) {
+    if let Some(page) = view.page {
+        use crate::dash::SetPage;
+        match page {
+            SetPage::AudioOut => (
+                "Output device",
+                "Choose the default speaker or headphones.",
+            ),
+            SetPage::AudioIn => (
+                "Input device",
+                "Choose the default microphone or capture source.",
+            ),
+        }
+    } else {
+        let cat = &crate::config::CATEGORIES
+            [view.cat.min(crate::config::CATEGORIES.len().saturating_sub(1))];
+        (cat.name, cat.desc)
     }
 }
 
@@ -5004,7 +5446,8 @@ fn draw_timer_bubble(pm: &mut Pixmap, cx: &Ctx, x: f32, y: f32) {
     let th = cx.theme;
     let t = cx.timer;
     let (mx, my) = (x + 16.0, y + 16.0);
-    fill_circle(pm, mx, my, 16.0, rgba(th.c[0], 1.0));
+    let bg = crate::appearance::surface_bg(cx.cfg.appearance, th.c[0]);
+    fill_circle(pm, mx, my, 16.0, rgba(bg, 1.0));
     stroke_rrect(
         pm,
         x + 0.5,
@@ -5104,6 +5547,13 @@ fn cat_icon(pm: &mut Pixmap, kind: crate::config::CatIcon, cx: f32, cy: f32, s: 
             stroke_rrect(pm, cx - h, cy - h * 0.9, s, h * 0.75, h * 0.38, 1.6, c);
             stroke_rrect(pm, cx - h, cy + h * 0.15, s, h * 0.75, h * 0.38, 1.6, c);
         }
+        CatIcon::Bell => {
+            arc_stroke(pm, cx, cy - 1.0, h * 0.8, 180.0, 360.0, 1.6, c);
+            line(pm, cx - h * 0.8, cy - 1.0, cx - h, cy + h * 0.75, 1.6, c);
+            line(pm, cx + h * 0.8, cy - 1.0, cx + h, cy + h * 0.75, 1.6, c);
+            line(pm, cx - h * 1.2, cy + h * 0.75, cx + h * 1.2, cy + h * 0.75, 1.6, c);
+            fill_circle(pm, cx, cy + h * 1.05, h * 0.18, c);
+        }
         CatIcon::Appearance => {
             stroke_rrect(pm, cx - h, cy - h, s, s, h * 0.5, 1.6, c);
             fill_circle(pm, cx, cy, h * 0.35, c);
@@ -5146,6 +5596,11 @@ fn cat_icon(pm: &mut Pixmap, kind: crate::config::CatIcon, cx: f32, cy: f32, s: 
         CatIcon::Sound => {
             draw_speaker(pm, cx, cy, 0.6, false, c);
         }
+        CatIcon::Desktop => {
+            stroke_rrect(pm, cx - h * 1.05, cy - h * 0.8, s * 1.05, h * 1.1, h * 0.2, 1.6, c);
+            line(pm, cx, cy + h * 0.3, cx, cy + h * 0.85, 1.6, c);
+            line(pm, cx - h * 0.55, cy + h * 0.85, cx + h * 0.55, cy + h * 0.85, 1.6, c);
+        }
         CatIcon::System => {
             arc_stroke(pm, cx, cy + 1.0, h * 0.8, -55.0, 235.0, 1.6, c);
             line(pm, cx, cy - h * 0.95, cx, cy - h * 0.05, 1.6, c);
@@ -5185,7 +5640,8 @@ fn slider(
     let (tx, ty, tw, tH) = (x + 4.0, y + 4.0, w - 8.0, 52.0);
     let fw = (tw * value.clamp(0.0, 1.0)).max(tH);
     fill_rrect(pm, tx, ty, fw, tH, 12.0, rgba(th.c[2], a));
-    let ic = rgba(th.c[0], a);
+    let bg = crate::appearance::surface_bg(cx.cfg.appearance, th.c[0]);
+    let ic = rgba(bg, a);
     if kind == 0 {
         draw_sun(pm, tx + 26.0, ty + 26.0, value, ic);
     } else {
@@ -6180,5 +6636,89 @@ mod tests {
         let lyric_max = 1000.0_f32;
         assert!(lyric_max + 2.0 * crate::appearance::CURVED_NOTCH_FLARE_X < SURF_W as f32);
     }
+
+
+
+
+    #[test]
+    fn settings_navigation_transitions_the_content_pane_not_the_window() {
+        let _g = crate::gfx::lock_render();
+        let mut fx = Fx::new(crate::appearance::Appearance::Classic);
+        let mut isl = Island::new();
+        isl.set_state(St::Settings, &fx.now);
+        fx.dash.set_cat = 0;
+        {
+            let cx = fx.ctx();
+            for _ in 0..35 {
+                isl.retarget(&cx);
+                isl.step(1.0 / 60.0);
+            }
+        }
+        assert!(isl.settings_view.is_some());
+        // switching category snapshots the outgoing page and starts the 230 ms OutCubic fade
+        fx.dash.set_cat = 7;
+        isl.snap_dash_scroll();
+        isl.pulse();
+        {
+            let cx = fx.ctx();
+            isl.retarget(&cx);
+        }
+        assert!(isl.settings_prev.is_some());
+        assert_eq!(isl.settings_dir, 1.0);
+        assert!(isl.animating(), "the pane transition must keep drawing frames");
+        {
+            let cx = fx.ctx();
+            for _ in 0..25 {
+                isl.retarget(&cx);
+                isl.step(1.0 / 60.0);
+            }
+            isl.retarget(&cx);
+        }
+        assert!(isl.settings_prev.is_none(), "the outgoing pane is dropped when done");
+        // drill-in / back directions
+        fx.dash.set_cat = 8;
+        fx.dash.set_page = Some(crate::dash::SetPage::AudioOut);
+        isl.pulse();
+        {
+            let cx = fx.ctx();
+            isl.retarget(&cx);
+        }
+        assert_eq!(isl.settings_dir, 1.0);
+        fx.dash.set_page = None;
+        isl.pulse();
+        {
+            let cx = fx.ctx();
+            isl.retarget(&cx);
+        }
+        assert_eq!(isl.settings_dir, -1.0);
+    }
+
+
+    #[test]
+    fn settings_sidebar_is_an_inset_rail_in_notch_presets() {
+        let _g = crate::gfx::lock_render();
+        crate::gfx::set_gscale(1.0);
+        let mut fx = Fx::new(crate::appearance::Appearance::Notch);
+        fx.dash.set_cat = 2;
+        let mut isl = Island::new();
+        let mut pm = Pixmap::new(SURF_W, SURF_H).unwrap();
+        isl.set_state(St::Settings, &fx.now);
+        let cx = fx.ctx();
+        for _ in 0..35 {
+            isl.retarget(&cx);
+            isl.step(1.0 / 60.0);
+            let _ = isl.render(&mut pm, &cx);
+        }
+        let (ax, ay, _aw, ah) = isl.rect();
+        // The inset rounded rail carries the lighter tint ...
+        let rail = pm.pixel((ax + 100.0) as u32, (ay + ah - 20.0) as u32).unwrap();
+        assert!(rail.red() > 10, "sidebar rail tint missing: {rail:?}");
+        // ... while the panel margin below/left of the rail stays the plain panel black.
+        let below = pm.pixel((ax + 100.0) as u32, (ay + ah - 5.0) as u32).unwrap();
+        let left = pm.pixel((ax + 5.0) as u32, (ay + ah / 2.0) as u32).unwrap();
+        assert!(below.red() < 10, "rail should not touch the panel bottom: {below:?}");
+        assert!(left.red() < 10, "rail should stay inset from the panel left: {left:?}");
+    }
+
 
 }

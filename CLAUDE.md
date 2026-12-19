@@ -556,22 +556,50 @@ writes only when the user changes a setting.
 
 The gear button at the dashboard's top right opens `St::Settings`, a full settings window
 (760 x 520, radius 28, `own_surface`): a 200 px sidebar of categories from `config::CATEGORIES`
-grouped into `ISLAND` (Islands, Appearance, Time, System Tray, Agent, Folders) and `SYSTEM`
-(Network, Sound & Display, Power), plus a scrolling content pane with the selected category's
-rows. `Dash::set_cat` holds the selected category; `Act::SetCat(i)` switches it with the
-dashboard `pulse` fade. Back / Esc returns to the dashboard (Esc first cancels a text edit). The
-window uses the normal 400 ms OutQuint morph and content cross-fade. Rows carry an optional hint
-line; `RowKind::Slider` rows drag the shared brightness/volume state (same `Act::Slider` drag
-path as the dashboard cards), and `RowKind::Action` rows navigate or run a session action.
+grouped into `ISLAND` (Islands, Notifications, Appearance, Time, System Tray, Agent, Folders) and
+`SYSTEM` (Network, Sound & Display, Desktop, Power), plus a scrolling content pane with the
+selected category's rows (sidebar rows are 32 px / 33 px step so all 11 fit above the footer).
+`setting.md` documents the full control-center design. `Dash::set_cat` holds the selected
+category; `Act::SetCat(i)` switches it with the dashboard `pulse` fade. Back / Esc first cancels
+a text edit, then closes an in-Settings audio device subpage (`Dash::set_page`), then returns to
+the dashboard. The window uses the normal 400 ms OutQuint morph and content cross-fade. Rows
+carry an optional hint line; `RowKind::Slider` rows drag the shared brightness/volume/gaps/
+rounding state (same `Act::Slider` drag path as the dashboard cards, kinds 0..3), `RowKind::Info`
+rows are read-only status (battery), and `RowKind::Action` rows navigate or run a session action.
 Toggle changes apply immediately through `App::apply_config()` (island toggles), or live through
 the system backends:
 
-- **Network**: Wi-Fi / Bluetooth radio toggles (`T_WIFI`, `T_BT`) plus action rows that open the
-dashboard's Wi-Fi / Bluetooth management views (`A_WIFI`, `A_BT`). Entering Settings polls
-`wifi_status` + `bt_poll` and the `DashPoll` timer keeps them fresh; `on_net` accepts `NetMsg`
-updates while Settings is open, not just Dashboard.
-- **Sound & Display**: `S_VOLUME` / `S_BRIGHT` sliders and the `T_MUTE` toggle (`wpctl set-mute`).
-- **Power**: `A_LOCK` (`hyprlock`) and `A_POWER` (opens `St::Power`).
+- **Notifications**: `T_DND` / `T_POPUPS` config toggles suppress `show_pill()` in `on_notif`
+while still storing history; `A_CLEAR_NOTIF` empties the store.
+- **Network**: Wi-Fi / Bluetooth radio toggles (`T_WIFI`, `T_BT`), airplane mode (`T_AIRPLANE`
+flips both radios), disconnect Wi-Fi (`A_WIFI_DISC`), and action rows that open the dashboard's
+Wi-Fi / Bluetooth management views (`A_WIFI`, `A_BT`). Entering Settings polls `wifi_status` +
+`bt_poll` and the `DashPoll` timer keeps them fresh; `on_net` accepts `NetMsg` updates while
+Settings is open, not just Dashboard.
+- **Sound & Display**: `S_VOLUME` / `S_BRIGHT` sliders, `T_MUTE`, `T_MIC_MUTE`, output/input
+device picker subpages (`A_AUDIO_OUT` / `A_AUDIO_IN` -> `Dash::set_page`) backed by `audio.rs`
+(`pactl list sinks/sources`, monitor filtering, `pactl set-default-*`, `wpctl` mic mute).
+- **Appearance**: also `T_GTK` (GTK `color-scheme` via `gsettings`).
+- **Folders**: also `A_OPEN_WALL` / `A_OPEN_GIF` quick-open actions.
+- **Desktop**: runtime Hyprland controls via `hyprctl repl 'hl.config({...})'` and `hyprctl
+getoption` (`T_ANIM`, `T_BLUR`, `S_GAPS`, `S_ROUNDING`, `A_HYPR_RELOAD`); runtime-only, not
+persisted. `gaps_out` reads as `css gap data:` on Hyprland 0.57.
+- **Power**: battery info, `A_LOCK` (`hyprlock`), `A_SUSPEND`, `A_POWER` (opens `St::Power`), and
+two-step confirmed `A_REBOOT` / `A_POWEROFF` (`Dash::set_armed`, clears on category/page/leave).
+
+In Notch/Curved Notch the Settings sidebar is redesigned as a floating rounded rail inset 15 px
+inside the black panel (10 px inside the padded content rect): rounded card background + hairline
+border, no vertical divider, with its own header/category/footer insets parallel to the panel's
+rounded bottom corners. Classic keeps the flat full-height column and divider. `appearance::style`
+/ `surface_bg` use the same near-black `NOTCH_BG` for Classic and Notch so switching presets does
+not change the panel's black.
+
+Settings navigation keeps the sidebar and window background opaque and transitions only the content
+pane (`Island::draw_settings_pane`): the outgoing page leaves quickly, then the incoming page slides
+~14 px from the navigation direction and fades in using the existing 230 ms OutCubic `pulse`.
+Never multiply the whole Settings window (sidebar included) by `pulse`; that made category switches
+blink the entire panel. The audio device subpage uses the same transition with a horizontal
+drill-in/back direction.
 
 - island rotation flags (`Island::set_enabled` for omni/music/visualizer/timer),
 - 24-hour clock (`timeinfo::set_24h`, every clock reads it on draw),

@@ -3,6 +3,11 @@
 use std::io::{Read, Write};
 use std::os::unix::net::UnixStream;
 use std::path::PathBuf;
+use std::process::{Command, Stdio};
+
+/// Slider ranges for the runtime Hyprland controls exposed in Settings.
+pub const GAPS_MAX: f32 = 40.0;
+pub const ROUNDING_MAX: f32 = 24.0;
 
 pub struct Hypr {
     pub ids: Vec<i32>,
@@ -23,6 +28,81 @@ fn request(cmd: &str) -> Option<String> {
     let mut out = String::new();
     s.read_to_string(&mut out).ok()?;
     Some(out)
+}
+
+fn parse_option(text: &str) -> Option<i32> {
+    for line in text.lines() {
+        let l = line.trim();
+        if let Some(v) = l.strip_prefix("int:") {
+            return v.trim().parse().ok();
+        }
+        if let Some(v) = l.strip_prefix("bool:") {
+            return Some(if v.trim() == "true" { 1 } else { 0 });
+        }
+        if let Some(v) = l.strip_prefix("css gap data:") {
+            return v.split_whitespace().next()?.parse().ok();
+        }
+    }
+    None
+}
+
+/// Raw `getoption` as an integer/bool value (bool is 0/1).
+pub fn get_option(key: &str) -> Option<i32> {
+    parse_option(&request(&format!("getoption {key}"))?)
+}
+
+pub fn get_gaps() -> Option<f32> {
+    get_option("general:gaps_out").map(|v| v as f32)
+}
+
+pub fn get_rounding() -> Option<f32> {
+    get_option("decoration:rounding").map(|v| v as f32)
+}
+
+pub fn get_bool(key: &str) -> Option<bool> {
+    get_option(key).map(|v| v != 0)
+}
+
+fn run(prog: &'static str, args: Vec<String>) {
+    let _ = std::thread::Builder::new()
+        .name("hypr-cmd".into())
+        .spawn(move || {
+            let _ = Command::new(prog)
+                .args(args)
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .status();
+        });
+}
+
+/// Apply a runtime option through Hyprland's Lua config API.
+pub fn eval_lua(code: String) {
+    run("hyprctl", vec!["repl".into(), code]);
+}
+
+pub fn set_gaps(px: i32) {
+    let px = px.clamp(0, GAPS_MAX as i32);
+    eval_lua(format!("hl.config({{ general = {{ gaps_out = {px} }} }})"));
+}
+
+pub fn set_rounding(px: i32) {
+    let px = px.clamp(0, ROUNDING_MAX as i32);
+    eval_lua(format!("hl.config({{ decoration = {{ rounding = {px} }} }})"));
+}
+
+pub fn set_animations(on: bool) {
+    eval_lua(format!("hl.config({{ animations = {{ enabled = {on} }} }})"));
+}
+
+pub fn set_blur(on: bool) {
+    eval_lua(format!(
+        "hl.config({{ decoration = {{ blur = {{ enabled = {on} }} }} }})"
+    ));
+}
+
+pub fn reload() {
+    run("hyprctl", vec!["reload".into()]);
 }
 
 pub fn open_events() -> Option<UnixStream> {
@@ -103,5 +183,19 @@ impl Hypr {
         } else {
             (false, false)
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::parse_option;
+
+    #[test]
+    fn parses_hyprland_getoption_outputs() {
+        assert_eq!(parse_option("int: 10\nset: true"), Some(10));
+        assert_eq!(parse_option("bool: true\nset: false"), Some(1));
+        assert_eq!(parse_option("bool: false\nset: true"), Some(0));
+        assert_eq!(parse_option("css gap data: 3 3 3 3\nset: true"), Some(3));
+        assert_eq!(parse_option("unknown"), None);
     }
 }

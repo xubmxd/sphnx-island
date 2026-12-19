@@ -12,6 +12,13 @@ pub enum DView {
     BtDetail,
 }
 
+/// In-Settings device picker subpage.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum SetPage {
+    AudioOut,
+    AudioIn,
+}
+
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Flow {
     Password,
@@ -45,6 +52,17 @@ pub struct Dash {
     pub set_cat: usize,
     pub set_edit: Option<u8>,
     pub set_buf: String,
+    /// Settings: audio device subpage, armed destructive action and cached GTK dark state.
+    pub set_page: Option<SetPage>,
+    pub set_armed: Option<u8>,
+    pub gtk_dark: Option<bool>,
+    /// Live PipeWire sink/source state for the Settings audio rows and device list.
+    pub audio: crate::audio::AudioState,
+    /// Settings -> Desktop: normalized runtime Hyprland gaps / rounding and effect toggles.
+    pub gaps: f32,
+    pub rounding: f32,
+    pub hypr_anim: Option<bool>,
+    pub hypr_blur: Option<bool>,
 }
 
 impl Dash {
@@ -71,6 +89,14 @@ impl Dash {
             set_cat: 0,
             set_edit: None,
             set_buf: String::new(),
+            set_page: None,
+            set_armed: None,
+            gtk_dark: None,
+            audio: crate::audio::AudioState::default(),
+            gaps: 0.0,
+            rounding: 0.0,
+            hypr_anim: None,
+            hypr_blur: None,
         }
     }
 
@@ -91,6 +117,11 @@ impl Dash {
         self.set_cat = 0;
         self.set_edit = None;
         self.set_buf.clear();
+        self.set_page = None;
+        self.set_armed = None;
+        self.gtk_dark = None;
+        self.hypr_anim = None;
+        self.hypr_blur = None;
     }
 
     pub fn set_bt(&mut self, available: bool, powered: bool, mut devices: Vec<BtDevice>) {

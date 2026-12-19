@@ -53,6 +53,10 @@ pub struct Config {
     pub agent_full_access: bool,
     /// shell command that starts the Python daemon (must end in --serve)
     pub agent_cmd: String,
+    /// suppress notification popups while still storing history
+    pub dnd: bool,
+    /// show notification popups when DND is off
+    pub notification_popups: bool,
 }
 
 impl Default for Config {
@@ -71,6 +75,8 @@ impl Default for Config {
             agent_full_access: false,
             agent_cmd: "python3 ~/Desktop/personal/projects/custom-agent/agent.py --serve"
                 .to_string(),
+            dnd: false,
+            notification_popups: true,
         }
     }
 }
@@ -146,6 +152,8 @@ pub enum RowKind {
     Slider,
     /// Opens another view or runs a one-shot action (network pages, power menu).
     Action,
+    /// Read-only status row (battery, etc.).
+    Info,
 }
 
 pub struct Row {
@@ -167,20 +175,44 @@ pub const T_AGENT: u8 = 7;
 pub const T_AGENT_AUTO: u8 = 8;
 pub const T_AGENT_FULL: u8 = 9;
 pub const T_VISUAL: u8 = 10;
-pub const TOGGLES: usize = 11;
+pub const T_DND: u8 = 11;
+pub const T_POPUPS: u8 = 12;
+pub const TOGGLES: usize = 13;
+pub const X_WALLPAPER: u8 = 20;
+pub const X_GIF: u8 = 21;
+pub const X_AGENT_CMD: u8 = 22;
+pub const C_APPEARANCE: u8 = 0;
+/// Live system toggles (not persisted in config.json).
 pub const T_WIFI: u8 = 100;
 pub const T_BT: u8 = 101;
 pub const T_MUTE: u8 = 102;
+pub const T_AIRPLANE: u8 = 103;
+pub const T_MIC_MUTE: u8 = 104;
+pub const T_GTK: u8 = 105;
+pub const T_ANIM: u8 = 106;
+pub const T_BLUR: u8 = 107;
+/// Live system sliders.
 pub const S_VOLUME: u8 = 110;
 pub const S_BRIGHT: u8 = 111;
+pub const S_GAPS: u8 = 112;
+pub const S_ROUNDING: u8 = 113;
+/// Action rows.
 pub const A_WIFI: u8 = 120;
 pub const A_BT: u8 = 121;
 pub const A_POWER: u8 = 122;
 pub const A_LOCK: u8 = 123;
-pub const X_WALLPAPER: u8 = 11;
-pub const X_GIF: u8 = 12;
-pub const X_AGENT_CMD: u8 = 13;
-pub const C_APPEARANCE: u8 = 0;
+pub const A_WIFI_DISC: u8 = 124;
+pub const A_SUSPEND: u8 = 125;
+pub const A_REBOOT: u8 = 126;
+pub const A_POWEROFF: u8 = 127;
+pub const A_CLEAR_NOTIF: u8 = 128;
+pub const A_OPEN_WALL: u8 = 129;
+pub const A_OPEN_GIF: u8 = 130;
+pub const A_AUDIO_OUT: u8 = 131;
+pub const A_AUDIO_IN: u8 = 132;
+pub const A_HYPR_RELOAD: u8 = 133;
+/// Read-only info rows.
+pub const I_BATTERY: u8 = 140;
 
 const fn r(kind: RowKind, label: &'static str, id: u8) -> Row {
     Row {
@@ -204,6 +236,7 @@ const fn rh(kind: RowKind, label: &'static str, id: u8, hint: &'static str) -> R
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum CatIcon {
     Islands,
+    Bell,
     Appearance,
     Time,
     Tray,
@@ -211,6 +244,7 @@ pub enum CatIcon {
     Folders,
     Network,
     Sound,
+    Desktop,
     System,
 }
 
@@ -226,7 +260,7 @@ pub struct Category {
 
 /// The settings window, sidebar top to bottom. The first group configures the island shell, the
 /// second controls the machine itself. Add a row to a category here + its getter/setter below.
-pub const CATEGORIES: [Category; 9] = [
+pub const CATEGORIES: [Category; 11] = [
     Category {
         name: "Islands",
         group: "ISLAND",
@@ -241,6 +275,34 @@ pub const CATEGORIES: [Category; 9] = [
         ],
     },
     Category {
+        name: "Notifications",
+        group: "ISLAND",
+        icon: CatIcon::Bell,
+        desc: "Popup behavior and notification history.",
+        rows: &[
+            r(RowKind::Section, "BEHAVIOR", 0),
+            rh(
+                RowKind::Toggle,
+                "Do not disturb",
+                T_DND,
+                "Suppress popups; keep notifications in history",
+            ),
+            rh(
+                RowKind::Toggle,
+                "Notification popups",
+                T_POPUPS,
+                "Show a pill when a notification arrives",
+            ),
+            r(RowKind::Section, "HISTORY", 0),
+            rh(
+                RowKind::Action,
+                "Clear notification history",
+                A_CLEAR_NOTIF,
+                "Remove every stored notification",
+            ),
+        ],
+    },
+    Category {
         name: "Appearance",
         group: "ISLAND",
         icon: CatIcon::Appearance,
@@ -248,6 +310,12 @@ pub const CATEGORIES: [Category; 9] = [
         rows: &[
             rh(RowKind::Choice, "Appearance", C_APPEARANCE, "Classic, Notch or Curved Notch"),
             rh(RowKind::Toggle, "Pywal colors", T_PYWAL, "Follow the pywal wallpaper palette"),
+            rh(
+                RowKind::Toggle,
+                "GTK dark style",
+                T_GTK,
+                "Dark color scheme for GTK applications",
+            ),
         ],
     },
     Category {
@@ -309,6 +377,19 @@ pub const CATEGORIES: [Category; 9] = [
         rows: &[
             r(RowKind::Text, "Wallpapers", X_WALLPAPER),
             r(RowKind::Text, "GIFs", X_GIF),
+            r(RowKind::Section, "QUICK OPEN", 0),
+            rh(
+                RowKind::Action,
+                "Open wallpaper picker",
+                A_OPEN_WALL,
+                "Browse categories and wallpapers",
+            ),
+            rh(
+                RowKind::Action,
+                "Open GIF picker",
+                A_OPEN_GIF,
+                "Browse local GIF wallpapers",
+            ),
         ],
     },
     Category {
@@ -325,6 +406,12 @@ pub const CATEGORIES: [Category; 9] = [
                 A_WIFI,
                 "Connect, disconnect or forget networks",
             ),
+            rh(
+                RowKind::Action,
+                "Disconnect Wi-Fi",
+                A_WIFI_DISC,
+                "Drop the current wireless connection",
+            ),
             rh(RowKind::Toggle, "Bluetooth", T_BT, "Bluetooth radio and device power"),
             rh(
                 RowKind::Action,
@@ -332,13 +419,20 @@ pub const CATEGORIES: [Category; 9] = [
                 A_BT,
                 "Pair, connect and manage devices",
             ),
+            r(RowKind::Section, "RADIOS", 0),
+            rh(
+                RowKind::Toggle,
+                "Airplane mode",
+                T_AIRPLANE,
+                "Turn Wi-Fi and Bluetooth off together",
+            ),
         ],
     },
     Category {
         name: "Sound & Display",
         group: "SYSTEM",
         icon: CatIcon::Sound,
-        desc: "Volume, mute and screen brightness.",
+        desc: "Audio devices, volume, microphone and screen brightness.",
         rows: &[
             r(RowKind::Section, "AUDIO", 0),
             r(RowKind::Slider, "Volume", S_VOLUME),
@@ -348,16 +442,67 @@ pub const CATEGORIES: [Category; 9] = [
                 T_MUTE,
                 "Silence the default audio output",
             ),
+            rh(
+                RowKind::Action,
+                "Output device",
+                A_AUDIO_OUT,
+                "Default speaker or headphones",
+            ),
+            rh(
+                RowKind::Action,
+                "Input device",
+                A_AUDIO_IN,
+                "Default microphone or capture source",
+            ),
+            rh(
+                RowKind::Toggle,
+                "Mute microphone",
+                T_MIC_MUTE,
+                "Silence the default audio input",
+            ),
             r(RowKind::Section, "DISPLAY", 0),
             r(RowKind::Slider, "Brightness", S_BRIGHT),
+        ],
+    },
+    Category {
+        name: "Desktop",
+        group: "SYSTEM",
+        icon: CatIcon::Desktop,
+        desc: "Runtime Hyprland gaps, rounding and effects (reset on logout).",
+        rows: &[
+            r(RowKind::Section, "HYPRLAND", 0),
+            rh(
+                RowKind::Toggle,
+                "Animations",
+                T_ANIM,
+                "Window and workspace animations",
+            ),
+            rh(
+                RowKind::Toggle,
+                "Blur",
+                T_BLUR,
+                "Compositor background blur",
+            ),
+            r(RowKind::Section, "LAYOUT", 0),
+            r(RowKind::Slider, "Window gaps", S_GAPS),
+            r(RowKind::Slider, "Corner rounding", S_ROUNDING),
+            r(RowKind::Section, "ACTIONS", 0),
+            rh(
+                RowKind::Action,
+                "Reload Hyprland config",
+                A_HYPR_RELOAD,
+                "Re-read the Hyprland configuration",
+            ),
         ],
     },
     Category {
         name: "Power",
         group: "SYSTEM",
         icon: CatIcon::System,
-        desc: "Session actions for the machine.",
+        desc: "Battery status and session power actions.",
         rows: &[
+            r(RowKind::Section, "STATUS", 0),
+            r(RowKind::Info, "Battery", I_BATTERY),
             r(RowKind::Section, "SESSION", 0),
             rh(
                 RowKind::Action,
@@ -367,9 +512,28 @@ pub const CATEGORIES: [Category; 9] = [
             ),
             rh(
                 RowKind::Action,
+                "Suspend",
+                A_SUSPEND,
+                "Suspend the machine to RAM",
+            ),
+            rh(
+                RowKind::Action,
                 "Power menu",
                 A_POWER,
                 "Lock, suspend, restart or power off",
+            ),
+            r(RowKind::Section, "POWER", 0),
+            rh(
+                RowKind::Action,
+                "Restart",
+                A_REBOOT,
+                "Reboot the machine (asks to confirm)",
+            ),
+            rh(
+                RowKind::Action,
+                "Power off",
+                A_POWEROFF,
+                "Shut the machine down (asks to confirm)",
             ),
         ],
     },
@@ -388,6 +552,8 @@ pub fn toggle_value(c: &Config, id: u8) -> bool {
         T_AGENT => c.agent_enabled,
         T_AGENT_AUTO => c.agent_auto,
         T_AGENT_FULL => c.agent_full_access,
+        T_DND => c.dnd,
+        T_POPUPS => c.notification_popups,
         _ => false,
     }
 }
@@ -405,6 +571,8 @@ pub fn toggle_set(c: &mut Config, id: u8, v: bool) {
         T_AGENT => c.agent_enabled = v,
         T_AGENT_AUTO => c.agent_auto = v,
         T_AGENT_FULL => c.agent_full_access = v,
+        T_DND => c.dnd = v,
+        T_POPUPS => c.notification_popups = v,
         _ => {}
     }
 }
@@ -453,7 +621,7 @@ pub fn row_height(row: &Row) -> f32 {
         RowKind::Section => 22.0,
         RowKind::Slider => 64.0,
         RowKind::Text => 58.0,
-        RowKind::Toggle | RowKind::Choice | RowKind::Action => {
+        RowKind::Toggle | RowKind::Choice | RowKind::Action | RowKind::Info => {
             if row.hint.is_empty() {
                 44.0
             } else {
@@ -476,6 +644,7 @@ mod tests {
         assert_eq!(c.gif_dir, "~/Pictures/gifs");
         assert!(c.agent_enabled && !c.agent_auto && !c.agent_full_access);
         assert!(c.agent_cmd.ends_with("--serve"));
+        assert!(!c.dnd && c.notification_popups);
         let c: Config = serde_json::from_str(r#"{"islands": {"lyrics": false}}"#).unwrap();
         assert!(!c.islands.lyrics && c.islands.music && c.islands.visualizer);
     }
@@ -519,16 +688,28 @@ mod tests {
 
     #[test]
     fn settings_are_grouped_into_island_and_system_pages() {
-        assert_eq!(CATEGORIES.len(), 9);
+        assert_eq!(CATEGORIES.len(), 11);
         let island = CATEGORIES.iter().filter(|c| c.group == "ISLAND").count();
         let system = CATEGORIES.iter().filter(|c| c.group == "SYSTEM").count();
-        assert_eq!((island, system), (6, 3));
+        assert_eq!((island, system), (7, 4));
+        let desktop = CATEGORIES.iter().find(|c| c.name == "Desktop").unwrap();
+        assert!(desktop.rows.iter().any(|r| r.id == S_GAPS));
+        assert!(desktop.rows.iter().any(|r| r.id == S_ROUNDING));
+        assert!(desktop.rows.iter().any(|r| r.id == T_ANIM));
+        assert!(desktop.rows.iter().any(|r| r.id == T_BLUR));
         let sound = CATEGORIES.iter().find(|c| c.name == "Sound & Display").unwrap();
         assert!(sound.rows.iter().any(|r| r.id == S_VOLUME));
         assert!(sound.rows.iter().any(|r| r.id == S_BRIGHT));
+        assert!(sound.rows.iter().any(|r| r.id == A_AUDIO_OUT));
+        assert!(sound.rows.iter().any(|r| r.id == A_AUDIO_IN));
+        assert!(sound.rows.iter().any(|r| r.id == T_MIC_MUTE));
         let net = CATEGORIES.iter().find(|c| c.name == "Network").unwrap();
         assert!(net.rows.iter().any(|r| r.id == T_WIFI));
         assert!(net.rows.iter().any(|r| r.id == T_BT));
+        assert!(net.rows.iter().any(|r| r.id == T_AIRPLANE));
+        let notif = CATEGORIES.iter().find(|c| c.name == "Notifications").unwrap();
+        assert!(notif.rows.iter().any(|r| r.id == T_DND));
+        assert!(notif.rows.iter().any(|r| r.id == T_POPUPS));
     }
 
     #[test]

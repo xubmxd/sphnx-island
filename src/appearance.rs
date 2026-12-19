@@ -98,7 +98,8 @@ pub const CURVED_NOTCH_EXPANDED_RADIUS: f32 = 48.0;
 /// of meeting it square, which is what makes the preset read as a curved notch.
 pub const CURVED_NOTCH_FLARE_X: f32 = 26.0;
 pub const CURVED_NOTCH_FLARE_Y: f32 = 46.0;
-/// Opaque near-black panel colour.
+/// Opaque near-black panel colour. Classic and both Notch presets share this exact black so the
+/// island does not visibly change shade when switching appearance presets.
 pub const NOTCH_BG: [u8; 3] = [6, 6, 8];
 /// Slightly raised neutral card colour used for content cards inside the notch.
 pub const NOTCH_CARD_BG: [u8; 3] = [18, 18, 22];
@@ -283,13 +284,11 @@ pub fn content_rect(
     }
 }
 
-/// Solid background used by content covers/headers inside the container. Notch modules must use
-/// the panel colour, not the theme's old panel slot, so scrolled content never leaves a tinted band.
-pub fn surface_bg(preset: Appearance, base: [u8; 3]) -> [u8; 3] {
-    match preset {
-        Appearance::Classic => base,
-        Appearance::Notch | Appearance::CurvedNotch => NOTCH_BG,
-    }
+/// Solid background used by content covers/headers inside the container. Every preset uses the
+/// same near-black panel colour, so scrolled content never leaves a tinted band and Classic matches
+/// the Notch's black.
+pub fn surface_bg(_preset: Appearance, _base: [u8; 3]) -> [u8; 3] {
+    NOTCH_BG
 }
 
 /// Raised card surface for panels stacked inside the container.
@@ -300,10 +299,10 @@ pub fn card_bg(preset: Appearance, base: [u8; 3]) -> [u8; 3] {
     }
 }
 
-pub fn style(preset: Appearance, base: [u8; 3]) -> SurfaceStyle {
+pub fn style(preset: Appearance, _base: [u8; 3]) -> SurfaceStyle {
     match preset {
         Appearance::Classic => SurfaceStyle {
-            bg: base,
+            bg: NOTCH_BG,
             bg_alpha: 1.0,
             border_alpha: 0.08,
             border_width: 1.0,
@@ -635,17 +634,17 @@ mod tests {
         let base = [32, 33, 40];
         let classic = style(Appearance::Classic, base);
         let notch = style(Appearance::Notch, base);
-        assert_eq!(classic.bg, base);
         assert_eq!(notch.bg, NOTCH_BG);
         assert_eq!(notch.bg_alpha, 1.0);
         assert_eq!(notch.border_alpha, 0.0);
         assert!(Appearance::Notch.top_attached());
         assert!(!Appearance::Classic.top_attached());
-        // Content covers/cards use neutral panel colours in Notch, theme colours in Classic.
+        // Both presets use the same near-black panel colour; cards keep their own surfaces.
         let themed = [11, 27, 14];
+        assert_eq!(classic.bg, NOTCH_BG);
         assert_eq!(surface_bg(Appearance::Notch, themed), NOTCH_BG);
         assert_eq!(card_bg(Appearance::Notch, themed), NOTCH_CARD_BG);
-        assert_eq!(surface_bg(Appearance::Classic, themed), themed);
+        assert_eq!(surface_bg(Appearance::Classic, themed), NOTCH_BG);
         assert_eq!(card_bg(Appearance::Classic, themed), themed);
 
         let mut pm = Pixmap::new(500, 240).unwrap();

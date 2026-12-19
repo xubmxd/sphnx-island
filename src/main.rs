@@ -2,6 +2,7 @@ mod agent;
 mod agent_ui;
 mod appearance;
 mod apps;
+mod audio;
 mod cal;
 mod cal_ui;
 mod config;
@@ -33,8 +34,9 @@ mod wallpaper_ui;
 
 use agent::{AgentCmd, AgentEvent, AgentModel, AgentMsg, Decision};
 use apps::Launcher;
+use audio::AudioMsg;
 use cal::CalModel;
-use dash::{DView, Dash, Flow};
+use dash::{DView, Dash, Flow, SetPage};
 use gifpicker::{GifMsg, GifPicker};
 use island::*;
 use lyrics::Lyrics;
@@ -325,6 +327,7 @@ struct App {
     cfg: config::Config,
     cfg_mtime: Option<std::time::SystemTime>,
     net_tx: smithay_client_toolkit::reexports::calloop::channel::Sender<NetMsg>,
+    audio_tx: smithay_client_toolkit::reexports::calloop::channel::Sender<AudioMsg>,
     dpgen: u64,
     flow_gen: u64,
     slider_pending: Option<(u8, f32)>,
@@ -516,7 +519,10 @@ impl App {
             if s == St::Settings {
                 self.island.dash_scroll = 0.0;
                 self.dash.set_cat = self.settings_back.take().unwrap_or(0);
+                self.dash.set_page = None;
+                self.dash.set_armed = None;
                 self.dash.poll_n = 0;
+                self.dash.gtk_dark = sys::read_gtk_dark();
                 if let Some(b) = sys::read_brightness() {
                     self.bright = b;
                 }
@@ -524,14 +530,18 @@ impl App {
                     self.vol = v;
                     self.muted = m;
                 }
+                audio::poll(self.audio_tx.clone());
                 net::wifi_status(self.net_tx.clone());
                 net::bt_poll(self.net_tx.clone());
+                self.refresh_hypr_settings();
                 self.dpgen += 1;
                 self.schedule(2000, TimerEv::DashPoll(self.dpgen));
             }
             if prev == St::Settings {
                 self.dash.set_edit = None;
                 self.dash.set_buf.clear();
+                self.dash.set_page = None;
+                self.dash.set_armed = None;
                 if s != St::Dashboard {
                     self.dpgen += 1;
                 }
@@ -756,8 +766,19 @@ impl App {
         self.redraw();
     }
 
+    fn refresh_hypr_settings(&mut self) {
+        if let Some(v) = hypr::get_gaps() {
+            self.dash.gaps = (v / hypr::GAPS_MAX).clamp(0.0, 1.0);
+        }
+        if let Some(v) = hypr::get_rounding() {
+            self.dash.rounding = (v / hypr::ROUNDING_MAX).clamp(0.0, 1.0);
+        }
+        self.dash.hypr_anim = hypr::get_bool("animations:enabled");
+        self.dash.hypr_blur = hypr::get_bool("decoration:blur:enabled");
+    }
+
     fn poll_volume(&mut self) {
-        if self.dash.drag.is_some() {
+        if self.dash.drag.map(|d| d.0) == Some(1) {
             return;
         }
         if let Some((v, m)) = sys::read_volume() {
@@ -809,11 +830,15 @@ impl App {
         if let Some(d) = self.dash.drag.as_mut() {
             d.3 = v;
         }
-        if k == 0 {
-            self.bright = v;
-        } else {
-            self.vol = v;
-            self.muted = false;
+        match k {
+            0 => self.bright = v,
+            1 => {
+                self.vol = v;
+                self.muted = false;
+            }
+            2 => self.dash.gaps = v,
+            3 => self.dash.rounding = v,
+            _ => {}
         }
         self.slider_pending = Some((k, v));
         let el = self.slider_last.elapsed();
@@ -830,16 +855,18 @@ impl App {
     fn flush_slider(&mut self) {
         if let Some((k, v)) = self.slider_pending.take() {
             self.slider_last = Instant::now();
-            if k == 0 {
-                sys::run_detached(&format!(
+            match k {
+                0 => sys::run_detached(&format!(
                     "brightnessctl set {}%",
                     ((v * 100.0).round() as i32).max(1)
-                ));
-            } else {
-                sys::run_detached(&format!(
+                )),
+                1 => sys::run_detached(&format!(
                     "wpctl set-volume -l 1.0 @DEFAULT_AUDIO_SINK@ {:.2}",
                     v
-                ));
+                )),
+                2 => hypr::set_gaps((v * hypr::GAPS_MAX).round() as i32),
+                3 => hypr::set_rounding((v * hypr::ROUNDING_MAX).round() as i32),
+                _ => {}
             }
         }
     }
@@ -864,6 +891,15 @@ impl App {
             net::bt_cmd(tx, vec!["connect".into(), mac]);
         } else {
             net::bt_pair(tx, mac);
+        }
+    }
+
+    fn on_audio(&mut self, m: AudioMsg) {
+        match m {
+            AudioMsg::State(st) => self.dash.audio = st,
+        }
+        if self.island.state == St::Settings {
+            self.redraw();
         }
     }
 
@@ -1688,7 +1724,15 @@ impl App {
                     }
                     self.redraw();
                 } else if ev.keysym == Keysym::Escape {
-                    self.go(St::Dashboard);
+                    if self.dash.set_page.is_some() {
+                        self.dash.set_page = None;
+                        self.dash.set_armed = None;
+                        self.island.snap_dash_scroll();
+                        self.island.pulse();
+                        self.redraw();
+                    } else {
+                        self.go(St::Dashboard);
+                    }
                 }
                 return;
             }
@@ -1947,8 +1991,12 @@ impl App {
                         St::Settings => {
                             self.dash.poll_n += 1;
                             if self.dash.poll_n % 5 == 0 {
+                                audio::poll(self.audio_tx.clone());
                                 net::wifi_status(self.net_tx.clone());
                                 net::bt_poll(self.net_tx.clone());
+                                if self.dash.drag.is_none() {
+                                    self.refresh_hypr_settings();
+                                }
                             }
                             self.schedule(2000, TimerEv::DashPoll(g));
                         }
@@ -2394,7 +2442,13 @@ impl App {
         match m {
             Msg::Notify(n) => {
                 self.store.add(n);
-                self.show_pill();
+                if self.cfg.dnd || !self.cfg.notification_popups {
+                    if self.island.state == St::Notifications {
+                        self.redraw();
+                    }
+                } else {
+                    self.show_pill();
+                }
             }
             Msg::Close(id) => {
                 self.store.remove(id);
@@ -2824,6 +2878,12 @@ impl App {
                         self.dash.set_buf.clear();
                         self.apply_kb_focus();
                         self.redraw();
+                    } else if self.dash.set_page.is_some() {
+                        self.dash.set_page = None;
+                        self.dash.set_armed = None;
+                        self.island.snap_dash_scroll();
+                        self.island.pulse();
+                        self.redraw();
                     } else {
                         self.go(St::Dashboard);
                     }
@@ -2850,11 +2910,14 @@ impl App {
             Some(Act::DashSettings) => self.go(St::Settings),
             Some(Act::SetCat(i)) => {
                 self.dash.set_cat = i as usize;
+                self.dash.set_page = None;
+                self.dash.set_armed = None;
                 self.island.snap_dash_scroll();
                 self.island.pulse();
                 self.redraw();
             }
             Some(Act::SetToggle(id)) => {
+                self.dash.set_armed = None;
                 if id == config::T_WIFI {
                     self.dash.wifi_enabled = !self.dash.wifi_enabled;
                     let on = if self.dash.wifi_enabled { "on" } else { "off" };
@@ -2865,9 +2928,39 @@ impl App {
                     let on = if self.dash.bt_powered { "on" } else { "off" };
                     net::bt_cmd(self.net_tx.clone(), vec!["power".into(), on.into()]);
                     self.redraw();
+                } else if id == config::T_AIRPLANE {
+                    let turn_on = !self.dash.wifi_enabled && !self.dash.bt_powered;
+                    self.dash.wifi_enabled = turn_on;
+                    self.dash.bt_powered = turn_on;
+                    let on = if turn_on { "on" } else { "off" };
+                    net::wifi_cmd(
+                        self.net_tx.clone(),
+                        vec!["radio".into(), "wifi".into(), on.into()],
+                    );
+                    net::bt_cmd(self.net_tx.clone(), vec!["power".into(), on.into()]);
+                    self.redraw();
                 } else if id == config::T_MUTE {
                     self.muted = !self.muted;
                     sys::toggle_mute();
+                    self.redraw();
+                } else if id == config::T_MIC_MUTE {
+                    self.dash.audio.mic_muted = !self.dash.audio.mic_muted;
+                    audio::toggle_mic_mute(self.audio_tx.clone());
+                    self.redraw();
+                } else if id == config::T_GTK {
+                    let next = !self.dash.gtk_dark.unwrap_or(false);
+                    self.dash.gtk_dark = Some(next);
+                    sys::set_gtk_dark(next);
+                    self.redraw();
+                } else if id == config::T_ANIM {
+                    let next = !self.dash.hypr_anim.unwrap_or(true);
+                    self.dash.hypr_anim = Some(next);
+                    hypr::set_animations(next);
+                    self.redraw();
+                } else if id == config::T_BLUR {
+                    let next = !self.dash.hypr_blur.unwrap_or(true);
+                    self.dash.hypr_blur = Some(next);
+                    hypr::set_blur(next);
                     self.redraw();
                 } else {
                     let mut c = config::get();
@@ -2879,25 +2972,100 @@ impl App {
                 }
             }
             Some(Act::SetAction(id)) => match id {
-                config::A_WIFI => {
-                    let cat = self.dash.set_cat;
-                    self.go(St::Dashboard);
-                    self.settings_back = Some(cat);
-                    self.dash_set_view(DView::Wifi);
+                config::A_REBOOT | config::A_POWEROFF => {
+                    if self.dash.set_armed == Some(id) {
+                        let cmd = if id == config::A_REBOOT {
+                            "systemctl reboot"
+                        } else {
+                            "systemctl poweroff"
+                        };
+                        self.dash.set_armed = None;
+                        sys::run_detached(cmd);
+                        self.go_resting();
+                    } else {
+                        self.dash.set_armed = Some(id);
+                        self.redraw();
+                    }
                 }
-                config::A_BT => {
-                    let cat = self.dash.set_cat;
-                    self.go(St::Dashboard);
-                    self.settings_back = Some(cat);
-                    self.dash_set_view(DView::Bt);
+                other => {
+                    self.dash.set_armed = None;
+                    match other {
+                        config::A_WIFI => {
+                            let cat = self.dash.set_cat;
+                            self.go(St::Dashboard);
+                            self.settings_back = Some(cat);
+                            self.dash_set_view(DView::Wifi);
+                        }
+                        config::A_BT => {
+                            let cat = self.dash.set_cat;
+                            self.go(St::Dashboard);
+                            self.settings_back = Some(cat);
+                            self.dash_set_view(DView::Bt);
+                        }
+                        config::A_WIFI_DISC => {
+                            let ssid = self.dash.wifi_ssid.clone();
+                            if self.dash.wifi_enabled
+                                && !ssid.is_empty()
+                                && ssid != "Disconnected"
+                            {
+                                net::wifi_cmd(
+                                    self.net_tx.clone(),
+                                    vec!["connection".into(), "down".into(), "id".into(), ssid],
+                                );
+                            }
+                            self.redraw();
+                        }
+                        config::A_AUDIO_OUT | config::A_AUDIO_IN => {
+                            self.dash.set_page = Some(if other == config::A_AUDIO_OUT {
+                                SetPage::AudioOut
+                            } else {
+                                SetPage::AudioIn
+                            });
+                            self.island.snap_dash_scroll();
+                            self.island.pulse();
+                            self.redraw();
+                        }
+                        config::A_POWER => self.go(St::Power),
+                        config::A_LOCK => {
+                            sys::run_detached("hyprlock");
+                            self.go_resting();
+                        }
+                        config::A_SUSPEND => {
+                            sys::run_detached("systemctl suspend");
+                            self.go_resting();
+                        }
+                        config::A_CLEAR_NOTIF => {
+                            self.store.clear();
+                            self.redraw();
+                        }
+                        config::A_OPEN_WALL => self.go(St::Wallpaper),
+                        config::A_OPEN_GIF => self.go(St::GifPicker),
+                        config::A_HYPR_RELOAD => {
+                            hypr::reload();
+                            self.redraw();
+                        }
+                        _ => {}
+                    }
                 }
-                config::A_POWER => self.go(St::Power),
-                config::A_LOCK => {
-                    sys::run_detached("hyprlock");
-                    self.go_resting();
-                }
-                _ => {}
             },
+            Some(Act::SetAudioDevice(kind, idx)) => {
+                let dev = if kind == 0 {
+                    self.dash.audio.sinks.get(idx as usize).cloned()
+                } else {
+                    self.dash.audio.sources.get(idx as usize).cloned()
+                };
+                if let Some(d) = dev {
+                    self.dash.set_armed = None;
+                    if kind == 0 {
+                        self.dash.audio.default_sink = d.name.clone();
+                        audio::set_default_sink(self.audio_tx.clone(), d.name);
+                    } else {
+                        self.dash.audio.default_source = d.name.clone();
+                        audio::set_default_source(self.audio_tx.clone(), d.name);
+                    }
+                    self.redraw();
+                }
+            }
             Some(Act::SetChoice(id)) => {
                 let mut c = config::get();
                 config::choice_cycle(&mut c, id);
@@ -3099,7 +3267,9 @@ impl App {
 
     fn tick(&mut self) {
         self.ticks += 1;
-        if let Some(b) = sys::read_brightness().filter(|_| self.dash.drag.is_none()) {
+        if let Some(b) =
+            sys::read_brightness().filter(|_| self.dash.drag.map(|d| d.0) != Some(0))
+        {
             if self.bright < 0.0 {
                 self.bright = b;
             } else if (b - self.bright).abs() > 0.01 {
@@ -4091,6 +4261,7 @@ fn main() {
     let (cmd_tx, cmd_rx) = std::sync::mpsc::channel::<Cmd>();
 
     let (ntx2, nrx2) = channel::<NetMsg>();
+    let (aud_tx, aud_rx) = channel::<AudioMsg>();
     let (wtx, wrx) = channel::<WallMsg>();
     let (ttx, trx) = channel::<TrayMsg>();
     let (tray_cmd_tx, tray_cmd_rx) = std::sync::mpsc::channel::<TrayCmd>();
@@ -4138,6 +4309,7 @@ fn main() {
         cfg,
         cfg_mtime: config::mtime(),
         net_tx: ntx2,
+        audio_tx: aud_tx,
         dpgen: 0,
         flow_gen: 0,
         slider_pending: None,
@@ -4289,6 +4461,14 @@ fn main() {
         }
     })
     .expect("net channel");
+
+    // PipeWire / PulseAudio device state -> calloop
+    lh.insert_source(aud_rx, |ev, _, app| {
+        if let ChanEvent::Msg(m) = ev {
+            app.on_audio(m);
+        }
+    })
+    .expect("audio channel");
 
     // system tray: StatusNotifier host/watcher thread -> calloop
     lh.insert_source(trx, |ev, _, app| {

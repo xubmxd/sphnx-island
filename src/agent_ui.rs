@@ -132,12 +132,13 @@ pub fn draw_bubble(pm: &mut Pixmap, cx: &Ctx, x: f32, y: f32, t: f32, hits: &mut
     let m = cx.agent;
     let a = t.clamp(0.0, 1.0);
     let (mx, my) = (x + BUBBLE / 2.0, y + BUBBLE / 2.0);
+    let bg = crate::appearance::surface_bg(cx.cfg.appearance, th.c[0]);
     set_local_transform(0.5 + 0.5 * a, mx, my, 0.0);
-    fill_circle(pm, mx, my, 16.0, rgba(th.c[0], a));
+    fill_circle(pm, mx, my, 16.0, rgba(bg, a));
     draw_ring(pm, cx, mx, my, 15.0, 2.5, a);
     sparkle(pm, mx, my, 7.5, rgba(th.c[15], a));
     if m.approval.is_some() || (m.unread && !m.status.busy()) {
-        fill_circle(pm, x + BUBBLE - 4.0, y + 4.0, 4.5, rgba(th.c[0], a));
+        fill_circle(pm, x + BUBBLE - 4.0, y + 4.0, 4.5, rgba(bg, a));
     }
     draw_badge(pm, cx, x + BUBBLE - 4.0, y + 4.0, a);
     reset_local_transform();

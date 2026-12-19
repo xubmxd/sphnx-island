@@ -67,8 +67,9 @@ pub fn draw(pm: &mut Pixmap, cx: &Ctx, p: &TrayParams, hits: &mut Vec<Hit>) -> T
         let bx = bubble_x(p, i);
         let (mx, my) = (bx + BUBBLE / 2.0, p.cy);
         // entrance: fade + grow from 0.5
+        let bg = crate::appearance::surface_bg(cx.cfg.appearance, th.c[0]);
         set_local_transform(0.5 + 0.5 * t.clamp(0.0, 1.0), mx, my, 0.0);
-        fill_circle(pm, mx, my, 16.0, rgba(th.c[0], a));
+        fill_circle(pm, mx, my, 16.0, rgba(bg, a));
         let attention = e.status == Status::Attention;
         let (ring, rw) = if attention {
             (rgba(th.c[1], a), 3.0)
@@ -175,7 +176,8 @@ pub fn draw(pm: &mut Pixmap, cx: &Ctx, p: &TrayParams, hits: &mut Vec<Hit>) -> T
             let bx = bubble_x(p, p.tip_idx) + BUBBLE / 2.0 - w / 2.0;
             let ty = by + BUBBLE + 6.0;
             let a = p.tip_a.clamp(0.0, 1.0);
-            fill_rrect(pm, bx, ty, w, h, 8.0, rgba(th.c[0], a));
+            let bg = crate::appearance::surface_bg(cx.cfg.appearance, th.c[0]);
+            fill_rrect(pm, bx, ty, w, h, 8.0, rgba(bg, a));
             stroke_rrect(
                 pm,
                 bx + 0.5,
@@ -263,7 +265,8 @@ fn draw_menu(
 
     // entrance / exit: fade + settle from 0.95, origin top (180 ms OutQuint)
     set_local_transform(0.95 + 0.05 * t, mx + MENU_W / 2.0, my, 0.0);
-    fill_rrect(pm, mx, my, MENU_W, h, 12.0, rgba(th.c[0], t));
+    let bg = crate::appearance::surface_bg(cx.cfg.appearance, th.c[0]);
+    fill_rrect(pm, mx, my, MENU_W, h, 12.0, rgba(bg, t));
     stroke_rrect(
         pm,
         mx + 0.5,

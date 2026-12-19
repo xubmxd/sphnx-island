@@ -108,6 +108,32 @@ pub fn read_brightness() -> Option<f32> {
     None
 }
 
+/// GTK dark preference (`prefer-dark` color scheme), or None when gsettings/schema is missing.
+pub fn read_gtk_dark() -> Option<bool> {
+    let out = Command::new("gsettings")
+        .args([
+            "get",
+            "org.gnome.desktop.interface",
+            "color-scheme",
+        ])
+        .stdin(Stdio::null())
+        .stderr(Stdio::null())
+        .output()
+        .ok()?;
+    let s = String::from_utf8_lossy(&out.stdout);
+    if s.trim().is_empty() {
+        return None;
+    }
+    Some(s.contains("prefer-dark"))
+}
+
+pub fn set_gtk_dark(dark: bool) {
+    let scheme = if dark { "prefer-dark" } else { "default" };
+    run_detached(&format!(
+        "gsettings set org.gnome.desktop.interface color-scheme {scheme}"
+    ));
+}
+
 /// Return freed heap pages to the OS (glibc). Cheap; used after big transient buffers.
 pub fn malloc_trim() {
     unsafe {

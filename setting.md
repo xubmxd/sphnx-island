@@ -1,0 +1,257 @@
+# Settings — Full System Control Center Plan
+
+This document describes the expanded Settings window for the island shell. The goal is a single
+in-session control center that covers both **Dynamic Island / shell settings** and **system tweaks**
+on this Hyprland + PipeWire + NetworkManager machine, without root privileges and without editing
+compositor config files behind the user's back.
+
+The existing Settings window already provides:
+
+- grouped sidebar: `ISLAND` and `SYSTEM`
+- 400 ms OutQuint morph + content crossfade
+- `RowKind::{Section, Toggle, Choice, Text, Slider, Action}`
+- live Wi-Fi / Bluetooth radio toggles and links to the Dashboard management views
+- Volume / Brightness sliders and output mute
+- Lock screen / Power menu actions
+- return-to-origin behavior when a Settings action opens a Dashboard sub-view
+
+## Goals
+
+1. Make the **SYSTEM** group feel like real system settings rather than shortcuts.
+2. Add audio device selection, microphone controls, airplane mode, power actions, notification
+   controls, system GTK dark style and picker shortcuts.
+3. Keep all external commands off the UI thread, with cached state and polling while Settings is
+   open.
+4. Hide or degrade gracefully when an optional backend is missing.
+5. Keep destructive actions safe (two-step confirmation for restart / power off).
+
+## Non-goals
+
+- Root / system-wide configuration, user management, kernel or disk settings.
+- Editing `~/.config/hypr` or other files automatically.
+- Features whose backends are not installed on this machine (`powerprofilesctl`,
+  `hyprsunset`, `wl-gammarelay-rs`), unless a future dependency is explicitly added.
+
+---
+
+## Final sidebar layout
+
+### ISLAND
+
+1. **Islands** — rotation toggles (Omni, Music, Visualizer, Lyrics, Timer)
+2. **Notifications** — Do Not Disturb, popup toggle, clear history
+3. **Appearance** — appearance preset, pywal colors, GTK dark style
+4. **Time** — 24-hour clock
+5. **System Tray** — tray icons
+6. **Agent** — bubble, auto-approve, full access, agent command
+7. **Folders** — wallpaper/GIF folders, quick-open actions
+
+### SYSTEM
+
+8. **Network** — airplane mode, Wi-Fi, Wi-Fi networks, disconnect Wi-Fi, Bluetooth, Bluetooth
+   devices
+9. **Sound & Display** — volume, mute, output device, input device, microphone mute, brightness
+10. **Desktop** — runtime Hyprland animations, blur, window gaps, corner rounding, reload
+11. **Power** — battery status, lock screen, suspend, power menu, restart, power off
+
+The sidebar needs to fit 11 categories. Category rows are 32 px high with a 33 px step and a
+20 px group heading, leaving room above the footer.
+
+---
+
+## Detailed categories and rows
+
+### Notifications (new)
+
+| Row | Kind | ID | Behavior |
+|---|---|---|---|
+| Behavior section | Section | — | — |
+| Do not disturb | Toggle | `T_DND` | Suppresses new notification popups while still storing history |
+| Notification popups | Toggle | `T_POPUPS` | Shows the notification pill for new notifications |
+| History section | Section | — | — |
+| Clear notification history | Action | `A_CLEAR_NOTIF` | Empties the notification store |
+
+Config fields: `dnd: bool` (default `false`), `notification_popups: bool` (default `true`).
+
+`on_notif` always stores the notification; it only calls `show_pill()` when
+`notification_popups && !dnd`. If the notification center is open, it still redraws.
+
+### Network
+
+| Row | Kind | ID | Behavior |
+|---|---|---|---|
+| Wi-Fi | Toggle | `T_WIFI` | `nmcli radio wifi on/off` |
+| Wi-Fi networks | Action | `A_WIFI` | Opens Dashboard Wi-Fi view; back returns to Settings Network |
+| Disconnect Wi-Fi | Action | `A_WIFI_DISC` | `nmcli connection down id <current SSID>` |
+| Bluetooth | Toggle | `T_BT` | `bluetoothctl power on/off` |
+| Bluetooth devices | Action | `A_BT` | Opens Dashboard Bluetooth view; back returns to Settings Network |
+| Airplane mode | Toggle | `T_AIRPLANE` | Turns both radios off together, or both on if both are already off |
+
+`T_AIRPLANE` is derived state: `!wifi_enabled && !bt_powered`. The toggle knob is animated through
+the same shared 150 ms OutCubic micro-interaction tweeper as the other system switches.
+
+### Sound & Display
+
+| Row | Kind | ID | Behavior |
+|---|---|---|---|
+| Volume | Slider | `S_VOLUME` | Existing PipeWire default-sink volume |
+| Mute audio | Toggle | `T_MUTE` | `wpctl set-mute @DEFAULT_AUDIO_SINK@ toggle` |
+| Output device | Action | `A_AUDIO_OUT` | Opens in-Settings device list (default sink) |
+| Input device | Action | `A_AUDIO_IN` | Opens in-Settings device list (default source) |
+| Mute microphone | Toggle | `T_MIC_MUTE` | `wpctl set-mute @DEFAULT_AUDIO_SOURCE@ toggle` |
+| Brightness | Slider | `S_BRIGHT` | Existing brightnessctl / sysfs path |
+
+Audio state is read from `pactl list sinks` / `pactl list sources` and
+`pactl get-default-sink` / `get-default-source`. Monitor sources (`*.monitor`) are excluded from
+the input list. Device descriptions are displayed with the raw device name as a secondary line.
+
+#### Audio device list subpage
+
+A generic in-Settings subpage holds a scrollable list of devices:
+
+- current default device: accent-tinted row + check mark
+- hover: subtle white wash
+- click: set default sink/source via `pactl set-default-sink` / `set-default-source`
+- Back / Esc returns to the Sound & Display category
+- empty state: “No audio devices found”
+
+### Appearance
+
+Add a system toggle:
+
+| Row | Kind | ID | Behavior |
+|---|---|---|---|
+| GTK dark style | Toggle | `T_GTK` | Sets `org.gnome.desktop.interface color-scheme` to `prefer-dark` / `default` |
+
+Read on entering Settings with `gsettings get`; write optimistically on click and spawn
+`gsettings set` detached.
+
+### Folders
+
+Add quick-open actions below the folder text fields:
+
+| Row | Kind | ID | Behavior |
+|---|---|---|---|
+| Open wallpaper picker | Action | `A_OPEN_WALL` | Opens `St::Wallpaper` |
+| Open GIF picker | Action | `A_OPEN_GIF` | Opens `St::GifPicker` |
+
+
+### Desktop (new)
+
+Runtime-only Hyprland controls on this Hyprland 0.57 (`hyprctl repl 'hl.config({...})'`); they are
+not written to disk and reset on logout/reload.
+
+| Row | Kind | ID | Behavior |
+|---|---|---|---|
+| Animations | Toggle | `T_ANIM` | `animations:enabled` |
+| Blur | Toggle | `T_BLUR` | `decoration:blur:enabled` |
+| Window gaps | Slider | `S_GAPS` | `general:gaps_out`, 0–40 px |
+| Corner rounding | Slider | `S_ROUNDING` | `decoration:rounding`, 0–24 px |
+| Reload Hyprland config | Action | `A_HYPR_RELOAD` | `hyprctl reload` |
+
+Read via `hyprctl getoption` over the Hyprland socket (handles `int:`, `bool:`, and 0.57's
+`css gap data:` for `gaps_out`). Changes are applied optimistically through a short-lived
+`hyprctl repl` thread; Settings refreshes the cached values while open.
+
+### Power
+
+| Row | Kind | ID | Behavior |
+|---|---|---|---|
+| Battery | Info | `I_BATTERY` | Read-only percentage / charging state / “No battery” |
+| Lock screen | Action | `A_LOCK` | `hyprlock` |
+| Suspend | Action | `A_SUSPEND` | `systemctl suspend` |
+| Power menu | Action | `A_POWER` | Opens the existing Power overlay |
+| Restart | Action | `A_REBOOT` | Two-step confirm, then `systemctl reboot` |
+| Power off | Action | `A_POWEROFF` | Two-step confirm, then `systemctl poweroff` |
+
+Armed destructive rows show a red `Click again to confirm` value and red-tinted card. Arming
+clears when changing category, opening a subpage, leaving Settings or pressing another action.
+
+---
+
+## Backend architecture
+
+### `src/audio.rs`
+
+New worker-backed module mirroring `net.rs`:
+
+- `AudioDevice { name, desc }`
+- `AudioState { sinks, sources, default_sink, default_source, mic_muted, available }`
+- `parse_pactl_list()` (pure parser, unit-tested)
+- `poll(tx)` reads full state and sends `AudioMsg::State`
+- `set_default_sink(tx, name)` / `set_default_source(tx, name)`
+- `toggle_mic_mute(tx)`
+- each command runs in a short-lived thread and sends refreshed state back through calloop
+
+All audio state lives in `Dash` so the Settings renderer reads it through `Ctx.dash`.
+
+### `src/sys.rs`
+
+Add small helpers for GTK color scheme:
+
+- `read_gtk_dark() -> Option<bool>` using `gsettings get`
+- `set_gtk_dark(bool)` using detached `gsettings set`
+
+### App wiring
+
+- add `AudioMsg` channel in `main` and handle `on_audio` (updates `dash.audio`, redraws while
+  Settings is open)
+- entering Settings: reset page/arming, read GTK state, poll audio, net status and BT, restart
+  the 2 s `DashPoll` timer
+- `DashPoll` while Settings is open: refresh audio + network every 5 ticks (10 s)
+- `St::Settings` back handling:
+  1. cancel text edit if active
+  2. close audio device subpage if open
+  3. return to Dashboard
+- `Esc` follows the same order
+
+## UI state additions (`Dash`)
+
+```rust
+pub enum SetPage { AudioOut, AudioIn }
+
+pub struct Dash {
+    // ...
+    pub audio: crate::audio::AudioState,
+    pub set_page: Option<SetPage>,
+    pub set_armed: Option<u8>,
+    pub gtk_dark: Option<bool>,
+}
+```
+
+## Motion / appearance constraints
+
+- Keep the existing 400 ms OutQuint state morph and dashboard pulse.
+- Keep the 150 ms OutCubic micro-interaction tween on switches and sliders.
+- No new timings are introduced.
+- Text rows keep the existing clipped-to-viewport hit behavior; scrolling rows never cover the
+  header.
+- Subpage header reuses the same content header cover so scrolled device rows slide under it.
+
+## Verification checklist
+
+- `cargo test`
+- `cargo build --release`
+- unit tests:
+  - config toggle round-trip includes DND / popup flags
+  - audio parsers handle normal sinks/sources, descriptions and monitor filtering
+  - settings map includes all 10 categories and new system rows
+- visual render check of Notifications, Network, Sound & Display, audio device subpage and Power
+  pages (no clipping / overlap).
+
+---
+
+## Implementation status
+
+Implemented: Notifications page (DND, popup toggle, clear history), Network airplane mode +
+disconnect Wi-Fi, Sound & Display audio device subpage + microphone mute, GTK dark style toggle,
+Folders quick-open actions, Desktop runtime Hyprland controls, Power battery info + suspend /
+restart / power off, the `audio.rs` PipeWire worker/polling backend, and compacted sidebar for
+11 categories.
+
+## Navigation transition
+
+Settings keeps the sidebar and panel background fully opaque while the content pane transitions:
+the outgoing page clears quickly, then the incoming page fades and slides ~14 px in the
+navigation direction using the existing 230 ms OutCubic `pulse`. Category order sets the
+direction; opening an audio device subpage slides forward and closing it slides back.
