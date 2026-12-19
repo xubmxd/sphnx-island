@@ -154,9 +154,24 @@ fn read_battery() -> Option<Batt> {
         let pct: u32 = cap.trim().parse().ok()?;
         let status = std::fs::read_to_string(p.join("status")).unwrap_or_default();
         let s = status.trim();
+        let charging = s == "Charging" || s == "Full";
+        let power_now: i64 = std::fs::read_to_string(p.join("power_now"))
+            .ok()
+            .and_then(|v| v.trim().parse().ok())
+            .unwrap_or(0);
+        let energy_now: i64 = std::fs::read_to_string(p.join("energy_now"))
+            .ok()
+            .and_then(|v| v.trim().parse().ok())
+            .unwrap_or(0);
+        let mins_left = if !charging && power_now > 0 && energy_now > 0 {
+            Some((energy_now * 60 / power_now) as u32)
+        } else {
+            None
+        };
         return Some(Batt {
             pct,
-            charging: s == "Charging" || s == "Full",
+            charging,
+            mins_left,
         });
     }
     None
@@ -287,6 +302,13 @@ fn build_pixmap(data: &[u8]) -> Option<tiny_skia::Pixmap> {
     Some(pm)
 }
 
+#[derive(Clone, Copy)]
+struct PowerSaverSaved {
+    bright: Option<f32>,
+    anim: bool,
+    blur: bool,
+}
+
 struct App {
     prof: Prof,
     prev_dmg: Option<(f32, f32)>,
@@ -326,6 +348,7 @@ struct App {
     /// Settings category to return to when a Settings action opened a Dashboard sub-view
     /// (Wi-Fi / Bluetooth). `None` means the dashboard back button behaves normally.
     settings_back: Option<usize>,
+    power_saver_saved: Option<PowerSaverSaved>,
     cfg: config::Config,
     cfg_mtime: Option<std::time::SystemTime>,
     net_tx: smithay_client_toolkit::reexports::calloop::channel::Sender<NetMsg>,
@@ -679,6 +702,7 @@ impl App {
     fn apply_config(&mut self) {
         let c = config::get();
         let appearance_changed = self.cfg.appearance != c.appearance;
+        let saver_changed = self.cfg.power_saver != c.power_saver;
         self.cfg = c.clone();
         if appearance_changed {
             // the cached destination carries the previous preset's dimensions/radius
@@ -762,7 +786,66 @@ impl App {
         if !c.agent_enabled && self.island.state == St::AgentChat {
             self.go_resting();
         }
+        if saver_changed {
+            self.set_power_saver(c.power_saver);
+        }
         self.redraw();
+    }
+
+    /// Apply / restore the user-space power saver bundle: lower screen brightness and turn off
+    /// Hyprland animations + blur. The previous values are restored when the mode is turned off.
+    fn set_power_saver(&mut self, on: bool) {
+        if on {
+            if self.power_saver_saved.is_none() {
+                let bright = if self.bright >= 0.0 {
+                    Some(self.bright)
+                } else {
+                    sys::read_brightness()
+                };
+                let anim = self
+                    .dash
+                    .hypr_anim
+                    .or_else(|| hypr::get_bool("animations:enabled"))
+                    .unwrap_or(true);
+                let blur = self
+                    .dash
+                    .hypr_blur
+                    .or_else(|| hypr::get_bool("decoration:blur:enabled"))
+                    .unwrap_or(true);
+                self.power_saver_saved = Some(PowerSaverSaved { bright, anim, blur });
+            }
+            let saved_bright = self
+                .power_saver_saved
+                .and_then(|s| s.bright)
+                .unwrap_or(0.72);
+            let target = (saved_bright * 0.5).clamp(0.18, 0.30);
+            self.bright = target;
+            sys::run_detached(&format!(
+                "brightnessctl set {}%",
+                (target * 100.0).round().max(1.0) as i32
+            ));
+            hypr::set_animations(false);
+            hypr::set_blur(false);
+            self.dash.hypr_anim = Some(false);
+            self.dash.hypr_blur = Some(false);
+            sys::set_foot_power_saver(true);
+        } else {
+            let (bright, anim, blur) = if let Some(s) = self.power_saver_saved.take() {
+                (s.bright.unwrap_or(0.72), s.anim, s.blur)
+            } else {
+                (0.72, true, true)
+            };
+            self.bright = bright;
+            sys::run_detached(&format!(
+                "brightnessctl set {}%",
+                (bright * 100.0).round().max(1.0) as i32
+            ));
+            hypr::set_animations(anim);
+            hypr::set_blur(blur);
+            self.dash.hypr_anim = Some(anim);
+            self.dash.hypr_blur = Some(blur);
+            sys::set_foot_power_saver(false);
+        }
     }
 
     fn show_osd(&mut self, kind: OsdKind, value: f32) {
@@ -4586,6 +4669,7 @@ fn main() {
         rep_gen: 0,
         dash: Dash::new(),
         settings_back: None,
+        power_saver_saved: None,
         cfg,
         cfg_mtime: config::mtime(),
         net_tx: ntx2,
@@ -4779,6 +4863,9 @@ fn main() {
 
     // publish the loaded config (islands, 24h clock, lyrics backend, tray polling)
     app.apply_config();
+    if app.cfg.power_saver {
+        app.set_power_saver(true);
+    }
 
     // lyrics backend (external lyricsmpris, started only when installed)
     app.start_lyrics();

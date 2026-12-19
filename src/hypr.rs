@@ -4,6 +4,7 @@ use std::io::{Read, Write};
 use std::os::unix::net::UnixStream;
 use std::path::PathBuf;
 use std::process::{Command, Stdio};
+use std::sync::{mpsc, OnceLock};
 
 /// Slider ranges for the runtime Hyprland controls exposed in Settings.
 pub const GAPS_MAX: f32 = 40.0;
@@ -111,22 +112,36 @@ pub fn get_repeat_delay() -> Option<f32> {
     get_option("input:repeat_delay").map(|v| v as f32)
 }
 
-fn run(prog: &'static str, args: Vec<String>) {
-    let _ = std::thread::Builder::new()
-        .name("hypr-cmd".into())
-        .spawn(move || {
-            let _ = Command::new(prog)
-                .args(args)
-                .stdin(Stdio::null())
-                .stdout(Stdio::null())
-                .stderr(Stdio::null())
-                .status();
-        });
+/// One ordered worker for runtime Hyprland changes. Spawning a separate process per call let
+/// quick enable/disable toggles race: a power-saver restore could run before its own disable.
+fn command_tx() -> mpsc::Sender<Vec<String>> {
+    static TX: OnceLock<mpsc::Sender<Vec<String>>> = OnceLock::new();
+    TX.get_or_init(|| {
+        let (tx, rx) = mpsc::channel::<Vec<String>>();
+        let _ = std::thread::Builder::new()
+            .name("hypr-cmd".into())
+            .spawn(move || {
+                for args in rx {
+                    let _ = Command::new("hyprctl")
+                        .args(args)
+                        .stdin(Stdio::null())
+                        .stdout(Stdio::null())
+                        .stderr(Stdio::null())
+                        .status();
+                }
+            });
+        tx
+    })
+    .clone()
+}
+
+fn run(args: Vec<String>) {
+    let _ = command_tx().send(args);
 }
 
 /// Apply a runtime option through Hyprland's Lua config API.
 pub fn eval_lua(code: String) {
-    run("hyprctl", vec!["repl".into(), code]);
+    run(vec!["repl".into(), code]);
 }
 
 pub fn set_gaps(px: i32) {
@@ -198,7 +213,7 @@ pub fn set_blur(on: bool) {
 }
 
 pub fn reload() {
-    run("hyprctl", vec!["reload".into()]);
+    run(vec!["reload".into()]);
 }
 
 pub fn open_events() -> Option<UnixStream> {

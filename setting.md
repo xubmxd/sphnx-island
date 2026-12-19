@@ -176,9 +176,18 @@ Read via `hyprctl getoption` over the Hyprland socket (handles `int:`, `bool:`, 
 
 ### Power
 
+`T_POWER_SAVER` snapshots the current brightness, animation and blur state on enable, then lowers
+screen brightness (at most 30%, half of the saved level, floor 18%) and turns off Hyprland
+animations + blur. It also edits `~/.config/foot/foot.ini` `[colors-dark]` to `alpha=0.95` and
+`blur=no` (backup kept in `foot.ini.island-powersaver.bak`) so transparent foot terminals stay
+readable without blur; disabling restores the original file. Existing foot processes pick up the
+new alpha on their next start. The battery info row shows an estimated time left from sysfs
+`energy_now / power_now` while discharging.
+
 | Row | Kind | ID | Behavior |
 |---|---|---|---|
-| Battery | Info | `I_BATTERY` | Read-only percentage / charging state / “No battery” |
+| Battery | Info | `I_BATTERY` | Read-only percentage, charging state or estimated time left / “No battery” |
+| Power saver | Toggle | `T_POWER_SAVER` | Lower brightness to ≤30% and disable Hyprland animations + blur; restores previous values when off |
 | Lock screen | Action | `A_LOCK` | `hyprlock` |
 | Suspend | Action | `A_SUSPEND` | `systemctl suspend` |
 | Power menu | Action | `A_POWER` | Opens the existing Power overlay |

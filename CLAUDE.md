@@ -598,7 +598,9 @@ Hyprland changes are runtime-only, not persisted. `gaps_out` reads as
 `css gap data:` on Hyprland 0.57; opacity options are `float:`.
 - **Desktop / Applications**: `A_DEFAULT_BROWSER` opens an in-Settings picker built from
   `.desktop` entries with `Categories=...WebBrowser`, applies via `xdg-settings set default-web-browser` + `xdg-mime` for http/https.
-- **Power**: battery info, `A_LOCK` (`hyprlock`), `A_SUSPEND`, `A_POWER` (opens `St::Power`), and
+- **Power**: battery info (with estimated time left from sysfs energy/power), `T_POWER_SAVER`
+  (App `set_power_saver`: snapshots and restores brightness + Hyprland animations/blur; lowers
+  brightness to <=30%; edits foot.ini `[colors-dark]` alpha to 0.95 / blur=no with backup restore), `A_LOCK` (`hyprlock`), `A_SUSPEND`, `A_POWER` (opens `St::Power`), and
 two-step confirmed `A_REBOOT` / `A_POWEROFF` (`Dash::set_armed`, clears on category/page/leave).
 
 In Notch/Curved Notch the Settings sidebar is redesigned as a floating rounded rail inset 15 px

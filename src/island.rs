@@ -206,6 +206,7 @@ impl Hit {
 pub struct Batt {
     pub pct: u32,
     pub charging: bool,
+    pub mins_left: Option<u32>,
 }
 
 pub struct Ctx<'a> {
@@ -5049,11 +5050,15 @@ impl Island {
                         );
                         let val = match row.id {
                             crate::config::I_BATTERY => match cx.batt {
-                                Some(b) => format!(
-                                    "{}%{}",
-                                    b.pct,
-                                    if b.charging { " / Charging" } else { "" }
-                                ),
+                                Some(b) => {
+                                    if let Some(m) = b.mins_left {
+                                        format!("{}% / {}h {:02}m left", b.pct, m / 60, m % 60)
+                                    } else if b.charging {
+                                        format!("{}% / Charging", b.pct)
+                                    } else {
+                                        format!("{}%", b.pct)
+                                    }
+                                }
                                 None => "No battery".to_string(),
                             },
                             crate::config::I_NETWORK => cx.dash.net_summary.clone(),

@@ -40,6 +40,8 @@ pub struct Config {
     pub clock_seconds: bool,
     /// expand the compact music pill when hovered
     pub music_hover_expand: bool,
+    /// power saver mode: lower brightness, disable Hyprland animations/blur
+    pub power_saver: bool,
     /// visual appearance preset (Classic, Notch, or Curved Notch)
     pub appearance: Appearance,
     /// use pywal's palette from ~/.cache/wal/colors.json; off = Tide fallback colours
@@ -70,6 +72,7 @@ impl Default for Config {
             clock_24h: false,
             clock_seconds: false,
             music_hover_expand: true,
+            power_saver: false,
             appearance: Appearance::Classic,
             pywal: true,
             tray_enabled: true,
@@ -185,7 +188,8 @@ pub const T_DND: u8 = 11;
 pub const T_POPUPS: u8 = 12;
 pub const T_SECONDS: u8 = 13;
 pub const T_MUSIC_HOVER: u8 = 14;
-pub const TOGGLES: usize = 15;
+pub const T_POWER_SAVER: u8 = 15;
+pub const TOGGLES: usize = 16;
 pub const X_WALLPAPER: u8 = 20;
 pub const X_GIF: u8 = 21;
 pub const X_AGENT_CMD: u8 = 22;
@@ -597,6 +601,13 @@ pub const CATEGORIES: [Category; 11] = [
         rows: &[
             r(RowKind::Section, "STATUS", 0),
             r(RowKind::Info, "Battery", I_BATTERY),
+            r(RowKind::Section, "POWER MODE", 0),
+            rh(
+                RowKind::Toggle,
+                "Power saver",
+                T_POWER_SAVER,
+                "Lower brightness, disable blur/animations, foot to 95% solid",
+            ),
             r(RowKind::Section, "SESSION", 0),
             rh(
                 RowKind::Action,
@@ -650,6 +661,7 @@ pub fn toggle_value(c: &Config, id: u8) -> bool {
         T_POPUPS => c.notification_popups,
         T_SECONDS => c.clock_seconds,
         T_MUSIC_HOVER => c.music_hover_expand,
+        T_POWER_SAVER => c.power_saver,
         _ => false,
     }
 }
@@ -671,6 +683,7 @@ pub fn toggle_set(c: &mut Config, id: u8, v: bool) {
         T_POPUPS => c.notification_popups = v,
         T_SECONDS => c.clock_seconds = v,
         T_MUSIC_HOVER => c.music_hover_expand = v,
+        T_POWER_SAVER => c.power_saver = v,
         _ => {}
     }
 }
@@ -751,7 +764,7 @@ mod tests {
         assert!(c.agent_enabled && !c.agent_auto && !c.agent_full_access);
         assert!(c.agent_cmd.ends_with("--serve"));
         assert!(!c.dnd && c.notification_popups);
-        assert!(!c.clock_seconds && c.music_hover_expand);
+        assert!(!c.clock_seconds && c.music_hover_expand && !c.power_saver);
         let c: Config = serde_json::from_str(r#"{"islands": {"lyrics": false}}"#).unwrap();
         assert!(!c.islands.lyrics && c.islands.music && c.islands.visualizer);
     }
@@ -820,6 +833,8 @@ mod tests {
         assert!(time.rows.iter().any(|r| r.id == T_SECONDS));
         let islands = CATEGORIES.iter().find(|c| c.name == "Islands").unwrap();
         assert!(islands.rows.iter().any(|r| r.id == T_MUSIC_HOVER));
+        let power = CATEGORIES.iter().find(|c| c.name == "Power").unwrap();
+        assert!(power.rows.iter().any(|r| r.id == T_POWER_SAVER));
         let tray = CATEGORIES.iter().find(|c| c.name == "System Tray").unwrap();
         assert!(tray.rows.iter().any(|r| r.id == X_TRAY_HIDDEN));
         let appearance = CATEGORIES.iter().find(|c| c.name == "Appearance").unwrap();

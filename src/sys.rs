@@ -435,6 +435,86 @@ pub fn set_default_browser(desktop_id: &str) {
     }
 }
 
+
+fn foot_ini_path() -> Option<std::path::PathBuf> {
+    let base = match std::env::var("XDG_CONFIG_HOME") {
+        Ok(v) if !v.is_empty() => std::path::PathBuf::from(v),
+        _ => std::path::PathBuf::from(std::env::var("HOME").ok()?).join(".config"),
+    };
+    Some(base.join("foot/foot.ini"))
+}
+
+fn edit_foot_theme(text: &str, alpha: &str, blur: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut section = String::new();
+    for line in text.split_inclusive('\n') {
+        let (content, nl) = match line.strip_suffix('\n') {
+            Some(c) => (c, "\n"),
+            None => (line, ""),
+        };
+        let trimmed = content.trim();
+        if trimmed.starts_with('[') && trimmed.ends_with(']') {
+            section = trimmed[1..trimmed.len() - 1].trim().to_string();
+            out.push_str(content);
+            out.push_str(nl);
+            continue;
+        }
+        let target = section == "colors-dark" || section == "colors";
+        if target && (trimmed.starts_with("alpha=") || trimmed.starts_with("alpha =")) {
+            out.push_str(&format!("alpha={alpha}{nl}"));
+        } else if target && (trimmed.starts_with("blur=") || trimmed.starts_with("blur =")) {
+            out.push_str(&format!("blur={blur}{nl}"));
+        } else {
+            out.push_str(content);
+            out.push_str(nl);
+        }
+    }
+    out
+}
+
+/// Power saver adjusts foot's configured background alpha: 0.95 solid with blur off, and restores
+/// the original file (via a backup) when the mode is turned off. Existing foot processes only
+/// pick this up on their next start, since foot does not reload its config live.
+pub fn set_foot_power_saver(on: bool) {
+    let Some(path) = foot_ini_path() else {
+        return;
+    };
+    if !path.exists() {
+        return;
+    }
+    let backup = path.with_extension("ini.island-powersaver.bak");
+    if on {
+        if !backup.exists() {
+            if let Ok(orig) = std::fs::read(&path) {
+                let _ = std::fs::write(&backup, orig);
+            }
+        }
+        if let Ok(text) = std::fs::read_to_string(&path) {
+            let edited = edit_foot_theme(&text, "0.95", "no");
+            if edited != text {
+                let tmp = path.with_extension("ini.tmp");
+                if std::fs::write(&tmp, edited).is_ok() {
+                    let _ = std::fs::rename(&tmp, &path);
+                }
+            }
+        }
+    } else if backup.exists() {
+        if let Ok(orig) = std::fs::read(&backup) {
+            if std::fs::write(&path, orig).is_ok() {
+                let _ = std::fs::remove_file(&backup);
+            }
+        }
+    } else if let Ok(text) = std::fs::read_to_string(&path) {
+        let edited = edit_foot_theme(&text, "0.8", "yes");
+        if edited != text {
+            let tmp = path.with_extension("ini.tmp");
+            if std::fs::write(&tmp, edited).is_ok() {
+                let _ = std::fs::rename(&tmp, &path);
+            }
+        }
+    }
+}
+
 /// Return freed heap pages to the OS (glibc). Cheap; used after big transient buffers.
 pub fn malloc_trim() {
     unsafe {
@@ -481,4 +561,17 @@ pub fn clipboard_get() -> Option<String> {
         return None;
     }
     Some(String::from_utf8_lossy(&out.stdout).into_owned())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::edit_foot_theme;
+
+    #[test]
+    fn foot_theme_edit_only_touches_colors_dark() {
+        let src = "[main]\nfont=Terminess\n\n[colors-dark]\nalpha=0.8\nblur=yes\nforeground=cccccc\n";
+        let out = edit_foot_theme(src, "0.95", "no");
+        assert!(out.contains("[colors-dark]\nalpha=0.95\nblur=no\nforeground=cccccc"));
+        assert!(out.contains("[main]\nfont=Terminess"));
+    }
 }
