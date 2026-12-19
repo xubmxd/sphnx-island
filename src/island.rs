@@ -4568,6 +4568,9 @@ impl Island {
                         let bg = if hov { 0.09 } else { 0.05 };
                         fill_rrect(pm, px, y, pw, h, 12.0, rgba([255, 255, 255], bg * a));
                         let ty = if hint.is_empty() { y + h / 2.0 } else { y + 20.0 };
+                        // The right-side value + chevron are a single-line control: centre them
+                        // against the full row even when the left side has a title + hint.
+                        let ry = y + h / 2.0;
                         draw_text(
                             pm,
                             &cx.fonts.regular,
@@ -4921,6 +4924,9 @@ impl Island {
                         };
                         fill_rrect(pm, px, y, pw, h, 12.0, bg);
                         let ty = if hint.is_empty() { y + h / 2.0 } else { y + 20.0 };
+                        // The right-side value + chevron are single-line controls: centre them
+                        // against the full row even when the left side has title + hint.
+                        let ry = y + h / 2.0;
                         draw_text(
                             pm,
                             &cx.fonts.regular,
@@ -4996,14 +5002,14 @@ impl Island {
                                 &cx.fonts.regular,
                                 12.0,
                                 chev_x - 12.0 - vw,
-                                ty,
+                                ry,
                                 if armed { th.c[1] } else { th.c[8] },
                                 a,
                                 &shown,
                             );
                             right_edge = (chev_x - 12.0 - vw - 12.0).max(px + 16.0);
                         }
-                        chevron(pm, chev_x, ty, 3.5, false, rgba(th.c[8], a));
+                        chevron(pm, chev_x, ry, 3.5, false, rgba(th.c[8], a));
                         if !hint.is_empty() {
                             let max_w = (right_edge - (px + 16.0)).max(20.0);
                             let shown = elide(&cx.fonts.regular, 11.0, hint, max_w);
