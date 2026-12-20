@@ -152,6 +152,8 @@ pub enum Act {
     BtScanNow,
     SetCardProfile(u8, u16),
     AppVolume(u32),
+    BindKey(u16),
+    BindCmd(u16),
     OpenUpdates,
     UpdateRun,
     UpdateClose,
@@ -4756,7 +4758,8 @@ impl Island {
                 | SetPage::DefaultApp(_)
                 | SetPage::AudioProfile
                 | SetPage::AppVolume
-                | SetPage::Bluetooth => unreachable!(),
+                | SetPage::Bluetooth
+                | SetPage::Keybinds => unreachable!(),
             };
             let n = devices.len();
             if n == 0 {
@@ -5055,6 +5058,168 @@ impl Island {
                     }
                     y += h + 8.0;
                 }
+            }
+            return;
+        }
+
+        if page == SetPage::Keybinds {
+            let binds = &cx.dash.keybinds;
+            let n = binds.len();
+            if n == 0 {
+                text_centered(
+                    pm,
+                    &cx.fonts.regular,
+                    13.0,
+                    px + pw / 2.0,
+                    top + view_h / 2.0,
+                    th.c[8],
+                    a,
+                    "No keybinds found in keybinds.lua",
+                );
+                return;
+            }
+            let content = n as f32 * 58.0 + (n.saturating_sub(1) as f32) * 8.0;
+            let max_scroll = (content - view_h).max(0.0);
+            let shown = if interactive {
+                self.dash_scroll = self.dash_scroll.clamp(0.0, max_scroll);
+                self.dash_scroll_a.set(self.dash_scroll);
+                self.settings_scroll_shown = self.dash_scroll_a.value().clamp(0.0, max_scroll);
+                self.settings_scroll_shown
+            } else {
+                scroll_in.clamp(0.0, max_scroll)
+            };
+            let mut y = top - shown;
+            let capturing = cx.dash.keybind_key;
+            let cmd_editing = cx.dash.keybind_cmd.as_ref().map(|(i, _, _)| *i);
+            for (i, b) in binds.iter().enumerate() {
+                let h = 58.0;
+                if y + h > top - 4.0 && y < top + view_h {
+                    let hy = y.max(top);
+                    let hb = (y + h).min(top + view_h);
+                    let hov = cx.hover == Some(Act::BindKey(i as u16))
+                        || cx.hover == Some(Act::BindCmd(i as u16));
+                    let armed = capturing == Some(i);
+                    let editing = cmd_editing == Some(i) && b.command.is_some();
+                    let bg = if armed || editing {
+                        rgba(accent, 0.16 * a)
+                    } else if hov {
+                        rgba([255, 255, 255], 0.09 * a)
+                    } else {
+                        rgba([255, 255, 255], 0.05 * a)
+                    };
+                    fill_rrect(pm, px, y, pw, h, 12.0, bg);
+                    if interactive && cx.dash.set_focus == Some(i) {
+                        stroke_rrect(pm, px + 0.5, y + 0.5, pw - 1.0, h - 1.0, 12.0, 1.5, rgba(accent, a * 0.9));
+                    }
+                    if armed {
+                        Self::bold(pm, cx, 12.0, px + 16.0, y + 20.0, accent, a, "Press keys… (Esc to cancel)");
+                    } else {
+                        let key = elide(&cx.fonts.bold, 12.0, &b.key, pw - 32.0);
+                        Self::bold(pm, cx, 12.0, px + 16.0, y + 20.0, th.c[15], a, &key);
+                    }
+                    if editing {
+                        if let Some((_, buf, edit)) = &cx.dash.keybind_cmd {
+                            let chars: Vec<char> = buf.chars().collect();
+                            let cursor = edit.cursor.min(chars.len());
+                            let max_w = pw - 32.0;
+                            let (start, end) = crate::input::visible_range(
+                                &chars,
+                                cursor,
+                                &cx.fonts.regular,
+                                11.5,
+                                max_w,
+                            );
+                            if let Some((sa, sb)) = edit.selection(buf) {
+                                let va = sa.max(start);
+                                let vb = sb.min(end);
+                                if vb > va {
+                                    let sx = px + 16.0
+                                        + crate::input::width_range(
+                                            &chars,
+                                            start,
+                                            va,
+                                            &cx.fonts.regular,
+                                            11.5,
+                                        );
+                                    let sw = crate::input::width_range(
+                                        &chars,
+                                        va,
+                                        vb,
+                                        &cx.fonts.regular,
+                                        11.5,
+                                    );
+                                    fill_rect(pm, sx, y + 32.0, sw, 15.0, rgba(th.c[4], 0.32 * a));
+                                }
+                            }
+                            let shown: String = chars[start..end].iter().collect();
+                            draw_text(
+                                pm,
+                                &cx.fonts.regular,
+                                11.5,
+                                px + 16.0,
+                                y + 44.0,
+                                th.c[15],
+                                a,
+                                &shown,
+                            );
+                            let cxp = px + 16.0
+                                + crate::input::width_range(
+                                    &chars,
+                                    start,
+                                    cursor,
+                                    &cx.fonts.regular,
+                                    11.5,
+                                );
+                            line(
+                                pm,
+                                cxp + 0.5,
+                                y + 33.0,
+                                cxp + 0.5,
+                                y + 47.0,
+                                1.2,
+                                rgba(th.c[15], a * 0.8),
+                            );
+                        }
+                    } else {
+                        let sub = elide(&cx.fonts.regular, 11.0, &b.action, pw - 32.0);
+                        draw_text(
+                            pm,
+                            &cx.fonts.regular,
+                            11.0,
+                            px + 16.0,
+                            y + 42.0,
+                            th.c[8],
+                            a * 0.95,
+                            &sub,
+                        );
+                    }
+                    if interactive && hb > hy {
+                        let mid = y + h / 2.0;
+                        let top_end = mid.min(hb);
+                        if top_end > hy {
+                            hits.push(Hit {
+                                x: px,
+                                y: hy,
+                                w: pw,
+                                h: top_end - hy,
+                                act: Act::BindKey(i as u16),
+                            });
+                        }
+                        if b.command.is_some() {
+                            let bot_start = mid.max(hy);
+                            if hb > bot_start {
+                                hits.push(Hit {
+                                    x: px,
+                                    y: bot_start,
+                                    w: pw,
+                                    h: hb - bot_start,
+                                    act: Act::BindCmd(i as u16),
+                                });
+                            }
+                        }
+                    }
+                }
+                y += h + 8.0;
             }
             return;
         }
@@ -6118,6 +6283,10 @@ fn settings_view_text(view: SettingsView) -> (&'static str, &'static str) {
             SetPage::Bluetooth => (
                 "Bluetooth devices",
                 "Pair, connect and manage Bluetooth devices.",
+            ),
+            SetPage::Keybinds => (
+                "Keybinds",
+                "Click a shortcut to rebind it, or a command to edit it. Esc cancels.",
             ),
         }
     } else {
@@ -8098,6 +8267,38 @@ mod tests {
 
 
     #[test]
+    fn keybinds_page_renders_bind_hits() {
+        let _g = crate::gfx::lock_render();
+        crate::gfx::set_gscale(1.0);
+        let mut fx = Fx::new(crate::appearance::Appearance::Classic);
+        fx.dash.set_cat = crate::config::CATEGORIES
+            .iter()
+            .position(|c| c.name == "Desktop")
+            .unwrap();
+        fx.dash.keybinds = crate::keybinds::load();
+        fx.dash.set_page = Some(crate::dash::SetPage::Keybinds);
+        let mut isl = Island::new();
+        let mut pm = Pixmap::new(SURF_W, SURF_H).unwrap();
+        isl.set_state(St::Settings, &fx.now);
+        let cx = fx.ctx();
+        let mut hits = Vec::new();
+        for _ in 0..35 {
+            isl.retarget(&cx);
+            isl.step(1.0 / 60.0);
+            hits = isl.render(&mut pm, &cx);
+        }
+        assert!(
+            hits.iter().any(|h| matches!(h.act, Act::BindKey(_))),
+            "no keybind hits"
+        );
+        assert!(
+            hits.iter().any(|h| matches!(h.act, Act::BindCmd(_))),
+            "no command hits"
+        );
+        assert!(!fx.dash.keybinds.is_empty());
+    }
+
+    #[test]
     fn settings_sidebar_is_an_inset_rail_in_notch_presets() {
         let _g = crate::gfx::lock_render();
         crate::gfx::set_gscale(1.0);
@@ -8236,6 +8437,7 @@ mod tests {
             crate::dash::SetPage::AudioProfile,
             crate::dash::SetPage::AppVolume,
             crate::dash::SetPage::Bluetooth,
+            crate::dash::SetPage::Keybinds,
         ];
         for page in subpages {
             fx.dash.set_page = Some(page);
@@ -8260,6 +8462,7 @@ mod tests {
             crate::dash::SetPage::AudioProfile,
             crate::dash::SetPage::AppVolume,
             crate::dash::SetPage::Bluetooth,
+            crate::dash::SetPage::Keybinds,
         ] {
             fx.dash.set_page = Some(page);
             let _ = render(&fx, &mut isl, &mut pm);
@@ -8279,3 +8482,4 @@ mod tests {
     }
 
 }
+

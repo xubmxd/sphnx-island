@@ -24,6 +24,7 @@ pub enum SetPage {
     AudioProfile,
     AppVolume,
     Bluetooth,
+    Keybinds,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -70,6 +71,10 @@ pub struct Dash {
     pub set_search_anchor: Option<usize>,
     /// Keyboard focus index into the current page's actionable rows.
     pub set_focus: Option<usize>,
+    /// Settings -> Desktop keybind editor: parsed binds, shortcut capture target and command editor.
+    pub keybinds: Vec<crate::keybinds::Bind>,
+    pub keybind_key: Option<usize>,
+    pub keybind_cmd: Option<(usize, String, crate::input::LineEdit)>,
     pub gtk_dark: Option<bool>,
     /// Live PipeWire sink/source state for the Settings audio rows and device list.
     pub audio: crate::audio::AudioState,
@@ -155,6 +160,9 @@ impl Dash {
             set_search_cursor: 0,
             set_search_anchor: None,
             set_focus: None,
+            keybinds: Vec::new(),
+            keybind_key: None,
+            keybind_cmd: None,
             gtk_dark: None,
             audio: crate::audio::AudioState::default(),
             net_summary: "Disconnected".into(),
@@ -229,6 +237,9 @@ impl Dash {
         self.set_search_cursor = 0;
         self.set_search_anchor = None;
         self.set_focus = None;
+        self.keybinds = Vec::new();
+        self.keybind_key = None;
+        self.keybind_cmd = None;
         self.gtk_dark = None;
         self.hypr_anim = None;
         self.hypr_blur = None;

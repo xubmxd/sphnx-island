@@ -14,6 +14,7 @@ mod gifpicker;
 mod hypr;
 mod icons;
 mod input;
+mod keybinds;
 mod island;
 mod lyrics;
 mod motion;
@@ -577,6 +578,8 @@ impl App {
                 self.dash.set_cat = self.settings_back.take().unwrap_or(0);
                 self.dash.set_page = None;
                 self.dash.set_armed = None;
+                self.dash.keybind_key = None;
+                self.dash.keybind_cmd = None;
                 self.dash.set_search.clear();
                 self.dash.set_search_edit = false;
                 self.dash.set_search_cursor = 0;
@@ -632,6 +635,8 @@ impl App {
                 self.dash.set_buf_edit.reset();
                 self.dash.set_page = None;
                 self.dash.set_armed = None;
+                self.dash.keybind_key = None;
+                self.dash.keybind_cmd = None;
                 self.dash.set_search.clear();
                 self.dash.set_search_edit = false;
                 self.dash.set_search_cursor = 0;
@@ -749,7 +754,10 @@ impl App {
                 && self.dash.view == DView::WifiPassword
                 && self.dash.flow == Flow::Password)
             || (self.island.state == St::Settings
-                && (self.dash.set_edit.is_some() || self.dash.set_search_edit))
+                && (self.dash.set_edit.is_some()
+                    || self.dash.set_search_edit
+                    || self.dash.keybind_key.is_some()
+                    || self.dash.keybind_cmd.is_some()))
             || (self.island.state == St::Updates && self.dash.update_auth);
         if want != self.kb_exclusive {
             if !want {
@@ -2192,6 +2200,14 @@ impl App {
                 self.redraw();
             }
             St::Settings => {
+                if self.dash.keybind_key.is_some() {
+                    self.keybind_capture_key(ev);
+                    return;
+                }
+                if self.dash.keybind_cmd.is_some() {
+                    self.keybind_cmd_key(ev);
+                    return;
+                }
                 if self.dash.set_search_edit {
                     self.search_key(ev);
                     return;
@@ -2296,9 +2312,7 @@ impl App {
                             self.dash.set_focus = None;
                             self.redraw();
                         } else if self.dash.set_page.is_some() {
-                            self.dash.set_page = None;
-                            self.dash.set_armed = None;
-                            self.dash.set_focus = None;
+                            self.clear_settings_page();
                             self.island.snap_dash_scroll();
                             self.island.pulse();
                             self.redraw();
@@ -3344,6 +3358,136 @@ impl App {
 
 
 
+    fn clear_settings_page(&mut self) {
+        self.dash.set_page = None;
+        self.dash.set_armed = None;
+        self.dash.set_focus = None;
+        self.dash.keybind_key = None;
+        self.dash.keybind_cmd = None;
+        self.apply_kb_focus();
+    }
+
+    fn reload_keybinds(&mut self) {
+        self.dash.keybinds = keybinds::load();
+    }
+
+    fn combo_for_key(keysym: Keysym, mods: &Modifiers) -> Option<String> {
+        let raw = keysym.name()?;
+        // xkeysym returns X11 names with the `XK_` prefix (XK_Super_L, XK_Return, XK_q, ...).
+        let name = raw.strip_prefix("XK_").unwrap_or(raw);
+        if matches!(
+            name,
+            "Shift_L"
+                | "Shift_R"
+                | "Control_L"
+                | "Control_R"
+                | "Alt_L"
+                | "Alt_R"
+                | "Super_L"
+                | "Super_R"
+                | "Meta_L"
+                | "Meta_R"
+                | "Hyper_L"
+                | "Hyper_R"
+                | "Caps_Lock"
+                | "Num_Lock"
+                | "ISO_Level3_Shift"
+                | "ISO_Level5_Shift"
+                | "Mode_switch"
+        ) {
+            return None;
+        }
+        let key = match name {
+            "Return" => "RETURN".to_string(),
+            "space" => "space".to_string(),
+            "Escape" => "Escape".to_string(),
+            "apostrophe" => "apostrophe".to_string(),
+            "semicolon" => "semicolon".to_string(),
+            "Period" => "Period".to_string(),
+            "comma" => "comma".to_string(),
+            "Down" => "DOWN".to_string(),
+            "Up" => "UP".to_string(),
+            "Left" => "LEFT".to_string(),
+            "Right" => "RIGHT".to_string(),
+            s if s.chars().count() == 1 => s.to_uppercase(),
+            s => s.to_string(),
+        };
+        let mut parts: Vec<&str> = Vec::new();
+        if mods.logo {
+            parts.push("SUPER");
+        }
+        if mods.ctrl {
+            parts.push("CTRL");
+        }
+        if mods.alt {
+            parts.push("ALT");
+        }
+        if mods.shift {
+            parts.push("SHIFT");
+        }
+        parts.push(&key);
+        if parts.len() == 1 && parts[0].eq_ignore_ascii_case("ESC") {
+            return None;
+        }
+        Some(parts.join(" + "))
+    }
+
+    fn keybind_capture_key(&mut self, ev: KeyEvent) {
+        if ev.keysym == Keysym::Escape && !self.mods.ctrl && !self.mods.alt && !self.mods.shift && !self.mods.logo {
+            self.dash.keybind_key = None;
+            self.apply_kb_focus();
+            self.redraw();
+            return;
+        }
+        let Some(combo) = Self::combo_for_key(ev.keysym, &self.mods) else {
+            return;
+        };
+        let Some(idx) = self.dash.keybind_key.take() else {
+            return;
+        };
+        if let Some(b) = self.dash.keybinds.get(idx) {
+            if let Err(e) = keybinds::set_key(b, &combo) {
+                ipc_log(&format!("keybind: {e}"));
+            }
+        }
+        self.reload_keybinds();
+        self.apply_kb_focus();
+        self.redraw();
+    }
+
+    fn keybind_cmd_key(&mut self, ev: KeyEvent) {
+        if ev.keysym == Keysym::Escape {
+            self.dash.keybind_cmd = None;
+            self.apply_kb_focus();
+            self.redraw();
+            return;
+        }
+        if matches!(ev.keysym, Keysym::Return | Keysym::KP_Enter) {
+            let Some((idx, buf, _)) = self.dash.keybind_cmd.take() else {
+                return;
+            };
+            if let Some(b) = self.dash.keybinds.get(idx) {
+                if let Err(e) = keybinds::set_command(b, &buf) {
+                    ipc_log(&format!("keybind: {e}"));
+                }
+            }
+            self.reload_keybinds();
+            self.apply_kb_focus();
+            self.redraw();
+            return;
+        }
+        let (ctrl, shift) = (self.mods.ctrl, self.mods.shift);
+        let changed = if let Some((_, buf, edit)) = self.dash.keybind_cmd.as_mut() {
+            edit.handle(buf, ev.keysym, ev.utf8.as_deref(), ctrl, shift)
+                .is_some()
+        } else {
+            false
+        };
+        if changed {
+            self.redraw();
+        }
+    }
+
     fn byte_at_char(s: &str, idx: usize) -> usize {
         s.char_indices().nth(idx).map(|(b, _)| b).unwrap_or(s.len())
     }
@@ -3667,6 +3811,11 @@ impl App {
                         acts.push(Act::BtDevice(i as u16));
                     }
                 }
+                SetPage::Keybinds => {
+                    for i in 0..self.dash.keybinds.len() {
+                        acts.push(Act::BindKey(i as u16));
+                    }
+                }
             }
         } else if !self.dash.set_search.trim().is_empty() {
             for (_, row) in config::search_rows(&self.dash.set_search) {
@@ -3892,9 +4041,7 @@ impl App {
                         self.apply_kb_focus();
                         self.redraw();
                     } else if self.dash.set_page.is_some() {
-                        self.dash.set_page = None;
-                        self.dash.set_armed = None;
-                        self.dash.set_focus = None;
+                        self.clear_settings_page();
                         self.island.snap_dash_scroll();
                         self.island.pulse();
                         self.redraw();
@@ -3929,18 +4076,39 @@ impl App {
                 self.dash.set_edit = None;
                 self.dash.set_page = None;
                 self.dash.set_armed = None;
+                self.dash.keybind_key = None;
+                self.dash.keybind_cmd = None;
                 self.dash.set_focus = None;
                 self.apply_kb_focus();
                 self.redraw();
             }
             Some(Act::SettingsPageBack) => {
                 if self.island.state == St::Settings && self.dash.set_page.is_some() {
-                    self.dash.set_page = None;
-                    self.dash.set_armed = None;
-                    self.dash.set_focus = None;
+                    self.clear_settings_page();
                     self.island.snap_dash_scroll();
                     self.island.pulse();
                     self.redraw();
+                }
+            }
+            Some(Act::BindKey(i)) => {
+                self.dash.keybind_cmd = None;
+                self.dash.keybind_key = Some(i as usize);
+                self.dash.set_focus = Some(i as usize);
+                self.apply_kb_focus();
+                self.redraw();
+            }
+            Some(Act::BindCmd(i)) => {
+                let idx = i as usize;
+                if let Some(b) = self.dash.keybinds.get(idx) {
+                    if let Some(cmd) = b.command.clone() {
+                        let mut edit = crate::input::LineEdit::new(1024);
+                        edit.to_end(&cmd);
+                        self.dash.keybind_key = None;
+                        self.dash.keybind_cmd = Some((idx, cmd, edit));
+                        self.dash.set_focus = Some(idx);
+                        self.apply_kb_focus();
+                        self.redraw();
+                    }
                 }
             }
             Some(Act::DashSettings) => self.go(St::Settings),
@@ -3948,6 +4116,8 @@ impl App {
                 self.dash.set_cat = i as usize;
                 self.dash.set_page = None;
                 self.dash.set_armed = None;
+                self.dash.keybind_key = None;
+                self.dash.keybind_cmd = None;
                 self.dash.set_search.clear();
                 self.dash.set_search_edit = false;
                 self.dash.set_search_cursor = 0;
@@ -4230,6 +4400,22 @@ impl App {
                         }
                         config::A_OPEN_WALL => self.go(St::Wallpaper),
                         config::A_OPEN_GIF => self.go(St::GifPicker),
+                        config::A_EDIT_KEYBINDS => {
+                            if let Some(ci) = config::category_of_row(other) {
+                                self.dash.set_cat = ci;
+                            }
+                            self.dash.set_search.clear();
+                            self.dash.set_search_cursor = 0;
+                            self.dash.set_search_anchor = None;
+                            self.dash.set_focus = None;
+                            self.dash.keybind_key = None;
+                            self.dash.keybind_cmd = None;
+                            self.dash.keybinds = keybinds::load();
+                            self.dash.set_page = Some(SetPage::Keybinds);
+                            self.island.snap_dash_scroll();
+                            self.island.pulse();
+                            self.redraw();
+                        }
                         config::A_HYPR_RELOAD => {
                             hypr::reload();
                             self.redraw();
@@ -6035,6 +6221,23 @@ mod frame_tests {
         let (drew, _) = pump(got, pending, true, true); // late release in the same period
         assert!(!drew);
     }
+    #[test]
+    fn keybind_capture_strips_xk_prefix_and_ignores_modifiers() {
+        use smithay_client_toolkit::seat::keyboard::{Keysym, Modifiers};
+        let mut m = Modifiers::default();
+        m.logo = true;
+        assert_eq!(
+            super::App::combo_for_key(Keysym::e, &m),
+            Some("SUPER + E".to_string())
+        );
+        assert_eq!(super::App::combo_for_key(Keysym::Super_L, &m), None);
+        assert_eq!(super::App::combo_for_key(Keysym::Control_L, &m), None);
+        assert_eq!(
+            super::App::combo_for_key(Keysym::Return, &m),
+            Some("SUPER + RETURN".to_string())
+        );
+    }
+
     #[test]
     fn search_word_jumps_handle_spaces_and_unicode() {
         assert_eq!(super::App::prev_word("hello world", 11), 6);

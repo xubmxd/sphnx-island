@@ -606,6 +606,13 @@ root with `cursors/`, `gtk-2.0/3.0/4.0/` or `index.theme`, auto-detects cursor/i
 `~/.local/share/icons` or `~/.local/share/themes`, refreshes the matching picker and applies it.
 Hyprland changes are runtime-only, not persisted. `gaps_out` reads as
 `css gap data:` on Hyprland 0.57; opacity options are `float:`.
+- **Keybinds**: `A_EDIT_KEYBINDS` opens `SetPage::Keybinds` (from Desktop). `keybinds.rs` parses every
+  `hl.bind(...)` call in `~/.config/hypr/source-configs/keybinds.lua` with byte spans for the
+  shortcut expression and the `exec_cmd` argument. Clicking a row's top half captures the next key
+  chord (`Act::BindKey`), clicking the command half edits it with `input::LineEdit`
+  (`Act::BindCmd`); both rewrite only that span, then run `hyprctl reload`. Non-literal exec_cmd
+  arguments (e.g. `terminal`) display their identifier and an edit replaces it with a literal string.
+  Escape cancels capture/edit; leaving the page clears both modes and keyboard focus.
 - **Desktop / Applications**: `A_DEFAULT_BROWSER`, `A_FILE_MANAGER`, `A_TERMINAL`, `A_IMAGE_VIEWER`
   open an in-Settings picker for `.desktop` entries by category, applying via `xdg-settings` /
   `xdg-mime` (terminal via gsettings `org.gnome.desktop.default-applications.terminal exec`).

@@ -266,6 +266,7 @@ pub const A_AUDIO_PROFILE: u8 = 147;
 pub const A_APP_VOLUME: u8 = 148;
 pub const A_CHECK_UPDATES: u8 = 160;
 pub const A_UPDATE_SYSTEM: u8 = 161;
+pub const A_EDIT_KEYBINDS: u8 = 162;
 /// Read-only info rows.
 pub const I_BATTERY: u8 = 140;
 pub const I_NETWORK: u8 = 141;
@@ -599,7 +600,7 @@ pub const CATEGORIES: [Category; 12] = [
         name: "Desktop",
         group: "SYSTEM",
         icon: CatIcon::Desktop,
-        desc: "Hyprland effects (runtime), cursor size and reload actions.",
+        desc: "Hyprland effects (runtime), cursor size, keybinds and reload actions.",
         rows: &[
             r(RowKind::Section, "HYPRLAND", 0),
             rh(
@@ -688,6 +689,13 @@ pub const CATEGORIES: [Category; 12] = [
                 "Image viewer",
                 A_IMAGE_VIEWER,
                 "Application used to open images",
+            ),
+            r(RowKind::Section, "KEYBINDS", 0),
+            rh(
+                RowKind::Action,
+                "Edit keybinds",
+                A_EDIT_KEYBINDS,
+                "Change shortcuts and commands in keybinds.lua",
             ),
             r(RowKind::Section, "ACTIONS", 0),
             rh(
