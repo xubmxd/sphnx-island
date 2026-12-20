@@ -12,6 +12,7 @@ use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender as StdSender};
 use std::time::{Duration, Instant};
 use tiny_skia::Pixmap;
+use crate::input::LineEdit;
 
 pub const PICKER_W: f32 = 800.0;
 pub const PICKER_H: f32 = 280.0;
@@ -171,6 +172,7 @@ fn player_loop(tx: Sender<GifMsg>, rx: Receiver<PlayerCmd>) {
 pub struct GifPicker {
     pub open: bool,
     pub query: String,
+    pub edit: LineEdit,
     pub search_active: bool,
     /// typing goes to the search field
     pub search_focus: bool,
@@ -206,6 +208,7 @@ impl GifPicker {
         GifPicker {
             open: false,
             query: String::new(),
+            edit: LineEdit::new(128),
             search_active: false,
             search_focus: false,
             delete_prompt: None,
@@ -230,6 +233,7 @@ impl GifPicker {
     pub fn open(&mut self, tx: &Sender<GifMsg>) {
         self.open = true;
         self.query.clear();
+        self.edit.reset();
         self.search_active = false;
         self.search_focus = false;
         self.delete_prompt = None;
@@ -257,6 +261,7 @@ impl GifPicker {
         self.pending = HashSet::new();
         self.queue = VecDeque::new();
         self.query = String::new();
+        self.edit.reset();
         self.delete_prompt = None;
         self.played = String::new();
         self.play_path = String::new();
@@ -514,7 +519,10 @@ impl GifPicker {
         self.search_focus = self.search_active;
         if !self.search_active {
             self.query.clear();
+            self.edit.reset();
             self.rebuild();
+        } else {
+            self.edit.to_end(&self.query);
         }
     }
 
@@ -552,30 +560,23 @@ impl GifPicker {
                     self.search_active = false;
                     self.search_focus = false;
                     self.query.clear();
+                    self.edit.reset();
                     self.rebuild();
                     self.on_current_changed(tx);
                 }
-                Keysym::Return | Keysym::KP_Enter => self.search_focus = false,
-                Keysym::BackSpace => {
-                    self.query.pop();
-                    self.rebuild();
-                    self.on_current_changed(tx);
+                Keysym::Return | Keysym::KP_Enter => {
+                    self.search_focus = false;
+                    self.edit.anchor = None;
                 }
-                _ => {
-                    if ctrl {
-                        return KeyRes::Ignored;
+                _ => match self.edit.handle(&mut self.query, sym, utf8, ctrl, shift) {
+                    Some(changed) => {
+                        if changed {
+                            self.rebuild();
+                            self.on_current_changed(tx);
+                        }
                     }
-                    let Some(t) = utf8 else {
-                        return KeyRes::Ignored;
-                    };
-                    let t: String = t.chars().filter(|c| !c.is_control()).collect();
-                    if t.is_empty() {
-                        return KeyRes::Ignored;
-                    }
-                    self.query.push_str(&t);
-                    self.rebuild();
-                    self.on_current_changed(tx);
-                }
+                    None => return KeyRes::Ignored,
+                },
             }
             return KeyRes::Redraw;
         }
@@ -594,6 +595,7 @@ impl GifPicker {
                 if self.search_active {
                     self.search_active = false;
                     self.query.clear();
+                    self.edit.reset();
                     self.rebuild();
                     self.on_current_changed(tx);
                 } else {

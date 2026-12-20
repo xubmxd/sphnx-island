@@ -281,16 +281,33 @@ pub fn draw(
             rgba(th.c[15], a * 0.8),
         );
     } else {
-        let mut shown = w.query.clone();
-        while text_width(&cx.fonts.regular, 14.0, &shown) > max_w && !shown.is_empty() {
-            shown.remove(0);
+        let chars: Vec<char> = w.query.chars().collect();
+        let cursor = w.edit.cursor.min(chars.len());
+        let (start, end) = crate::input::visible_range(
+            &chars,
+            cursor,
+            &cx.fonts.regular,
+            14.0,
+            max_w,
+        );
+        if let Some((sa, sb)) = w.edit.selection(&w.query) {
+            let va = sa.max(start);
+            let vb = sb.min(end);
+            if vb > va {
+                let sx = tx + crate::input::width_range(&chars, start, va, &cx.fonts.regular, 14.0);
+                let sw = crate::input::width_range(&chars, va, vb, &cx.fonts.regular, 14.0);
+                fill_rect(pm, sx, cy - 8.0, sw, 16.0, rgba(th.c[4], 0.32 * a));
+            }
         }
-        let tw = draw_text(pm, &cx.fonts.regular, 14.0, tx, cy, th.c[15], a, &shown);
+        let shown: String = chars[start..end].iter().collect();
+        draw_text(pm, &cx.fonts.regular, 14.0, tx, cy, th.c[15], a, &shown);
+        let cx_caret = tx
+            + crate::input::width_range(&chars, start, cursor, &cx.fonts.regular, 14.0);
         line(
             pm,
-            tx + tw + 1.0,
+            cx_caret + 0.5,
             cy - 8.0,
-            tx + tw + 1.0,
+            cx_caret + 0.5,
             cy + 8.0,
             1.2,
             rgba(th.c[15], a * 0.8),

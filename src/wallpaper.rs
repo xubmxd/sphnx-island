@@ -9,6 +9,7 @@ use smithay_client_toolkit::seat::keyboard::Keysym;
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::time::Instant;
 use tiny_skia::Pixmap;
+use crate::input::LineEdit;
 
 pub const THUMB_W: u32 = 320;
 pub const THUMB_H: u32 = 196;
@@ -216,6 +217,7 @@ pub struct Wallpaper {
     pub open: bool,
     pub view: WView,
     pub query: String,
+    pub edit: LineEdit,
     pub cats: Vec<Cat>,
     pub walls: Vec<String>,
     shown: Vec<usize>,
@@ -239,6 +241,7 @@ impl Wallpaper {
             open: false,
             view: WView::Categories,
             query: String::new(),
+            edit: LineEdit::new(128),
             cats: Vec::new(),
             walls: Vec::new(),
             shown: Vec::new(),
@@ -261,6 +264,7 @@ impl Wallpaper {
         self.open = true;
         self.view = WView::Categories;
         self.query.clear();
+        self.edit.reset();
         self.delete_prompt = None;
         self.rebuild();
         scan_cats(tx.clone());
@@ -279,6 +283,7 @@ impl Wallpaper {
         self.pending = HashSet::new();
         self.queue = VecDeque::new();
         self.query = String::new();
+        self.edit.reset();
         self.delete_prompt = None;
         crate::sys::malloc_trim();
     }
@@ -518,6 +523,7 @@ impl Wallpaper {
                 self.cat_name = c.name;
                 self.cat_path = c.path.clone();
                 self.query.clear();
+                self.edit.reset();
                 self.walls = Vec::new();
                 self.thumbs = HashMap::new();
                 self.rebuild();
@@ -533,6 +539,7 @@ impl Wallpaper {
     pub fn back(&mut self, tx: &Sender<WallMsg>) {
         self.view = WView::Categories;
         self.query.clear();
+        self.edit.reset();
         self.walls = Vec::new();
         self.thumbs = HashMap::new();
         self.rebuild();
@@ -573,13 +580,16 @@ impl Wallpaper {
                     self.delete_prompt = Some(self.walls[self.shown[i]].clone());
                 }
             }
-            Keysym::Right | Keysym::Down | Keysym::Tab => self.step(1, tx),
-            Keysym::Left | Keysym::Up | Keysym::ISO_Left_Tab => self.step(-1, tx),
+            Keysym::Down | Keysym::Tab => self.step(1, tx),
+            Keysym::Up | Keysym::ISO_Left_Tab => self.step(-1, tx),
+            Keysym::Right if self.query.is_empty() => self.step(1, tx),
+            Keysym::Left if self.query.is_empty() => self.step(-1, tx),
             Keysym::Return | Keysym::KP_Enter => self.activate(tx),
             Keysym::Escape => {
                 // QML: Esc first clears a search query, then leaves the category, then closes
                 if !self.query.is_empty() {
                     self.query.clear();
+                    self.edit.reset();
                     self.rebuild();
                     self.want_thumbs(tx);
                 } else if self.view == WView::Wallpapers {
@@ -588,26 +598,15 @@ impl Wallpaper {
                     return KeyRes::Close;
                 }
             }
-            Keysym::BackSpace => {
-                self.query.pop();
-                self.rebuild();
-                self.want_thumbs(tx);
-            }
-            _ => {
-                if ctrl {
-                    return KeyRes::Ignored;
+            _ => match self.edit.handle(&mut self.query, sym, utf8, ctrl, shift) {
+                Some(changed) => {
+                    if changed {
+                        self.rebuild();
+                        self.want_thumbs(tx);
+                    }
                 }
-                let Some(t) = utf8 else {
-                    return KeyRes::Ignored;
-                };
-                let t: String = t.chars().filter(|c| !c.is_control()).collect();
-                if t.is_empty() {
-                    return KeyRes::Ignored;
-                }
-                self.query.push_str(&t);
-                self.rebuild();
-                self.want_thumbs(tx);
-            }
+                None => return KeyRes::Ignored,
+            },
         }
         KeyRes::Redraw
     }

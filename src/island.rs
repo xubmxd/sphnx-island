@@ -2603,17 +2603,33 @@ impl Island {
                 rgba(th.c[15], a * 0.8),
             );
         } else {
-            // keep the tail visible when the query is longer than the field
-            let mut shown: String = l.query.clone();
-            while text_width(&cx.fonts.regular, 14.0, &shown) > max_w && !shown.is_empty() {
-                shown.remove(0);
+            let chars: Vec<char> = l.query.chars().collect();
+            let cursor = l.edit.cursor.min(chars.len());
+            let (start, end) = crate::input::visible_range(
+                &chars,
+                cursor,
+                &cx.fonts.regular,
+                14.0,
+                max_w,
+            );
+            if let Some((sa, sb)) = l.edit.selection(&l.query) {
+                let va = sa.max(start);
+                let vb = sb.min(end);
+                if vb > va {
+                    let sx = tx + crate::input::width_range(&chars, start, va, &cx.fonts.regular, 14.0);
+                    let sw = crate::input::width_range(&chars, va, vb, &cx.fonts.regular, 14.0);
+                    fill_rect(pm, sx, cy - 8.0, sw, 16.0, rgba(th.c[4], 0.32 * a));
+                }
             }
-            let w = draw_text(pm, &cx.fonts.regular, 14.0, tx, cy, th.c[15], a, &shown);
+            let shown: String = chars[start..end].iter().collect();
+            draw_text(pm, &cx.fonts.regular, 14.0, tx, cy, th.c[15], a, &shown);
+            let cx_caret = tx
+                + crate::input::width_range(&chars, start, cursor, &cx.fonts.regular, 14.0);
             line(
                 pm,
-                tx + w + 1.0,
+                cx_caret + 0.5,
                 cy - 8.0,
-                tx + w + 1.0,
+                cx_caret + 0.5,
                 cy + 8.0,
                 1.2,
                 rgba(th.c[15], a * 0.8),
@@ -3606,7 +3622,6 @@ impl Island {
                     1.0,
                     rgba([255, 255, 255], 0.2 * a),
                 );
-                let dots: String = "•".repeat(d.password.chars().count());
                 if d.password.is_empty() {
                     draw_text(
                         pm,
@@ -3628,13 +3643,42 @@ impl Island {
                         rgba(th.c[15], a * 0.8),
                     );
                 } else {
-                    let mut shown = dots;
-                    while text_width(&cx.fonts.regular, 14.0, &shown) > iw - 40.0 - 24.0
-                        && !shown.is_empty()
-                    {
-                        shown.remove(0);
+                    let chars: Vec<char> = std::iter::repeat('•')
+                        .take(d.password.chars().count())
+                        .collect();
+                    let cursor = d.password_edit.cursor.min(chars.len());
+                    let max_w = iw - 40.0 - 24.0;
+                    let (start, end) = crate::input::visible_range(
+                        &chars,
+                        cursor,
+                        &cx.fonts.regular,
+                        14.0,
+                        max_w,
+                    );
+                    if let Some((sa, sb)) = d.password_edit.selection(&d.password) {
+                        let va = sa.max(start);
+                        let vb = sb.min(end);
+                        if vb > va {
+                            let sx = ix + 32.0
+                                + crate::input::width_range(
+                                    &chars,
+                                    start,
+                                    va,
+                                    &cx.fonts.regular,
+                                    14.0,
+                                );
+                            let sw = crate::input::width_range(
+                                &chars,
+                                va,
+                                vb,
+                                &cx.fonts.regular,
+                                14.0,
+                            );
+                            fill_rect(pm, sx, fy + 13.0, sw, 18.0, rgba(th.c[4], 0.32 * a));
+                        }
                     }
-                    let w = draw_text(
+                    let shown: String = chars[start..end].iter().collect();
+                    draw_text(
                         pm,
                         &cx.fonts.regular,
                         14.0,
@@ -3644,11 +3688,19 @@ impl Island {
                         a,
                         &shown,
                     );
+                    let cxp = ix + 32.0
+                        + crate::input::width_range(
+                            &chars,
+                            start,
+                            cursor,
+                            &cx.fonts.regular,
+                            14.0,
+                        );
                     line(
                         pm,
-                        ix + 33.0 + w,
+                        cxp + 0.5,
                         fy + 13.0,
-                        ix + 33.0 + w,
+                        cxp + 0.5,
                         fy + 31.0,
                         1.2,
                         rgba(th.c[15], a * 0.8),
@@ -4085,10 +4137,23 @@ impl Island {
             let n = d.update_password.chars().count();
             if n == 0 {
                 draw_text(pm, &cx.fonts.regular, 12.0, fx + 12.0, fy + 21.0, th.c[8], a * 0.8, "Password");
+                line(pm, fx + 12.0, fy + 8.0, fx + 12.0, fy + 26.0, 1.2, rgba(th.c[15], a * 0.8));
             } else {
-                let shown = "•".repeat(n.min(24));
-                let tw = draw_text(pm, &cx.fonts.regular, 13.0, fx + 12.0, fy + 21.0, th.c[15], a, &shown);
-                line(pm, fx + 12.0 + tw + 2.0, fy + 8.0, fx + 12.0 + tw + 2.0, fy + 26.0, 1.2, rgba(th.c[15], a * 0.8));
+                let chars: Vec<char> = std::iter::repeat('•').take(n).collect();
+                let cursor = d.update_password_edit.cursor.min(n);
+                let max_w = fw - 24.0;
+                let (start, end) = crate::input::visible_range(
+                    &chars,
+                    cursor,
+                    &cx.fonts.regular,
+                    13.0,
+                    max_w,
+                );
+                let shown: String = chars[start..end].iter().collect();
+                draw_text(pm, &cx.fonts.regular, 13.0, fx + 12.0, fy + 21.0, th.c[15], a, &shown);
+                let cxp = fx + 12.0
+                    + crate::input::width_range(&chars, start, cursor, &cx.fonts.regular, 13.0);
+                line(pm, cxp + 0.5, fy + 8.0, cxp + 0.5, fy + 26.0, 1.2, rgba(th.c[15], a * 0.8));
             }
             text_centered(
                 pm,
@@ -5473,13 +5538,39 @@ impl Island {
                         let tx = bx + 10.0;
                         let max_w = bw - 20.0;
                         if editing {
-                            let mut shown = cx.dash.set_buf.clone();
-                            while !shown.is_empty()
-                                && text_width(&cx.fonts.regular, 12.0, &shown) > max_w - 2.0
-                            {
-                                shown.remove(0);
+                            let chars: Vec<char> = cx.dash.set_buf.chars().collect();
+                            let cursor = cx.dash.set_buf_edit.cursor.min(chars.len());
+                            let (start, end) = crate::input::visible_range(
+                                &chars,
+                                cursor,
+                                &cx.fonts.regular,
+                                12.0,
+                                max_w,
+                            );
+                            if let Some((sa, sb)) = cx.dash.set_buf_edit.selection(&cx.dash.set_buf) {
+                                let va = sa.max(start);
+                                let vb = sb.min(end);
+                                if vb > va {
+                                    let sx = tx
+                                        + crate::input::width_range(
+                                            &chars,
+                                            start,
+                                            va,
+                                            &cx.fonts.regular,
+                                            12.0,
+                                        );
+                                    let sw = crate::input::width_range(
+                                        &chars,
+                                        va,
+                                        vb,
+                                        &cx.fonts.regular,
+                                        12.0,
+                                    );
+                                    fill_rect(pm, sx, by + 7.0, sw, 14.0, rgba(th.c[4], 0.32 * a));
+                                }
                             }
-                            let tw = draw_text(
+                            let shown: String = chars[start..end].iter().collect();
+                            draw_text(
                                 pm,
                                 &cx.fonts.regular,
                                 12.0,
@@ -5489,11 +5580,19 @@ impl Island {
                                 a,
                                 &shown,
                             );
+                            let cxp = tx
+                                + crate::input::width_range(
+                                    &chars,
+                                    start,
+                                    cursor,
+                                    &cx.fonts.regular,
+                                    12.0,
+                                );
                             line(
                                 pm,
-                                tx + tw + 1.0,
+                                cxp + 0.5,
                                 by + 7.0,
-                                tx + tw + 1.0,
+                                cxp + 0.5,
                                 by + 21.0,
                                 1.2,
                                 rgba(th.c[15], a * 0.8),

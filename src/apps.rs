@@ -4,6 +4,7 @@
 use std::collections::HashMap;
 use std::path::PathBuf;
 use tiny_skia::Pixmap;
+use crate::input::LineEdit;
 
 #[derive(Clone, Debug)]
 pub struct AppEntry {
@@ -224,6 +225,7 @@ pub struct Launcher {
     pub results: Vec<AppEntry>,
     pub cur: usize,
     theme: String,
+    pub edit: LineEdit,
     icons: HashMap<String, Option<Pixmap>>,
     gen: u64,
     pending: std::collections::HashSet<String>,
@@ -240,6 +242,7 @@ impl Launcher {
             results: Vec::new(),
             cur: 0,
             theme: String::new(),
+            edit: LineEdit::new(256),
             icons: HashMap::new(),
             gen: 0,
             pending: std::collections::HashSet::new(),
@@ -254,6 +257,7 @@ impl Launcher {
 
     pub fn open(&mut self, theme: &str) {
         self.query.clear();
+        self.edit.reset();
         self.theme = theme.to_string();
         self.gen = self.gen.wrapping_add(1);
         self.icons = HashMap::new();
@@ -266,6 +270,7 @@ impl Launcher {
 
     pub fn close(&mut self) {
         self.query.clear();
+        self.edit.reset();
         self.all = Vec::new();
         self.results = Vec::new();
         self.gen = self.gen.wrapping_add(1);
@@ -311,12 +316,35 @@ impl Launcher {
     }
 
     pub fn type_str(&mut self, s: &str) {
-        self.query.push_str(s);
+        self.edit.insert(&mut self.query, s);
         self.rebuild();
     }
 
     pub fn backspace(&mut self) {
-        self.query.pop();
+        self.edit
+            .handle(&mut self.query, smithay_client_toolkit::seat::keyboard::Keysym::BackSpace, None, false, false);
+        self.rebuild();
+    }
+
+    /// Single-line editing key (arrows, selection, word delete, clipboard).
+    /// Returns Some(changed), or None for keys the caller must handle.
+    pub fn edit_key(
+        &mut self,
+        sym: smithay_client_toolkit::seat::keyboard::Keysym,
+        utf8: Option<&str>,
+        ctrl: bool,
+        shift: bool,
+    ) -> Option<bool> {
+        let r = self.edit.handle(&mut self.query, sym, utf8, ctrl, shift);
+        if let Some(true) = r {
+            self.rebuild();
+        }
+        r
+    }
+
+    pub fn clear_query(&mut self) {
+        self.query.clear();
+        self.edit.reset();
         self.rebuild();
     }
 

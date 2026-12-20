@@ -13,6 +13,7 @@ mod gif_ui;
 mod gifpicker;
 mod hypr;
 mod icons;
+mod input;
 mod island;
 mod lyrics;
 mod motion;
@@ -628,6 +629,7 @@ impl App {
             if prev == St::Settings {
                 self.dash.set_edit = None;
                 self.dash.set_buf.clear();
+                self.dash.set_buf_edit.reset();
                 self.dash.set_page = None;
                 self.dash.set_armed = None;
                 self.dash.set_search.clear();
@@ -1355,6 +1357,7 @@ impl App {
         self.dash.update_auth = false;
         self.dash.update_password.clear();
         self.dash.update_auth_error.clear();
+        self.dash.update_password_edit.reset();
         self.apply_kb_focus();
         self.redraw();
     }
@@ -1369,32 +1372,15 @@ impl App {
         match ev.keysym {
             Keysym::Escape => self.cancel_update_prompt(),
             Keysym::Return | Keysym::KP_Enter => self.submit_update_password(),
-            Keysym::BackSpace => {
-                self.dash.update_password.pop();
-                self.redraw();
-            }
             _ => {
-                if self.mods.ctrl {
-                    if matches!(ev.keysym, Keysym::v | Keysym::V) {
-                        if let Some(t) = sys::clipboard_get() {
-                            let t: String = t
-                                .chars()
-                                .filter(|c| !c.is_control())
-                                .take(128usize.saturating_sub(self.dash.update_password.chars().count()))
-                                .collect();
-                            self.dash.update_password.push_str(&t);
-                            self.redraw();
-                        }
-                    }
-                    return;
+                let (ctrl, shift) = (self.mods.ctrl, self.mods.shift);
+                let d = &mut self.dash;
+                if d.update_password_edit
+                    .handle(&mut d.update_password, ev.keysym, ev.utf8.as_deref(), ctrl, shift)
+                    .is_some()
+                {
+                    self.redraw();
                 }
-                let Some(t) = &ev.utf8 else { return };
-                let t: String = t.chars().filter(|c| !c.is_control()).collect();
-                if t.is_empty() || self.dash.update_password.chars().count() + t.chars().count() > 128 {
-                    return;
-                }
-                self.dash.update_password.push_str(&t);
-                self.redraw();
             }
         }
     }
@@ -1497,6 +1483,7 @@ impl App {
             return;
         }
         let pw = std::mem::take(&mut self.dash.password);
+        self.dash.password_edit.reset();
         self.dash.flow = Flow::Connecting;
         net::wifi_connect(
             self.net_tx.clone(),
@@ -2214,11 +2201,13 @@ impl App {
                         Keysym::Escape => {
                             self.dash.set_edit = None;
                             self.dash.set_buf.clear();
+                            self.dash.set_buf_edit.reset();
                             self.apply_kb_focus();
                         }
                         Keysym::Return | Keysym::KP_Enter => {
                             let v = std::mem::take(&mut self.dash.set_buf);
                             self.dash.set_edit = None;
+                            self.dash.set_buf_edit.reset();
                             if id == config::X_THEME_INSTALL {
                                 let spec = v.trim().to_string();
                                 if !spec.is_empty() && !self.dash.theme_install_busy {
@@ -2237,21 +2226,16 @@ impl App {
                                 self.apply_kb_focus();
                             }
                         }
-                        Keysym::BackSpace => {
-                            self.dash.set_buf.pop();
-                        }
                         _ => {
-                            if self.mods.ctrl {
-                                return;
-                            }
-                            let Some(t) = &ev.utf8 else { return };
-                            let t: String = t.chars().filter(|c| !c.is_control()).collect();
-                            if t.is_empty()
-                                || self.dash.set_buf.chars().count() + t.chars().count() > 256
+                            let (ctrl, shift) = (self.mods.ctrl, self.mods.shift);
+                            let d = &mut self.dash;
+                            if d.set_buf_edit
+                                .handle(&mut d.set_buf, ev.keysym, ev.utf8.as_deref(), ctrl, shift)
+                                .is_some()
                             {
-                                return;
+                                self.redraw();
                             }
-                            self.dash.set_buf.push_str(&t);
+                            return;
                         }
                     }
                     self.redraw();
@@ -2333,30 +2317,24 @@ impl App {
                 match ev.keysym {
                     Keysym::Escape => {
                         self.dash.password.clear();
+                        self.dash.password_edit.reset();
                         return self.dash_set_view(DView::Wifi);
                     }
                     Keysym::Return | Keysym::KP_Enter => {
                         return self.wifi_connect_with_password();
                     }
-                    Keysym::BackSpace => {
-                        self.dash.password.pop();
-                    }
                     _ => {
-                        if self.mods.ctrl {
-                            return;
+                        let (ctrl, shift) = (self.mods.ctrl, self.mods.shift);
+                        let d = &mut self.dash;
+                        if d.password_edit
+                            .handle(&mut d.password, ev.keysym, ev.utf8.as_deref(), ctrl, shift)
+                            .is_some()
+                        {
+                            self.redraw();
                         }
-                        if let Some(t) = &ev.utf8 {
-                            let t: String = t.chars().filter(|c| !c.is_control()).collect();
-                            if t.is_empty() || self.dash.password.len() > 120 {
-                                return;
-                            }
-                            self.dash.password.push_str(&t);
-                        } else {
-                            return;
-                        }
+                        return;
                     }
                 }
-                self.redraw();
             }
             St::TimerSetup => {
                 match ev.keysym {
@@ -2384,10 +2362,18 @@ impl App {
                     }
                     Keysym::BackSpace => match self.timer.focus {
                         1 => {
-                            self.timer.h.pop();
+                            if self.mods.ctrl {
+                                self.timer.h.clear();
+                            } else {
+                                self.timer.h.pop();
+                            }
                         }
                         2 => {
-                            self.timer.m.pop();
+                            if self.mods.ctrl {
+                                self.timer.m.clear();
+                            } else {
+                                self.timer.m.pop();
+                            }
                         }
                         _ => {}
                     },
@@ -2416,11 +2402,11 @@ impl App {
             }
             St::AppLauncher => {
                 let ctrl = self.mods.ctrl;
+                let shift = self.mods.shift;
                 match ev.keysym {
                     Keysym::Escape => {
                         if !self.launcher.query.is_empty() {
-                            self.launcher.query.clear();
-                            self.launcher.rebuild();
+                            self.launcher.clear_query();
                         } else {
                             return self.go_resting();
                         }
@@ -2430,26 +2416,23 @@ impl App {
                             return self.go_resting();
                         }
                     }
-                    Keysym::Down | Keysym::Right | Keysym::Tab => self.launcher.step(1),
-                    Keysym::Up | Keysym::Left | Keysym::ISO_Left_Tab => self.launcher.step(-1),
-                    Keysym::BackSpace => self.launcher.backspace(),
+                    Keysym::Down | Keysym::Tab => self.launcher.step(1),
+                    Keysym::Up | Keysym::ISO_Left_Tab => self.launcher.step(-1),
                     Keysym::f if ctrl => {
                         let c = self.launcher.cur;
                         self.launcher.toggle_fav_at(c);
                     }
+                    Keysym::Left if self.launcher.query.is_empty() => self.launcher.step(-1),
+                    Keysym::Right if self.launcher.query.is_empty() => self.launcher.step(1),
                     _ => {
-                        if ctrl {
-                            return;
+                        if self
+                            .launcher
+                            .edit_key(ev.keysym, ev.utf8.as_deref(), ctrl, shift)
+                            .is_some()
+                        {
+                            self.redraw();
                         }
-                        if let Some(t) = &ev.utf8 {
-                            let t: String = t.chars().filter(|c| !c.is_control()).collect();
-                            if t.is_empty() {
-                                return;
-                            }
-                            self.launcher.type_str(&t);
-                        } else {
-                            return;
-                        }
+                        return;
                     }
                 }
                 self.redraw();
@@ -3539,6 +3522,8 @@ impl App {
             Keysym::Left => {
                 let next = if let Some((a, _)) = self.search_sel().filter(|_| !shift) {
                     a
+                } else if ctrl {
+                    Self::prev_word(&self.dash.set_search, cur)
                 } else {
                     cur.saturating_sub(1)
                 };
@@ -3552,6 +3537,8 @@ impl App {
             Keysym::Right => {
                 let next = if let Some((_, b)) = self.search_sel().filter(|_| !shift) {
                     b
+                } else if ctrl {
+                    Self::next_word(&self.dash.set_search, cur)
                 } else {
                     (cur + 1).min(len)
                 };
@@ -3893,6 +3880,7 @@ impl App {
                     if self.dash.set_edit.is_some() {
                         self.dash.set_edit = None;
                         self.dash.set_buf.clear();
+                        self.dash.set_buf_edit.reset();
                         self.apply_kb_focus();
                         self.redraw();
                     } else if !self.dash.set_search.trim().is_empty() {
@@ -3926,6 +3914,7 @@ impl App {
                         DView::WifiDetail => self.dash_set_view(DView::Wifi),
                         DView::WifiPassword => {
                             self.dash.password.clear();
+                            self.dash.password_edit.reset();
                             self.dash.flow = Flow::Password;
                             self.dash_set_view(DView::Wifi);
                         }
@@ -4361,6 +4350,7 @@ impl App {
             Some(Act::SetText(id)) => {
                 self.dash.set_edit = Some(id);
                 self.dash.set_buf = config::text_get(&self.cfg, id);
+                self.dash.set_buf_edit.to_end(&self.dash.set_buf);
                 self.apply_kb_focus();
                 self.redraw();
             }

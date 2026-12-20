@@ -234,28 +234,46 @@ pub fn draw(
     });
     if g.search_active {
         let right = bx - 10.0;
-        let mut shown = g.query.clone();
-        while text_width(&cx.fonts.regular, 14.0, &shown) > 160.0 && !shown.is_empty() {
-            shown.remove(0);
+        let tx = right - 160.0;
+        let chars: Vec<char> = g.query.chars().collect();
+        let cursor = g.edit.cursor.min(chars.len());
+        let (start, end) = crate::input::visible_range(
+            &chars,
+            cursor,
+            &cx.fonts.regular,
+            14.0,
+            160.0,
+        );
+        if g.search_focus {
+            if let Some((sa, sb)) = g.edit.selection(&g.query) {
+                let va = sa.max(start);
+                let vb = sb.min(end);
+                if vb > va {
+                    let sx = tx + crate::input::width_range(&chars, start, va, &cx.fonts.regular, 14.0);
+                    let sw = crate::input::width_range(&chars, va, vb, &cx.fonts.regular, 14.0);
+                    fill_rect(pm, sx, by + 8.0, sw, 16.0, rgba(th.c[4], 0.32 * a));
+                }
+            }
         }
-        let tw = text_width(&cx.fonts.regular, 14.0, &shown);
+        let shown: String = chars[start..end].iter().collect();
         draw_text(
             pm,
             &cx.fonts.regular,
             14.0,
-            right - 160.0,
+            tx,
             by + 16.0,
             th.c[15],
             a,
             &shown,
         );
         if g.search_focus {
-            let cxp = right - 160.0 + tw + 1.0;
+            let cxp = tx
+                + crate::input::width_range(&chars, start, cursor, &cx.fonts.regular, 14.0);
             line(
                 pm,
-                cxp,
+                cxp + 0.5,
                 by + 8.0,
-                cxp,
+                cxp + 0.5,
                 by + 24.0,
                 1.2,
                 rgba(th.c[15], a * 0.8),

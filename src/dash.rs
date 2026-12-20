@@ -45,6 +45,7 @@ pub struct Dash {
     pub target_secured: bool,
     pub flow: Flow,
     pub password: String,
+    pub password_edit: crate::input::LineEdit,
     pub bt_available: bool,
     pub bt_powered: bool,
     pub bt_scanning: bool,
@@ -59,6 +60,7 @@ pub struct Dash {
     pub set_cat: usize,
     pub set_edit: Option<u8>,
     pub set_buf: String,
+    pub set_buf_edit: crate::input::LineEdit,
     /// Settings: audio device subpage, armed destructive action and cached GTK dark state.
     pub set_page: Option<SetPage>,
     pub set_armed: Option<u8>,
@@ -103,6 +105,7 @@ pub struct Dash {
     pub update_progress: String,
     pub update_auth: bool,
     pub update_password: String,
+    pub update_password_edit: crate::input::LineEdit,
     pub update_auth_error: String,
     /// Settings -> Desktop: normalized runtime Hyprland values and effect toggles.
     pub gaps: f32,
@@ -132,6 +135,7 @@ impl Dash {
             target_secured: false,
             flow: Flow::Password,
             password: String::new(),
+            password_edit: crate::input::LineEdit::new(120),
             bt_available: true,
             bt_powered: false,
             bt_scanning: false,
@@ -143,6 +147,7 @@ impl Dash {
             set_cat: 0,
             set_edit: None,
             set_buf: String::new(),
+            set_buf_edit: crate::input::LineEdit::new(256),
             set_page: None,
             set_armed: None,
             set_search: String::new(),
@@ -181,6 +186,7 @@ impl Dash {
             update_progress: String::new(),
             update_auth: false,
             update_password: String::new(),
+            update_password_edit: crate::input::LineEdit::new(128),
             update_auth_error: String::new(),
             gaps: 0.0,
             rounding: 0.0,
@@ -206,6 +212,7 @@ impl Dash {
         self.flow = Flow::Password;
         self.password.clear();
         self.password.shrink_to_fit();
+        self.password_edit.reset();
         self.bt_devices = Vec::new();
         self.bt_scanning = false;
         self.bt_sel = None;
@@ -214,6 +221,7 @@ impl Dash {
         self.set_cat = 0;
         self.set_edit = None;
         self.set_buf.clear();
+        self.set_buf_edit.reset();
         self.set_page = None;
         self.set_armed = None;
         self.set_search.clear();
