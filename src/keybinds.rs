@@ -318,6 +318,36 @@ pub fn set_command(bind: &Bind, cmd: &str) -> Result<(), String> {
     Ok(())
 }
 
+fn append_bind(text: &str, combo: &str, cmd: &str) -> String {
+    let mut out = text.to_string();
+    if out.is_empty() {
+        out.push_str("local mainMod = \"SUPER\"\n\n");
+    } else if !out.ends_with('\n') {
+        out.push('\n');
+    }
+    out.push_str(&format!(
+        "hl.bind({}, hl.dsp.exec_cmd(\"{}\"))\n",
+        key_expr_for(combo),
+        lua_escape(cmd.trim())
+    ));
+    out
+}
+
+/// Append a new exec_cmd bind to keybinds.lua and reload Hyprland.
+pub fn add(combo: &str, cmd: &str) -> Result<(), String> {
+    let combo = combo.trim();
+    let cmd = cmd.trim();
+    if combo.is_empty() || cmd.is_empty() {
+        return Err("shortcut and command are required".into());
+    }
+    let p = path();
+    let text = std::fs::read_to_string(&p).unwrap_or_default();
+    let out = append_bind(&text, combo, cmd);
+    std::fs::write(&p, out).map_err(|e| e.to_string())?;
+    crate::hypr::reload();
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -349,6 +379,19 @@ hl.bind("ALT + L", hl.dsp.exec_cmd("hyprlock"))
     fn key_expr_uses_main_mod_for_super() {
         assert_eq!(key_expr_for("SUPER + SHIFT + Q"), "mainMod .. \" + SHIFT + Q\"");
         assert_eq!(key_expr_for("CTRL + ALT + A"), "\"CTRL + ALT + A\"");
+    }
+
+    #[test]
+    fn appends_new_bind() {
+        let text = append_bind(SAMPLE, "SUPER + CTRL + S", "~/bin/script.sh");
+        let binds = parse(&text, &PathBuf::from("/tmp/x"));
+        assert_eq!(binds.len(), 5);
+        let last = binds.last().unwrap();
+        assert_eq!(last.key, "SUPER + CTRL + S");
+        assert_eq!(last.command.as_deref(), Some("~/bin/script.sh"));
+        let empty = append_bind("", "ALT + F9", "run-it");
+        assert!(empty.contains("local mainMod"));
+        assert_eq!(parse(&empty, &PathBuf::from("/tmp/x"))[0].key, "ALT + F9");
     }
 
     #[test]

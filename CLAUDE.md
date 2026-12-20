@@ -612,7 +612,10 @@ Hyprland changes are runtime-only, not persisted. `gaps_out` reads as
   chord (`Act::BindKey`), clicking the command half edits it with `input::LineEdit`
   (`Act::BindCmd`); both rewrite only that span, then run `hyprctl reload`. Non-literal exec_cmd
   arguments (e.g. `terminal`) display their identifier and an edit replaces it with a literal string.
-  Escape cancels capture/edit; leaving the page clears both modes and keyboard focus.
+  `Act::BindAdd` (top row of the page) starts a two-step add flow (`Dash::keybind_add`):
+  capture the chord, then edit the command; Enter appends `hl.bind(...)` to `keybinds.lua` via
+  `keybinds::add()` and reloads. Escape cancels either step; leaving the page clears all modes and
+  keyboard focus.
 - **Desktop / Applications**: `A_DEFAULT_BROWSER`, `A_FILE_MANAGER`, `A_TERMINAL`, `A_IMAGE_VIEWER`
   open an in-Settings picker for `.desktop` entries by category, applying via `xdg-settings` /
   `xdg-mime` (terminal via gsettings `org.gnome.desktop.default-applications.terminal exec`).

@@ -42,7 +42,7 @@ use audio::AudioMsg;
 use themes::{ThemeMsg, ThemeType};
 use updates::UpdateMsg;
 use cal::CalModel;
-use dash::{DView, Dash, Flow, SetPage};
+use dash::{DView, Dash, Flow, KeybindAdd, SetPage};
 use gifpicker::{GifMsg, GifPicker};
 use island::*;
 use lyrics::Lyrics;
@@ -580,6 +580,7 @@ impl App {
                 self.dash.set_armed = None;
                 self.dash.keybind_key = None;
                 self.dash.keybind_cmd = None;
+                self.dash.keybind_add = None;
                 self.dash.set_search.clear();
                 self.dash.set_search_edit = false;
                 self.dash.set_search_cursor = 0;
@@ -637,6 +638,7 @@ impl App {
                 self.dash.set_armed = None;
                 self.dash.keybind_key = None;
                 self.dash.keybind_cmd = None;
+                self.dash.keybind_add = None;
                 self.dash.set_search.clear();
                 self.dash.set_search_edit = false;
                 self.dash.set_search_cursor = 0;
@@ -757,7 +759,8 @@ impl App {
                 && (self.dash.set_edit.is_some()
                     || self.dash.set_search_edit
                     || self.dash.keybind_key.is_some()
-                    || self.dash.keybind_cmd.is_some()))
+                    || self.dash.keybind_cmd.is_some()
+                    || self.dash.keybind_add.is_some()))
             || (self.island.state == St::Updates && self.dash.update_auth);
         if want != self.kb_exclusive {
             if !want {
@@ -2200,6 +2203,10 @@ impl App {
                 self.redraw();
             }
             St::Settings => {
+                if self.dash.keybind_add.is_some() {
+                    self.keybind_add_key(ev);
+                    return;
+                }
                 if self.dash.keybind_key.is_some() {
                     self.keybind_capture_key(ev);
                     return;
@@ -3364,6 +3371,7 @@ impl App {
         self.dash.set_focus = None;
         self.dash.keybind_key = None;
         self.dash.keybind_cmd = None;
+        self.dash.keybind_add = None;
         self.apply_kb_focus();
     }
 
@@ -3430,6 +3438,69 @@ impl App {
             return None;
         }
         Some(parts.join(" + "))
+    }
+
+    fn keybind_add_key(&mut self, ev: KeyEvent) {
+        let waiting_key = matches!(self.dash.keybind_add, Some(KeybindAdd::Key));
+        if waiting_key {
+            if ev.keysym == Keysym::Escape
+                && !self.mods.ctrl
+                && !self.mods.alt
+                && !self.mods.shift
+                && !self.mods.logo
+            {
+                self.dash.keybind_add = None;
+                self.apply_kb_focus();
+                self.redraw();
+                return;
+            }
+            let Some(combo) = Self::combo_for_key(ev.keysym, &self.mods) else {
+                return;
+            };
+            let mut edit = crate::input::LineEdit::new(1024);
+            edit.reset();
+            self.dash.keybind_add = Some(KeybindAdd::Cmd {
+                key: combo,
+                buf: String::new(),
+                edit,
+            });
+            self.redraw();
+            return;
+        }
+        if ev.keysym == Keysym::Escape {
+            self.dash.keybind_add = None;
+            self.apply_kb_focus();
+            self.redraw();
+            return;
+        }
+        if matches!(ev.keysym, Keysym::Return | Keysym::KP_Enter) {
+            let ready = matches!(
+                &self.dash.keybind_add,
+                Some(KeybindAdd::Cmd { buf, .. }) if !buf.trim().is_empty()
+            );
+            if ready {
+                if let Some(KeybindAdd::Cmd { key, buf, .. }) = self.dash.keybind_add.take() {
+                    if let Err(e) = keybinds::add(&key, &buf) {
+                        ipc_log(&format!("keybind: {e}"));
+                    }
+                }
+                self.reload_keybinds();
+                self.apply_kb_focus();
+                self.redraw();
+            }
+            return;
+        }
+        let (ctrl, shift) = (self.mods.ctrl, self.mods.shift);
+        let changed = if let Some(KeybindAdd::Cmd { buf, edit, .. }) = self.dash.keybind_add.as_mut()
+        {
+            edit.handle(buf, ev.keysym, ev.utf8.as_deref(), ctrl, shift)
+                .is_some()
+        } else {
+            false
+        };
+        if changed {
+            self.redraw();
+        }
     }
 
     fn keybind_capture_key(&mut self, ev: KeyEvent) {
@@ -3812,6 +3883,7 @@ impl App {
                     }
                 }
                 SetPage::Keybinds => {
+                    acts.push(Act::BindAdd);
                     for i in 0..self.dash.keybinds.len() {
                         acts.push(Act::BindKey(i as u16));
                     }
@@ -4078,6 +4150,7 @@ impl App {
                 self.dash.set_armed = None;
                 self.dash.keybind_key = None;
                 self.dash.keybind_cmd = None;
+                self.dash.keybind_add = None;
                 self.dash.set_focus = None;
                 self.apply_kb_focus();
                 self.redraw();
@@ -4089,6 +4162,14 @@ impl App {
                     self.island.pulse();
                     self.redraw();
                 }
+            }
+            Some(Act::BindAdd) => {
+                self.dash.keybind_cmd = None;
+                self.dash.keybind_key = None;
+                self.dash.keybind_add = Some(KeybindAdd::Key);
+                self.dash.set_focus = Some(0);
+                self.apply_kb_focus();
+                self.redraw();
             }
             Some(Act::BindKey(i)) => {
                 self.dash.keybind_cmd = None;
@@ -4410,6 +4491,7 @@ impl App {
                             self.dash.set_focus = None;
                             self.dash.keybind_key = None;
                             self.dash.keybind_cmd = None;
+                            self.dash.keybind_add = None;
                             self.dash.keybinds = keybinds::load();
                             self.dash.set_page = Some(SetPage::Keybinds);
                             self.island.snap_dash_scroll();

@@ -27,6 +27,17 @@ pub enum SetPage {
     Keybinds,
 }
 
+pub enum KeybindAdd {
+    /// Waiting for the shortcut chord.
+    Key,
+    /// Shortcut captured; editing the command that will run.
+    Cmd {
+        key: String,
+        buf: String,
+        edit: crate::input::LineEdit,
+    },
+}
+
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Flow {
     Password,
@@ -75,6 +86,7 @@ pub struct Dash {
     pub keybinds: Vec<crate::keybinds::Bind>,
     pub keybind_key: Option<usize>,
     pub keybind_cmd: Option<(usize, String, crate::input::LineEdit)>,
+    pub keybind_add: Option<KeybindAdd>,
     pub gtk_dark: Option<bool>,
     /// Live PipeWire sink/source state for the Settings audio rows and device list.
     pub audio: crate::audio::AudioState,
@@ -163,6 +175,7 @@ impl Dash {
             keybinds: Vec::new(),
             keybind_key: None,
             keybind_cmd: None,
+            keybind_add: None,
             gtk_dark: None,
             audio: crate::audio::AudioState::default(),
             net_summary: "Disconnected".into(),
@@ -240,6 +253,7 @@ impl Dash {
         self.keybinds = Vec::new();
         self.keybind_key = None;
         self.keybind_cmd = None;
+        self.keybind_add = None;
         self.gtk_dark = None;
         self.hypr_anim = None;
         self.hypr_blur = None;

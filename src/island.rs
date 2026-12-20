@@ -154,6 +154,7 @@ pub enum Act {
     AppVolume(u32),
     BindKey(u16),
     BindCmd(u16),
+    BindAdd,
     OpenUpdates,
     UpdateRun,
     UpdateClose,
@@ -5078,7 +5079,11 @@ impl Island {
                 );
                 return;
             }
-            let content = n as f32 * 58.0 + (n.saturating_sub(1) as f32) * 8.0;
+            let add_h = match cx.dash.keybind_add {
+                Some(crate::dash::KeybindAdd::Cmd { .. }) => 58.0,
+                _ => 44.0,
+            };
+            let content = add_h + 8.0 + n as f32 * 58.0 + (n.saturating_sub(1) as f32) * 8.0;
             let max_scroll = (content - view_h).max(0.0);
             let shown = if interactive {
                 self.dash_scroll = self.dash_scroll.clamp(0.0, max_scroll);
@@ -5089,6 +5094,127 @@ impl Island {
                 scroll_in.clamp(0.0, max_scroll)
             };
             let mut y = top - shown;
+            if y + add_h > top - 4.0 && y < top + view_h {
+                let hy = y.max(top);
+                let hb = (y + add_h).min(top + view_h);
+                let hov = cx.hover == Some(Act::BindAdd);
+                let active = cx.dash.keybind_add.is_some();
+                let bg = if active {
+                    rgba(accent, 0.16 * a)
+                } else if hov {
+                    rgba([255, 255, 255], 0.09 * a)
+                } else {
+                    rgba([255, 255, 255], 0.06 * a)
+                };
+                fill_rrect(pm, px, y, pw, add_h, 12.0, bg);
+                if interactive && cx.dash.set_focus == Some(0) {
+                    stroke_rrect(pm, px + 0.5, y + 0.5, pw - 1.0, add_h - 1.0, 12.0, 1.5, rgba(accent, a * 0.9));
+                }
+                match &cx.dash.keybind_add {
+                    None => {
+                        Self::bold(pm, cx, 13.0, px + 16.0, y + 26.0, accent, a, "+ Add keybind");
+                    }
+                    Some(crate::dash::KeybindAdd::Key) => {
+                        Self::bold(pm, cx, 13.0, px + 16.0, y + 26.0, accent, a, "Press shortcut… (Esc to cancel)");
+                    }
+                    Some(crate::dash::KeybindAdd::Cmd { key, buf, edit }) => {
+                        let k = elide(&cx.fonts.bold, 12.0, key, pw - 32.0);
+                        Self::bold(pm, cx, 12.0, px + 16.0, y + 20.0, th.c[15], a, &k);
+                        if buf.is_empty() {
+                            draw_text(
+                                pm,
+                                &cx.fonts.regular,
+                                11.5,
+                                px + 16.0,
+                                y + 44.0,
+                                th.c[8],
+                                a * 0.9,
+                                "Command to run… (Enter saves, Esc cancels)",
+                            );
+                            line(
+                                pm,
+                                px + 15.5,
+                                y + 33.0,
+                                px + 15.5,
+                                y + 47.0,
+                                1.2,
+                                rgba(th.c[15], a * 0.8),
+                            );
+                        } else {
+                            let chars: Vec<char> = buf.chars().collect();
+                            let cursor = edit.cursor.min(chars.len());
+                            let max_w = pw - 32.0;
+                            let (start, end) = crate::input::visible_range(
+                                &chars,
+                                cursor,
+                                &cx.fonts.regular,
+                                11.5,
+                                max_w,
+                            );
+                            if let Some((sa, sb)) = edit.selection(buf) {
+                                let va = sa.max(start);
+                                let vb = sb.min(end);
+                                if vb > va {
+                                    let sx = px + 16.0
+                                        + crate::input::width_range(
+                                            &chars,
+                                            start,
+                                            va,
+                                            &cx.fonts.regular,
+                                            11.5,
+                                        );
+                                    let sw = crate::input::width_range(
+                                        &chars,
+                                        va,
+                                        vb,
+                                        &cx.fonts.regular,
+                                        11.5,
+                                    );
+                                    fill_rect(pm, sx, y + 32.0, sw, 15.0, rgba(th.c[4], 0.32 * a));
+                                }
+                            }
+                            let shown: String = chars[start..end].iter().collect();
+                            draw_text(
+                                pm,
+                                &cx.fonts.regular,
+                                11.5,
+                                px + 16.0,
+                                y + 44.0,
+                                th.c[15],
+                                a,
+                                &shown,
+                            );
+                            let cxp = px + 16.0
+                                + crate::input::width_range(
+                                    &chars,
+                                    start,
+                                    cursor,
+                                    &cx.fonts.regular,
+                                    11.5,
+                                );
+                            line(
+                                pm,
+                                cxp + 0.5,
+                                y + 33.0,
+                                cxp + 0.5,
+                                y + 47.0,
+                                1.2,
+                                rgba(th.c[15], a * 0.8),
+                            );
+                        }
+                    }
+                }
+                if interactive && !active && hb > hy {
+                    hits.push(Hit {
+                        x: px,
+                        y: hy,
+                        w: pw,
+                        h: hb - hy,
+                        act: Act::BindAdd,
+                    });
+                }
+            }
+            y += add_h + 8.0;
             let capturing = cx.dash.keybind_key;
             let cmd_editing = cx.dash.keybind_cmd.as_ref().map(|(i, _, _)| *i);
             for (i, b) in binds.iter().enumerate() {
@@ -5108,7 +5234,7 @@ impl Island {
                         rgba([255, 255, 255], 0.05 * a)
                     };
                     fill_rrect(pm, px, y, pw, h, 12.0, bg);
-                    if interactive && cx.dash.set_focus == Some(i) {
+                    if interactive && cx.dash.set_focus == Some(1 + i) {
                         stroke_rrect(pm, px + 0.5, y + 0.5, pw - 1.0, h - 1.0, 12.0, 1.5, rgba(accent, a * 0.9));
                     }
                     if armed {
@@ -8294,6 +8420,10 @@ mod tests {
         assert!(
             hits.iter().any(|h| matches!(h.act, Act::BindCmd(_))),
             "no command hits"
+        );
+        assert!(
+            hits.iter().any(|h| matches!(h.act, Act::BindAdd)),
+            "no add-keybind hit"
         );
         assert!(!fx.dash.keybinds.is_empty());
     }
