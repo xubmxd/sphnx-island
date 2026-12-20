@@ -35,7 +35,7 @@ mod wallpaper;
 mod wallpaper_ui;
 
 use agent::{AgentCmd, AgentEvent, AgentModel, AgentMsg, Decision};
-use apps::Launcher;
+use apps::{AppIconMsg, IconReq, Launcher};
 use audio::AudioMsg;
 use themes::{ThemeMsg, ThemeType};
 use updates::UpdateMsg;
@@ -5587,6 +5587,23 @@ fn main() {
     let (gtx, grx) = channel::<GifMsg>();
     let (atx, arx) = channel::<AgentMsg>();
     let (agent_tx, agent_rx) = std::sync::mpsc::channel::<AgentCmd>();
+    let (ictx, icrx) = channel::<AppIconMsg>();
+    let (il_tx, il_rx) = std::sync::mpsc::channel::<IconReq>();
+    std::thread::spawn(move || {
+        while let Ok(req) = il_rx.recv() {
+            let pixmap = apps::load_icon(&req.icon, &req.theme);
+            if ictx
+                .send(AppIconMsg {
+                    gen: req.gen,
+                    icon: req.icon,
+                    pixmap,
+                })
+                .is_err()
+            {
+                break;
+            }
+        }
+    });
     timeinfo::set_24h(cfg.clock_24h);
     timeinfo::set_seconds(cfg.clock_seconds);
     let agent_enabled = cfg.agent_enabled;
@@ -5714,6 +5731,18 @@ fn main() {
     WaylandSource::new(conn.clone(), event_queue)
         .insert(lh.clone())
         .expect("wayland source");
+
+    // Launcher icon worker -> calloop (keeps SVG decode and theme lookup off the frame)
+    lh.insert_source(icrx, |ev, _, app| {
+        if let ChanEvent::Msg(m) = ev {
+            app.launcher.on_icon(m);
+            if app.island.state == St::AppLauncher {
+                app.redraw();
+            }
+        }
+    })
+    .expect("app icon channel");
+    app.launcher.set_icon_req(il_tx);
 
     // Notifications: D-Bus thread -> calloop channel
     let (ntx, nrx) = channel::<Msg>();

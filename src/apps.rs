@@ -176,7 +176,7 @@ pub fn launch(app: &AppEntry) {
 
 const ICON_PX: u32 = 48;
 
-fn load_icon(icon: &str, theme: &str) -> Option<Pixmap> {
+pub(crate) fn load_icon(icon: &str, theme: &str) -> Option<Pixmap> {
     if icon.is_empty() {
         return None;
     }
@@ -202,6 +202,20 @@ fn load_icon(icon: &str, theme: &str) -> Option<Pixmap> {
 
 pub const MAX_VISIBLE: usize = 7;
 
+/// Icon load request for the background worker thread.
+pub struct IconReq {
+    pub gen: u64,
+    pub icon: String,
+    pub theme: String,
+}
+
+/// Loaded icon returned to the main loop.
+pub struct AppIconMsg {
+    pub gen: u64,
+    pub icon: String,
+    pub pixmap: Option<Pixmap>,
+}
+
 pub struct Launcher {
     pub query: String,
     pub favs: Vec<String>,
@@ -211,6 +225,9 @@ pub struct Launcher {
     pub cur: usize,
     theme: String,
     icons: HashMap<String, Option<Pixmap>>,
+    gen: u64,
+    pending: std::collections::HashSet<String>,
+    icon_req: Option<std::sync::mpsc::Sender<IconReq>>,
 }
 
 impl Launcher {
@@ -224,13 +241,23 @@ impl Launcher {
             cur: 0,
             theme: String::new(),
             icons: HashMap::new(),
+            gen: 0,
+            pending: std::collections::HashSet::new(),
+            icon_req: None,
         }
+    }
+
+    /// Load requests go to this worker instead of blocking the frame.
+    pub fn set_icon_req(&mut self, tx: std::sync::mpsc::Sender<IconReq>) {
+        self.icon_req = Some(tx);
     }
 
     pub fn open(&mut self, theme: &str) {
         self.query.clear();
         self.theme = theme.to_string();
+        self.gen = self.gen.wrapping_add(1);
         self.icons = HashMap::new();
+        self.pending.clear();
         self.favs = load_favs();
         self.all = scan(Some(&self.favs));
         self.full = false;
@@ -241,7 +268,9 @@ impl Launcher {
         self.query.clear();
         self.all = Vec::new();
         self.results = Vec::new();
+        self.gen = self.gen.wrapping_add(1);
         self.icons = HashMap::new();
+        self.pending.clear();
         self.full = false;
         self.cur = 0;
     }
@@ -333,11 +362,26 @@ impl Launcher {
         let end = (first + MAX_VISIBLE).min(self.results.len());
         for i in first..end {
             let icon = self.results[i].icon.clone();
-            if !self.icons.contains_key(&icon) {
-                let pm = load_icon(&icon, &self.theme);
-                self.icons.insert(icon, pm);
+            if icon.is_empty() || self.icons.contains_key(&icon) || !self.pending.insert(icon.clone()) {
+                continue;
+            }
+            if let Some(tx) = &self.icon_req {
+                let _ = tx.send(IconReq {
+                    gen: self.gen,
+                    icon,
+                    theme: self.theme.clone(),
+                });
             }
         }
+    }
+
+    /// Accept a background-loaded icon if it still belongs to the open launcher session.
+    pub fn on_icon(&mut self, msg: AppIconMsg) {
+        if msg.gen != self.gen {
+            return;
+        }
+        self.pending.remove(&msg.icon);
+        self.icons.insert(msg.icon, msg.pixmap);
     }
 
     pub fn icon_for(&self, icon: &str) -> Option<&Pixmap> {

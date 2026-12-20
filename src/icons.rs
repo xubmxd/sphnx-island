@@ -16,7 +16,8 @@ fn dir_size(name: &str) -> Option<u32> {
 }
 
 /// Walk `dir` (directories only) up to `depth` levels looking for `name.png` / `name.svg`.
-fn search(dir: &Path, name: &str, depth: u32, best: &mut Option<(i32, PathBuf)>) {
+/// Returns true as soon as an SVG is found (nothing can beat it).
+fn search(dir: &Path, name: &str, depth: u32, best: &mut Option<(i32, PathBuf)>) -> bool {
     for ext in ["svg", "png"] {
         let p = dir.join(format!("{name}.{ext}"));
         if p.is_file() {
@@ -34,21 +35,27 @@ fn search(dir: &Path, name: &str, depth: u32, best: &mut Option<(i32, PathBuf)>)
             if best.as_ref().map(|(s, _)| score > *s).unwrap_or(true) {
                 *best = Some((score, p));
             }
+            if ext == "svg" {
+                return true;
+            }
         }
     }
     if depth == 0 {
-        return;
+        return false;
     }
     let Ok(rd) = std::fs::read_dir(dir) else {
-        return;
+        return false;
     };
     for e in rd.flatten() {
         let Ok(ft) = e.file_type() else { continue };
         let skip = e.file_name().to_string_lossy() == "cursors";
         if (ft.is_dir() || ft.is_symlink()) && !skip && e.path().is_dir() {
-            search(&e.path(), name, depth - 1, best);
+            if search(&e.path(), name, depth - 1, best) {
+                return true;
+            }
         }
     }
+    false
 }
 
 /// Directory of an installed icon theme by name (user and system icon dirs).
@@ -82,24 +89,61 @@ pub fn find_icon(name: &str, theme_path: &str) -> Option<PathBuf> {
         return if p.is_file() { Some(p) } else { None };
     }
     let h = home();
+    // Only look in the requested theme (or the configured one) plus hicolor and pixmaps.
+    // Walking every directory under ~/.local/share/icons and /usr/share/icons was ~50 ms per
+    // lookup and made icon-heavy screens (the app launcher) crawl.
     let mut roots: Vec<String> = Vec::new();
-    if !theme_path.is_empty() {
-        roots.push(theme_path.to_string());
+    let mut theme = theme_path.to_string();
+    if theme.is_empty() {
+        theme = theme_dir(&crate::sys::read_icon_theme());
     }
-    roots.extend([
+    if !theme.is_empty() {
+        roots.push(theme);
+    }
+    for base in [
         format!("{h}/.local/share/icons"),
+        format!("{h}/.icons"),
         "/usr/share/icons".to_string(),
         "/usr/local/share/icons".to_string(),
         format!("{h}/.local/share/flatpak/exports/share/icons"),
         "/var/lib/flatpak/exports/share/icons".to_string(),
-        "/usr/share/pixmaps".to_string(),
-    ]);
+    ] {
+        roots.push(format!("{base}/hicolor"));
+    }
+    roots.push("/usr/share/pixmaps".to_string());
     let mut best: Option<(i32, PathBuf)> = None;
-    for r in roots {
-        search(Path::new(&r), name, 4, &mut best);
+    for r in &roots {
+        // Theme trees are size/category/file (2 levels); deeper walks only burn time.
+        search(Path::new(r), name, 2, &mut best);
         // An SVG is the best possible match (sharp at any size); stop early.
         if best.as_ref().map(|(s, _)| *s == 1000).unwrap_or(false) {
             break;
+        }
+    }
+    // Last resort for icons only shipped by another installed theme: check each theme folder
+    // shallowly (never recurse across all of them for the common case above).
+    if best.is_none() {
+        for base in [
+            format!("{h}/.local/share/icons"),
+            format!("{h}/.icons"),
+            "/usr/share/icons".to_string(),
+            "/usr/local/share/icons".to_string(),
+        ] {
+            let Ok(rd) = std::fs::read_dir(&base) else {
+                continue;
+            };
+            for e in rd.flatten() {
+                let p = e.path();
+                if !p.is_dir() || e.file_name().to_string_lossy() == "cursors" {
+                    continue;
+                }
+                if search(&p, name, 2, &mut best) {
+                    break;
+                }
+            }
+            if best.is_some() {
+                break;
+            }
         }
     }
     best.map(|(_, p)| p)
