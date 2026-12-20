@@ -609,6 +609,16 @@ Hyprland changes are runtime-only, not persisted. `gaps_out` reads as
 - **Desktop / Applications**: `A_DEFAULT_BROWSER`, `A_FILE_MANAGER`, `A_TERMINAL`, `A_IMAGE_VIEWER`
   open an in-Settings picker for `.desktop` entries by category, applying via `xdg-settings` /
   `xdg-mime` (terminal via gsettings `org.gnome.desktop.default-applications.terminal exec`).
+- **Updates**: `updates.rs` runs `checkupdates` on startup (3 s delay) and every 30 min while
+  `T_UPDATE_BUBBLE` is on, plus on Settings enter / `A_CHECK_UPDATES`; a 32 px bubble floats on the
+  island's **left** (tray bubbles shift left to make room) and opens `St::Updates` with Update now /
+  Later. `A_UPDATE_SYSTEM` is two-step confirmed; the `St::Updates` panel asks for the password in-island
+  (masked input, cleared on submit) and `updates.rs` pipes it to `sudo -S -p '' pacman -Syu
+  --noconfirm` over stdin (no pkexec/polkit agent needed) while streaming output lines as
+  `UpdateMsg::Progress` for live status in the panel and Settings info row. Pacman runs with
+  `--disable-download-timeout`; download failures retry up to 3 times (resuming cached packages)
+  and persistent failures surface the real pacman error. Auth failures re-open the prompt with an
+  error. Update state lives in `Dash`.
 - **Power**: battery info (with estimated time left from sysfs energy/power), `T_POWER_SAVER`
   (App `set_power_saver`: snapshots and restores brightness + Hyprland animations/blur; lowers
   brightness to <=30%; edits foot.ini `[colors-dark]` alpha to 0.95 / blur=no with backup restore), `A_LOCK` (`hyprlock`), `A_SUSPEND`, `A_POWER` (opens `St::Power`), and

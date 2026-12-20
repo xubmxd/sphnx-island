@@ -59,6 +59,7 @@ pub enum St {
     Dashboard,
     Settings,
     AgentChat,
+    Updates,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -103,6 +104,7 @@ impl St {
             St::Dashboard => "dashboard",
             St::Settings => "settings",
             St::AgentChat => "agent-chat",
+            St::Updates => "updates",
         }
     }
 }
@@ -150,6 +152,9 @@ pub enum Act {
     BtScanNow,
     SetCardProfile(u8, u16),
     AppVolume(u32),
+    OpenUpdates,
+    UpdateRun,
+    UpdateClose,
     DashWifi,
     DashBt,
     WifiToggle,
@@ -298,6 +303,9 @@ pub struct Island {
     remeasure: bool,
     /// Content fade for changes that keep the island shape (dashboard views).
     pulse: Tween,
+    /// Left-side update bubble entrance/exit (300 ms OutQuint).
+    update_appear: Tween,
+    pub update_bubble: Option<(f32, f32, f32, f32)>,
     /// Settings content-pane transition state: current view, outgoing snapshot, direction.
     settings_view: Option<SettingsView>,
     settings_prev: Option<SettingsView>,
@@ -418,7 +426,8 @@ fn z_rank(st: St) -> u8 {
         | St::GifPicker
         | St::TimerSetup
         | St::TimerCompact
-        | St::TimerExpanded => 10,
+        | St::TimerExpanded
+        | St::Updates => 10,
         St::AgentChat => 11,
         St::Settings => 12,
     }
@@ -459,6 +468,8 @@ impl Island {
             target_cache: None,
             remeasure: false,
             pulse: Tween::new(1.0, 0.23, out_cubic),
+            update_appear: Tween::new(0.0, 0.3, out_quint),
+            update_bubble: None,
             settings_view: None,
             settings_prev: None,
             settings_prev_scroll: 0.0,
@@ -687,6 +698,7 @@ impl Island {
             && self.r.done()
             && self.trans >= MORPH
             && self.pulse.done()
+            && self.update_appear.done()
             && self.toggles.iter().all(|s| s.done())
             && self.knob_set.iter().all(|s| s.done())
             && self.knob_mute.done()
@@ -861,6 +873,7 @@ impl Island {
             St::TimerCompact => (150.0, 40.0, 20.0),
             St::TimerExpanded => (380.0, 210.0, 28.0),
             St::Power => (420.0, 140.0, 26.0),
+            St::Updates => (420.0, 170.0, 26.0),
             St::AppLauncher => {
                 let vis = cx.launcher.results.len().clamp(1, MAX_VISIBLE) as f32;
                 (
@@ -1039,6 +1052,13 @@ impl Island {
         // agent bubble: fade/grow in when enabled, out when hidden (300 ms OutQuint)
         self.agent_appear
             .set(if cx.cfg.agent_enabled { 1.0 } else { 0.0 });
+        self.update_appear.set(
+            if cx.cfg.update_bubble && cx.dash.update_count > 0 {
+                1.0
+            } else {
+                0.0
+            },
+        );
 
         // Micro-interactions follow the model every frame. Targets are cheap to
         // set, so there is no bookkeeping at the call sites.
@@ -1302,6 +1322,7 @@ impl Island {
         self.h.step(dt);
         self.r.step(dt);
         self.pulse.step(dt);
+        self.update_appear.step(dt);
         for s in self
             .toggles
             .iter_mut()
@@ -1387,6 +1408,7 @@ impl Island {
 
         self.agent_bubble = None;
         self.timer_bubble = None;
+        self.update_bubble = None;
 
         let out_first = z_rank(self.prev_state) < z_rank(self.state);
         let mut hits = self.draw_content_pair(pm, cx, ax, ay, aw, ah, out_first);
@@ -1423,6 +1445,15 @@ impl Island {
             (sx + sw + flare) * gs,
             (sy + sh) * gs,
         );
+
+        // Left-side update bubble: mirrors the agent action on the right. Drawn unclipped after
+        // the mask so it floats outside the island; the tray bar shifts left to make room.
+        let u_appear = self.update_appear.value();
+        if u_appear > 0.002 {
+            let (bx, by) = (ax - 10.0 - 32.0, ay + ah / 2.0 - 16.0);
+            draw_update_bubble(pm, cx, bx, by, u_appear, &mut hits);
+            self.update_bubble = Some((bx, by, 32.0, 32.0));
+        }
 
         // Keep the agent action outside the panel so it has its own space clear of the clock and
         // stays in the same place in every island state and appearance.
@@ -1496,7 +1527,11 @@ impl Island {
                 .collect();
             // Both presets hang the bar 10 px off the island's left edge. The resting notch is
             // the same height as Classic's pill, so the same gap centres a 32 px bubble in it.
-            let hug = 10.0;
+            let hug = if self.update_bubble.is_some() {
+                10.0 + agent_ui::BUBBLE + 8.0
+            } else {
+                10.0
+            };
             let p = tray_ui::TrayParams {
                 right: ax - hug,
                 cy: ay + ah / 2.0,
@@ -1668,6 +1703,7 @@ impl Island {
             St::TimerCompact => self.draw_timer_compact(pm, cx, x, y, w, a, hits),
             St::TimerExpanded => self.draw_timer_expanded(pm, cx, x, y, w, a, hits),
             St::Power => self.draw_power(pm, cx, x, y, w, a, hits),
+            St::Updates => self.draw_updates(pm, cx, x, y, w, a, hits),
             St::AppLauncher => self.draw_launcher(pm, cx, x, y, w, a, hits),
             St::Wallpaper => crate::wallpaper_ui::draw(
                 pm,
@@ -4010,6 +4046,152 @@ impl Island {
         }
     }
 
+    fn draw_updates(
+        &self,
+        pm: &mut Pixmap,
+        cx: &Ctx,
+        ix: f32,
+        iy: f32,
+        iw: f32,
+        a: f32,
+        hits: &mut Vec<Hit>,
+    ) {
+        let th = cx.theme;
+        let d = cx.dash;
+        let mx = ix + iw / 2.0;
+        Self::bold(pm, cx, 15.0, mx - 48.0, iy + 28.0, th.c[15], a, "System updates");
+        if d.update_auth {
+            let err = !d.update_auth_error.is_empty();
+            let status = if err {
+                d.update_auth_error.clone()
+            } else {
+                "Enter your password to update".to_string()
+            };
+            text_centered(
+                pm,
+                &cx.fonts.regular,
+                13.0,
+                mx,
+                iy + 52.0,
+                if err { th.c[1] } else { th.c[15] },
+                a,
+                &status,
+            );
+            let fx = ix + 16.0;
+            let fy = iy + 64.0;
+            let fw = iw - 32.0;
+            fill_rrect(pm, fx, fy, fw, 34.0, 10.0, rgba([255, 255, 255], 0.07 * a));
+            stroke_rrect(pm, fx + 0.5, fy + 0.5, fw - 1.0, 33.0, 10.0, 1.0, rgba(th.c[4], a * 0.8));
+            let n = d.update_password.chars().count();
+            if n == 0 {
+                draw_text(pm, &cx.fonts.regular, 12.0, fx + 12.0, fy + 21.0, th.c[8], a * 0.8, "Password");
+            } else {
+                let shown = "•".repeat(n.min(24));
+                let tw = draw_text(pm, &cx.fonts.regular, 13.0, fx + 12.0, fy + 21.0, th.c[15], a, &shown);
+                line(pm, fx + 12.0 + tw + 2.0, fy + 8.0, fx + 12.0 + tw + 2.0, fy + 26.0, 1.2, rgba(th.c[15], a * 0.8));
+            }
+            text_centered(
+                pm,
+                &cx.fonts.regular,
+                10.5,
+                mx,
+                iy + 112.0,
+                th.c[8],
+                a * 0.9,
+                "Sent to sudo over stdin; never stored",
+            );
+            let bw = (iw - 32.0 - 12.0) / 2.0;
+            let by = iy + 124.0;
+            let bh = 36.0;
+            let x1 = ix + 16.0;
+            fill_rrect(pm, x1, by, bw, bh, 11.0, rgba(th.c[2], a));
+            let lbl = "Start update";
+            let lw = text_width(&cx.fonts.bold, 12.0, lbl);
+            Self::bold(pm, cx, 12.0, x1 + bw / 2.0 - lw / 2.0, by + 18.0, [0, 0, 0], a, lbl);
+            hits.push(Hit { x: x1, y: by, w: bw, h: bh, act: Act::UpdateRun });
+            let x2 = x1 + bw + 12.0;
+            fill_rrect(pm, x2, by, bw, bh, 11.0, rgba([255, 255, 255], 0.08 * a));
+            text_centered(pm, &cx.fonts.regular, 12.0, x2 + bw / 2.0, by + 18.0, th.c[15], a, "Cancel");
+            hits.push(Hit { x: x2, y: by, w: bw, h: bh, act: Act::UpdateClose });
+            return;
+        }
+        let status = if d.update_running {
+            "Updating system…".to_string()
+        } else if d.update_checking {
+            "Checking for updates…".to_string()
+        } else if !d.update_status.is_empty() {
+            d.update_status.clone()
+        } else if d.update_count > 0 {
+            format!(
+                "{} package{} available",
+                d.update_count,
+                if d.update_count == 1 { "" } else { "s" }
+            )
+        } else {
+            "System is up to date".to_string()
+        };
+        let status_bad =
+            d.update_status.starts_with("Update failed") || d.update_status.starts_with("Check failed");
+        let shown_status = elide(&cx.fonts.regular, 13.0, &status, iw - 32.0);
+        text_centered(
+            pm,
+            &cx.fonts.regular,
+            13.0,
+            mx,
+            iy + 52.0,
+            if status_bad { th.c[1] } else { th.c[15] },
+            a,
+            &shown_status,
+        );
+        let detail = if d.update_running {
+            if d.update_progress.is_empty() {
+                "Starting pacman -Syu…".to_string()
+            } else {
+                d.update_progress.clone()
+            }
+        } else if d.update_count > 0 && !d.update_packages.is_empty() {
+            let preview: Vec<&str> = d
+                .update_packages
+                .iter()
+                .take(3)
+                .map(|s| s.as_str())
+                .collect();
+            let mut s = preview.join(", ");
+            if d.update_count > preview.len() {
+                s.push_str(&format!(" +{} more", d.update_count - preview.len()));
+            }
+            s
+        } else {
+            String::new()
+        };
+        if !detail.is_empty() {
+            let shown = elide(&cx.fonts.regular, 11.0, &detail, iw - 32.0);
+            text_centered(pm, &cx.fonts.regular, 11.0, mx, iy + 76.0, th.c[8], a, &shown);
+        }
+        let by = iy + 112.0;
+        let bh = 38.0;
+        let can_run = d.update_count > 0 && !d.update_running && !d.update_checking;
+        if can_run {
+            let bw = (iw - 32.0 - 12.0) / 2.0;
+            let x1 = ix + 16.0;
+            fill_rrect(pm, x1, by, bw, bh, 12.0, rgba(th.c[4], a));
+            let lbl = "Update now";
+            let lw = text_width(&cx.fonts.bold, 13.0, lbl);
+            Self::bold(pm, cx, 13.0, x1 + bw / 2.0 - lw / 2.0, by + 19.0, [0, 0, 0], a, lbl);
+            hits.push(Hit { x: x1, y: by, w: bw, h: bh, act: Act::UpdateRun });
+            let x2 = x1 + bw + 12.0;
+            fill_rrect(pm, x2, by, bw, bh, 12.0, rgba([255, 255, 255], 0.08 * a));
+            text_centered(pm, &cx.fonts.regular, 13.0, x2 + bw / 2.0, by + 19.0, th.c[15], a, "Later");
+            hits.push(Hit { x: x2, y: by, w: bw, h: bh, act: Act::UpdateClose });
+        } else {
+            let x1 = ix + 16.0;
+            let bw = iw - 32.0;
+            fill_rrect(pm, x1, by, bw, bh, 12.0, rgba([255, 255, 255], 0.08 * a));
+            text_centered(pm, &cx.fonts.regular, 13.0, mx, by + 19.0, th.c[15], a, "Close");
+            hits.push(Hit { x: x1, y: by, w: bw, h: bh, act: Act::UpdateClose });
+        }
+    }
+
     /// Full settings window: a sidebar of categories on the left and the selected category's
     /// rows in a scrolling pane on the right. Drawn in the animating content rect like every
     /// other state, so the 400 ms morph and content cross-fade stay untouched.
@@ -5541,6 +5723,24 @@ impl Island {
                             crate::config::A_TERMINAL => default_app_label(cx, 2),
                             crate::config::A_IMAGE_VIEWER => default_app_label(cx, 3),
                             crate::config::A_AUDIO_PROFILE => cx.dash.audio.active_profile_desc(),
+                            crate::config::A_CHECK_UPDATES => {
+                                if cx.dash.update_checking {
+                                    "Checking…".to_string()
+                                } else {
+                                    String::new()
+                                }
+                            }
+                            crate::config::A_UPDATE_SYSTEM => {
+                                if cx.dash.update_running {
+                                    "Running…".to_string()
+                                } else if cx.dash.update_auth {
+                                    "Password needed".to_string()
+                                } else if cx.dash.update_status.starts_with("Update failed") {
+                                    "Failed".to_string()
+                                } else {
+                                    String::new()
+                                }
+                            }
                             crate::config::A_APP_VOLUME => {
                                 let n = cx.dash.audio.apps.len();
                                 if n == 0 {
@@ -5653,6 +5853,34 @@ impl Island {
                             crate::config::I_IP => (cx.dash.sys_info.ips.clone(), th.c[8]),
                             crate::config::I_UPTIME => (cx.dash.sys_info.uptime.clone(), th.c[8]),
                             crate::config::I_TIMEZONE => (cx.dash.timezone.clone(), th.c[8]),
+                            crate::config::I_UPDATES => {
+                                let d = cx.dash;
+                                if d.update_auth {
+                                    ("Password needed".to_string(), th.c[4])
+                                } else if d.update_running {
+                                    let v = if d.update_progress.is_empty() {
+                                        "Updating…".to_string()
+                                    } else {
+                                        d.update_progress.clone()
+                                    };
+                                    (v, th.c[4])
+                                } else if d.update_checking {
+                                    ("Checking…".to_string(), th.c[8])
+                                } else if !d.update_status.is_empty() {
+                                    let col = if d.update_status.starts_with("Update failed")
+                                        || d.update_status.starts_with("Check failed")
+                                    {
+                                        th.c[1]
+                                    } else {
+                                        th.c[8]
+                                    };
+                                    (d.update_status.clone(), col)
+                                } else if d.update_count > 0 {
+                                    (format!("{} available", d.update_count), th.c[4])
+                                } else {
+                                    ("Up to date".to_string(), th.c[2])
+                                }
+                            }
                             id if id >= crate::config::I_DEP_BASE => {
                                 let idx = (id - crate::config::I_DEP_BASE) as usize;
                                 match cx.dash.sys_info.deps.get(idx) {
@@ -5797,6 +6025,53 @@ fn settings_view_text(view: SettingsView) -> (&'static str, &'static str) {
         let cat = &crate::config::CATEGORIES
             [view.cat.min(crate::config::CATEGORIES.len().saturating_sub(1))];
         (cat.name, cat.desc)
+    }
+}
+
+fn draw_update_bubble(
+    pm: &mut Pixmap,
+    cx: &Ctx,
+    x: f32,
+    y: f32,
+    t: f32,
+    hits: &mut Vec<Hit>,
+) {
+    let th = cx.theme;
+    let a = t.clamp(0.0, 1.0);
+    let (mx, my) = (x + 16.0, y + 16.0);
+    set_local_transform(0.5 + 0.5 * a, mx, my, 0.0);
+    let bg = crate::appearance::surface_bg(cx.cfg.appearance, th.c[0]);
+    fill_circle(pm, mx, my, 16.0, rgba(bg, a));
+    let ring = if cx.dash.update_running {
+        th.c[6]
+    } else {
+        th.c[4]
+    };
+    stroke_rrect(
+        pm,
+        x + 1.25,
+        y + 1.25,
+        29.5,
+        29.5,
+        14.75,
+        2.5,
+        rgba(ring, a * 0.9),
+    );
+    let ic = rgba(th.c[15], a);
+    // download arrow into a tray
+    line(pm, mx, y + 7.0, mx, y + 17.0, 2.0, ic);
+    line(pm, mx - 4.5, y + 12.5, mx, y + 17.0, 2.0, ic);
+    line(pm, mx + 4.5, y + 12.5, mx, y + 17.0, 2.0, ic);
+    line(pm, mx - 5.5, y + 21.0, mx + 5.5, y + 21.0, 1.8, ic);
+    reset_local_transform();
+    if a > 0.2 {
+        hits.push(Hit {
+            x,
+            y,
+            w: 32.0,
+            h: 32.0,
+            act: Act::OpenUpdates,
+        });
     }
 }
 
@@ -7890,6 +8165,18 @@ mod tests {
             fx.dash.set_page = Some(page);
             let _ = render(&fx, &mut isl, &mut pm);
         }
+        // updates: System page, left wake bubble, and the update prompt panel
+        fx.dash.update_count = 741;
+        fx.dash.update_packages = vec!["linux".into(), "foot".into(), "git".into()];
+        fx.dash.set_page = None;
+        fx.dash.set_cat = 11;
+        let hits = render(&fx, &mut isl, &mut pm);
+        assert!(hits.iter().any(|h| h.act == Act::OpenUpdates), "update bubble hit missing");
+        assert!(isl.update_bubble.is_some());
+        isl.set_state(St::Updates, &fx.now);
+        let hits = render(&fx, &mut isl, &mut pm);
+        assert!(hits.iter().any(|h| h.act == Act::UpdateRun));
+        assert!(hits.iter().any(|h| h.act == Act::UpdateClose));
     }
 
 }

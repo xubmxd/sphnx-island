@@ -53,7 +53,8 @@ The existing Settings window already provides:
 9. **Sound & Display** — volume, mute, output device, input device, microphone mute, brightness
 10. **Desktop** — runtime Hyprland animations, blur, window gaps, corner rounding, reload
 11. **Power** — battery status/health/cycles, power saver, lock screen, suspend, power menu, restart, power off
-12. **System** — hostname/kernel/Hyprland/IP/uptime, reset all settings, dependency health check
+12. **System** — hostname/kernel/Hyprland/IP/uptime, update check/update/bubble toggle, reset all
+    settings, dependency health check
 
 The sidebar fits 12 categories with 29 px rows / 30 px step and 18 px group headings. Settings
 has a header search box (global row filtering, grouped by category), Up/Down + Enter keyboard
@@ -287,7 +288,8 @@ pub struct Dash {
 Implemented: Notifications page (DND, popup toggle, clear history), Network airplane mode +
 disconnect Wi-Fi, Sound & Display audio device subpage + microphone mute, GTK dark style toggle,
 Folders quick-open actions, Desktop runtime Hyprland controls, Power battery info + suspend /
-restart / power off, microphone volume, active connection summary, audio card profiles, per-app
+system update checking/upgrading and left-side update bubble, restart / power off, microphone
+volume, active connection summary, audio card profiles, per-app
 volume sliders, in-Settings Bluetooth device manager, Wi-Fi detail IP/gateway/DNS, file manager /
 terminal / image viewer defaults, timezone info + NTP toggle, clock seconds, clock date,
 timer presets, music hover toggle, notification timeout, default browser picker, cursor size,
@@ -298,6 +300,18 @@ worker/polling backend, the smooth content-pane transition, and the floating rou
 rail.
 
 ## Theme installer
+
+## Update authentication & live progress
+
+Update auth is handled inside the island (`St::Updates`): the panel shows a masked password field
+(typing/paste, Enter submits, Esc cancels) and feeds the password to `sudo -S -p '' pacman -Syu --noconfirm`
+over stdin. This works without a running polkit agent (pkexec previously fell back to a terminal
+prompt and failed). The worker streams stdout/stderr lines through `UpdateMsg::Progress`; the panel
+and the Settings `Updates` info row display the latest line live. Pacman runs with
+`--disable-download-timeout`, and download/network failures automatically retry up to three times
+(resuming from the package cache); persistent failures show the actual pacman error instead of a
+generic message. Auth failures re-open the
+password prompt with an error; passwords are cleared immediately and never logged or stored.
 
 The **Install theme** field accepts a local archive/folder path or an `http(s)` archive URL. The
 background worker (`themes.rs`) downloads with `curl` (fallback `wget`), extracts with `tar` or

@@ -26,6 +26,7 @@ mod themes;
 mod thumb;
 mod timeinfo;
 mod timer;
+mod updates;
 mod tray;
 mod tray_ui;
 mod ui;
@@ -37,6 +38,7 @@ use agent::{AgentCmd, AgentEvent, AgentModel, AgentMsg, Decision};
 use apps::Launcher;
 use audio::AudioMsg;
 use themes::{ThemeMsg, ThemeType};
+use updates::UpdateMsg;
 use cal::CalModel;
 use dash::{DView, Dash, Flow, SetPage};
 use gifpicker::{GifMsg, GifPicker};
@@ -293,6 +295,7 @@ enum TimerEv {
     VisRestart(u64),
     /// an optimistic seek target expires and the polled position takes over again
     SeekHold(u64),
+    UpdatePoll(u64),
 }
 
 /// Copy premultiplied RGBA (tiny-skia) into a wl_shm Argb8888 (little endian: B G R A) buffer.
@@ -378,6 +381,8 @@ struct App {
     net_tx: smithay_client_toolkit::reexports::calloop::channel::Sender<NetMsg>,
     audio_tx: smithay_client_toolkit::reexports::calloop::channel::Sender<AudioMsg>,
     theme_tx: smithay_client_toolkit::reexports::calloop::channel::Sender<ThemeMsg>,
+    update_tx: smithay_client_toolkit::reexports::calloop::channel::Sender<UpdateMsg>,
+    update_gen: u64,
     dpgen: u64,
     flow_gen: u64,
     slider_pending: Option<(u8, f32)>,
@@ -514,7 +519,7 @@ impl App {
         let prev = self.island.state;
         if prev != s {
             if s == St::AppLauncher {
-                self.launcher.open();
+                self.launcher.open(&self.dash.icon_theme);
             }
             if prev == St::AppLauncher {
                 self.launcher.close();
@@ -591,6 +596,10 @@ impl App {
                 self.refresh_icon_themes();
                 self.refresh_gtk_themes();
                 self.dash.sys_info = sys::collect_sys_info();
+                if !self.dash.update_checked && !self.dash.update_checking {
+                    self.dash.update_checking = true;
+                    updates::check(self.update_tx.clone());
+                }
                 if let Some(size) = sys::read_cursor_size() {
                     self.dash.cursor_size = ((size - sys::CURSOR_MIN)
                         / (sys::CURSOR_MAX - sys::CURSOR_MIN))
@@ -610,6 +619,11 @@ impl App {
                 self.refresh_hypr_settings();
                 self.dpgen += 1;
                 self.schedule(2000, TimerEv::DashPoll(self.dpgen));
+            }
+            if prev == St::Updates && self.dash.update_auth {
+                self.dash.update_auth = false;
+                self.dash.update_password.clear();
+                self.dash.update_auth_error.clear();
             }
             if prev == St::Settings {
                 self.dash.set_edit = None;
@@ -733,7 +747,8 @@ impl App {
                 && self.dash.view == DView::WifiPassword
                 && self.dash.flow == Flow::Password)
             || (self.island.state == St::Settings
-                && (self.dash.set_edit.is_some() || self.dash.set_search_edit));
+                && (self.dash.set_edit.is_some() || self.dash.set_search_edit))
+            || (self.island.state == St::Updates && self.dash.update_auth);
         if want != self.kb_exclusive {
             if !want {
                 self.stop_repeat();
@@ -752,6 +767,7 @@ impl App {
         let c = config::get();
         let appearance_changed = self.cfg.appearance != c.appearance;
         let saver_changed = self.cfg.power_saver != c.power_saver;
+        let bubble_before = self.cfg.update_bubble;
         self.cfg = c.clone();
         if appearance_changed {
             // the cached destination carries the previous preset's dimensions/radius
@@ -837,6 +853,13 @@ impl App {
         }
         if saver_changed {
             self.set_power_saver(c.power_saver);
+        }
+        if c.update_bubble && !bubble_before {
+            self.update_gen += 1;
+            let g = self.update_gen;
+            self.schedule(1500, TimerEv::UpdatePoll(g));
+        } else if !c.update_bubble && bubble_before {
+            self.update_gen += 1;
         }
         if c.music_hover_expand
             && self.hover
@@ -1239,6 +1262,139 @@ impl App {
                 if self.island.state == St::Settings {
                     self.redraw();
                 }
+            }
+        }
+    }
+
+    fn on_update(&mut self, m: UpdateMsg) {
+        match m {
+            UpdateMsg::Checked {
+                ok,
+                count,
+                packages,
+                error,
+            } => {
+                self.dash.update_checking = false;
+                self.dash.update_checked = true;
+                if ok {
+                    self.dash.update_count = count;
+                    self.dash.update_packages = packages;
+                    self.dash.update_status.clear();
+                } else {
+                    self.dash.update_status = format!("Check failed: {error}");
+                }
+            }
+            UpdateMsg::Progress(line) => {
+                self.dash.update_progress = line;
+            }
+            UpdateMsg::Done {
+                ok,
+                auth_failed,
+                message,
+            } => {
+                self.dash.update_running = false;
+                if ok {
+                    self.dash.update_count = 0;
+                    self.dash.update_packages.clear();
+                    self.dash.update_progress.clear();
+                    self.dash.update_status = "System updated".to_string();
+                } else if auth_failed {
+                    self.dash.update_auth = true;
+                    self.dash.update_password.clear();
+                    self.dash.update_auth_error = message;
+                    self.dash.update_progress.clear();
+                    self.apply_kb_focus();
+                } else {
+                    self.dash.update_status = format!("Update failed: {message}");
+                }
+            }
+        }
+        if matches!(self.island.state, St::Settings | St::Updates) {
+            self.redraw();
+        }
+    }
+
+    fn begin_update_prompt(&mut self) {
+        if self.dash.update_running || self.dash.update_count == 0 {
+            return;
+        }
+        self.dash.update_auth = true;
+        self.dash.update_password.clear();
+        self.dash.update_auth_error.clear();
+        self.dash.update_status.clear();
+        if self.island.state != St::Updates {
+            self.go(St::Updates);
+        } else {
+            self.apply_kb_focus();
+            self.redraw();
+        }
+    }
+
+    fn submit_update_password(&mut self) {
+        if !self.dash.update_auth || self.dash.update_running {
+            return;
+        }
+        if self.dash.update_password.is_empty() {
+            self.dash.update_auth_error = "Enter your password".to_string();
+            self.redraw();
+            return;
+        }
+        let password = std::mem::take(&mut self.dash.update_password);
+        self.dash.update_auth = false;
+        self.dash.update_auth_error.clear();
+        self.dash.update_running = true;
+        self.dash.update_checking = false;
+        self.dash.update_progress.clear();
+        self.dash.update_status.clear();
+        updates::run_update(self.update_tx.clone(), password);
+        self.apply_kb_focus();
+        self.redraw();
+    }
+
+    fn cancel_update_prompt(&mut self) {
+        self.dash.update_auth = false;
+        self.dash.update_password.clear();
+        self.dash.update_auth_error.clear();
+        self.apply_kb_focus();
+        self.redraw();
+    }
+
+    fn update_key(&mut self, ev: KeyEvent) {
+        if !self.dash.update_auth {
+            if ev.keysym == Keysym::Escape {
+                self.go_resting();
+            }
+            return;
+        }
+        match ev.keysym {
+            Keysym::Escape => self.cancel_update_prompt(),
+            Keysym::Return | Keysym::KP_Enter => self.submit_update_password(),
+            Keysym::BackSpace => {
+                self.dash.update_password.pop();
+                self.redraw();
+            }
+            _ => {
+                if self.mods.ctrl {
+                    if matches!(ev.keysym, Keysym::v | Keysym::V) {
+                        if let Some(t) = sys::clipboard_get() {
+                            let t: String = t
+                                .chars()
+                                .filter(|c| !c.is_control())
+                                .take(128usize.saturating_sub(self.dash.update_password.chars().count()))
+                                .collect();
+                            self.dash.update_password.push_str(&t);
+                            self.redraw();
+                        }
+                    }
+                    return;
+                }
+                let Some(t) = &ev.utf8 else { return };
+                let t: String = t.chars().filter(|c| !c.is_control()).collect();
+                if t.is_empty() || self.dash.update_password.chars().count() + t.chars().count() > 128 {
+                    return;
+                }
+                self.dash.update_password.push_str(&t);
+                self.redraw();
             }
         }
     }
@@ -2019,6 +2175,10 @@ impl App {
                     self.cal_key(ev);
                 }
             }
+            St::Updates => {
+                self.update_key(ev);
+                return;
+            }
             St::Power => {
                 match ev.keysym {
                     Keysym::Left => {
@@ -2447,6 +2607,10 @@ impl App {
                                 self.dash.ntp_enabled = sys::read_ntp();
                                 self.dash.timezone = sys::read_timezone();
                                 self.dash.sys_info = sys::collect_sys_info();
+                if !self.dash.update_checked && !self.dash.update_checking {
+                    self.dash.update_checking = true;
+                    updates::check(self.update_tx.clone());
+                }
                                 if self.dash.drag.is_none() {
                                     self.refresh_hypr_settings();
                                 }
@@ -2551,6 +2715,15 @@ impl App {
             TimerEv::SeekHold(g) => {
                 if g == self.seek_gen && self.seek_hold.take().is_some() {
                     self.redraw();
+                }
+            }
+            TimerEv::UpdatePoll(g) => {
+                if g == self.update_gen && config::get().update_bubble {
+                    if !self.dash.update_checking && !self.dash.update_running {
+                        self.dash.update_checking = true;
+                        updates::check(self.update_tx.clone());
+                    }
+                    self.schedule(30 * 60 * 1000, TimerEv::UpdatePoll(g));
                 }
             }
         }
@@ -2940,8 +3113,17 @@ impl App {
         let (_, _, _, h) = appearance::to_screen_rect(preset, self.island.rect(), SURF_W as f32);
         let (_, _, _, tray_bottom) =
             appearance::to_screen_rect(preset, self.island.tray_bottom_rect(), SURF_W as f32);
+        let bubble_bottom = self
+            .island
+            .update_bubble
+            .map(|r| {
+                let (_, _, _, bh) = appearance::to_screen_rect(preset, r, SURF_W as f32);
+                bh
+            })
+            .unwrap_or(0.0);
         ((h.ceil() as u32) + 3)
             .max(tray_bottom.ceil() as u32 + 3)
+            .max(bubble_bottom.ceil() as u32 + 3)
             .min(SURF_H)
     }
 
@@ -2964,6 +3146,11 @@ impl App {
         }
         if let Some(r) = self.island.agent_bubble {
             let (bx, _, bw, _) = appearance::to_screen_rect(preset, r, sw);
+            x1 = x1.max(bx + bw);
+        }
+        if let Some(r) = self.island.update_bubble {
+            let (bx, _, bw, _) = appearance::to_screen_rect(preset, r, sw);
+            x0 = x0.min(bx);
             x1 = x1.max(bx + bw);
         }
         if let Some(r) = self.island.tray_bar {
@@ -3087,6 +3274,15 @@ impl App {
                 );
             }
             if let Some(r) = self.island.agent_bubble {
+                let (bx, by, bw, bh) = appearance::to_screen_rect(preset, r, sw);
+                region.add(
+                    bx.floor() as i32,
+                    by.floor() as i32,
+                    bw.ceil() as i32 + 1,
+                    bh.ceil() as i32 + 1,
+                );
+            }
+            if let Some(r) = self.island.update_bubble {
                 let (bx, by, bw, bh) = appearance::to_screen_rect(preset, r, sw);
                 region.add(
                     bx.floor() as i32,
@@ -3672,6 +3868,25 @@ impl App {
                 }
             }
             Some(Act::OpenDashboard) => self.go(St::Dashboard),
+            Some(Act::OpenUpdates) => {
+                if self.dash.update_count > 0 || self.dash.update_running {
+                    self.go(St::Updates);
+                }
+            }
+            Some(Act::UpdateRun) => {
+                if self.dash.update_auth {
+                    self.submit_update_password();
+                } else {
+                    self.begin_update_prompt();
+                }
+            }
+            Some(Act::UpdateClose) => {
+                if self.dash.update_auth {
+                    self.cancel_update_prompt();
+                } else {
+                    self.go_resting();
+                }
+            }
             Some(Act::DashClose) => self.go_resting(),
             Some(Act::DashBack) => {
                 if self.island.state == St::Settings {
@@ -3834,6 +4049,18 @@ impl App {
                         self.dash.set_armed = None;
                         sys::run_detached(cmd);
                         self.go_resting();
+                    } else {
+                        self.dash.set_armed = Some(id);
+                        self.redraw();
+                    }
+                }
+                config::A_UPDATE_SYSTEM => {
+                    if self.dash.update_running || self.dash.update_count == 0 {
+                        self.dash.set_armed = None;
+                        self.redraw();
+                    } else if self.dash.set_armed == Some(id) {
+                        self.dash.set_armed = None;
+                        self.begin_update_prompt();
                     } else {
                         self.dash.set_armed = Some(id);
                         self.redraw();
@@ -4016,6 +4243,14 @@ impl App {
                         config::A_OPEN_GIF => self.go(St::GifPicker),
                         config::A_HYPR_RELOAD => {
                             hypr::reload();
+                            self.redraw();
+                        }
+                        config::A_CHECK_UPDATES => {
+                            if !self.dash.update_checking && !self.dash.update_running {
+                                self.dash.update_checking = true;
+                                self.dash.update_status.clear();
+                                updates::check(self.update_tx.clone());
+                            }
                             self.redraw();
                         }
                         config::A_RESET_CATEGORY => {
@@ -5345,6 +5580,7 @@ fn main() {
     let (ntx2, nrx2) = channel::<NetMsg>();
     let (aud_tx, aud_rx) = channel::<AudioMsg>();
     let (thtx, thrx) = channel::<ThemeMsg>();
+    let (uptx, uprx) = channel::<UpdateMsg>();
     let (wtx, wrx) = channel::<WallMsg>();
     let (ttx, trx) = channel::<TrayMsg>();
     let (tray_cmd_tx, tray_cmd_rx) = std::sync::mpsc::channel::<TrayCmd>();
@@ -5398,6 +5634,8 @@ fn main() {
         net_tx: ntx2,
         audio_tx: aud_tx,
         theme_tx: thtx,
+        update_tx: uptx,
+        update_gen: 0,
         dpgen: 0,
         flow_gen: 0,
         slider_pending: None,
@@ -5566,6 +5804,14 @@ fn main() {
     })
     .expect("theme channel");
 
+    // system update checker/updater results -> calloop
+    lh.insert_source(uprx, |ev, _, app| {
+        if let ChanEvent::Msg(m) = ev {
+            app.on_update(m);
+        }
+    })
+    .expect("update channel");
+
     // system tray: StatusNotifier host/watcher thread -> calloop
     lh.insert_source(trx, |ev, _, app| {
         if let ChanEvent::Msg(m) = ev {
@@ -5588,6 +5834,11 @@ fn main() {
     app.apply_config();
     if app.cfg.power_saver {
         app.set_power_saver(true);
+    }
+    if app.cfg.update_bubble {
+        app.update_gen += 1;
+        let g = app.update_gen;
+        app.schedule(3000, TimerEv::UpdatePoll(g));
     }
 
     // lyrics backend (external lyricsmpris, started only when installed)

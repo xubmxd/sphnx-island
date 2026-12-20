@@ -1,4 +1,4 @@
-//! Desktop entries, favorites, launching, icon lookup (PNG/JPEG only).
+//! Desktop entries, favorites, launching, icon lookup (theme PNG + SVG via icons.rs).
 //! Idle launcher keeps only favorites in memory; the full index is loaded while searching.
 
 use std::collections::HashMap;
@@ -103,6 +103,9 @@ fn parse_desktop(text: &str) -> Option<AppEntry> {
 /// favs = Some(list): keep only those names. None: everything.
 fn scan(favs: Option<&[String]>) -> Vec<AppEntry> {
     let mut seen: HashMap<String, ()> = HashMap::new();
+    // Higher-priority dirs shadow lower-priority files with the same desktop ID
+    // (so a user Hidden=true override masks the system entry).
+    let mut ids: std::collections::HashSet<String> = std::collections::HashSet::new();
     let mut out = Vec::new();
     for d in app_dirs() {
         let Ok(rd) = std::fs::read_dir(&d) else {
@@ -111,6 +114,10 @@ fn scan(favs: Option<&[String]>) -> Vec<AppEntry> {
         for e in rd.flatten() {
             let p = e.path();
             if p.extension().and_then(|x| x.to_str()) != Some("desktop") {
+                continue;
+            }
+            let id = e.file_name().to_string_lossy().into_owned();
+            if !ids.insert(id) {
                 continue;
             }
             let Ok(text) = std::fs::read_to_string(&p) else {
@@ -169,52 +176,18 @@ pub fn launch(app: &AppEntry) {
 
 const ICON_PX: u32 = 48;
 
-fn find_icon_file(icon: &str) -> Option<PathBuf> {
-    if icon.starts_with('/') {
-        let p = PathBuf::from(icon);
-        return if p.exists() { Some(p) } else { None };
-    }
-    let h = home();
-    let roots = [
-        format!("{h}/.local/share/icons/hicolor"),
-        "/usr/share/icons/hicolor".to_string(),
-        format!("{h}/.local/share/flatpak/exports/share/icons/hicolor"),
-        "/var/lib/flatpak/exports/share/icons/hicolor".to_string(),
-    ];
-    for size in [
-        "128x128", "96x96", "64x64", "256x256", "48x48", "512x512", "32x32",
-    ] {
-        for r in &roots {
-            let p = PathBuf::from(format!("{r}/{size}/apps/{icon}.png"));
-            if p.exists() {
-                return Some(p);
-            }
-        }
-    }
-    for ext in ["png", "jpg"] {
-        let p = PathBuf::from(format!("/usr/share/pixmaps/{icon}.{ext}"));
-        if p.exists() {
-            return Some(p);
-        }
-    }
-    None
-}
-
-fn load_icon(icon: &str) -> Option<Pixmap> {
-    use image::imageops::FilterType;
+fn load_icon(icon: &str, theme: &str) -> Option<Pixmap> {
     if icon.is_empty() {
         return None;
     }
-    let path = find_icon_file(icon)?;
-    let img = image::open(path).ok()?;
-    let small = img
-        .resize_exact(ICON_PX, ICON_PX, FilterType::Triangle)
-        .to_rgba8();
+    let theme_path = crate::icons::theme_dir(theme);
+    let path = crate::icons::find_icon(icon, &theme_path)?;
+    let rgba = crate::icons::load_icon_file(&path, ICON_PX)?;
     let mut pm = Pixmap::new(ICON_PX, ICON_PX)?;
     for (d, s) in pm
         .data_mut()
         .chunks_exact_mut(4)
-        .zip(small.as_raw().chunks_exact(4))
+        .zip(rgba.chunks_exact(4))
     {
         let a = s[3] as u32;
         d[0] = ((s[0] as u32 * a + 127) / 255) as u8;
@@ -236,6 +209,7 @@ pub struct Launcher {
     full: bool,
     pub results: Vec<AppEntry>,
     pub cur: usize,
+    theme: String,
     icons: HashMap<String, Option<Pixmap>>,
 }
 
@@ -248,12 +222,15 @@ impl Launcher {
             full: false,
             results: Vec::new(),
             cur: 0,
+            theme: String::new(),
             icons: HashMap::new(),
         }
     }
 
-    pub fn open(&mut self) {
+    pub fn open(&mut self, theme: &str) {
         self.query.clear();
+        self.theme = theme.to_string();
+        self.icons = HashMap::new();
         self.favs = load_favs();
         self.all = scan(Some(&self.favs));
         self.full = false;
@@ -357,7 +334,7 @@ impl Launcher {
         for i in first..end {
             let icon = self.results[i].icon.clone();
             if !self.icons.contains_key(&icon) {
-                let pm = load_icon(&icon);
+                let pm = load_icon(&icon, &self.theme);
                 self.icons.insert(icon, pm);
             }
         }
@@ -376,3 +353,4 @@ impl Launcher {
         }
     }
 }
+

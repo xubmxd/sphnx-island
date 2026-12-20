@@ -51,6 +51,28 @@ fn search(dir: &Path, name: &str, depth: u32, best: &mut Option<(i32, PathBuf)>)
     }
 }
 
+/// Directory of an installed icon theme by name (user and system icon dirs).
+pub fn theme_dir(theme: &str) -> String {
+    if theme.is_empty() {
+        return String::new();
+    }
+    let h = home();
+    for base in [
+        format!("{h}/.local/share/icons"),
+        format!("{h}/.icons"),
+        format!("{h}/.local/share/flatpak/exports/share/icons"),
+        "/usr/share/icons".to_string(),
+        "/usr/local/share/icons".to_string(),
+        "/var/lib/flatpak/exports/share/icons".to_string(),
+    ] {
+        let p = PathBuf::from(&base).join(theme);
+        if p.join("index.theme").is_file() {
+            return p.to_string_lossy().into_owned();
+        }
+    }
+    String::new()
+}
+
 pub fn find_icon(name: &str, theme_path: &str) -> Option<PathBuf> {
     if name.is_empty() {
         return None;
@@ -75,6 +97,10 @@ pub fn find_icon(name: &str, theme_path: &str) -> Option<PathBuf> {
     let mut best: Option<(i32, PathBuf)> = None;
     for r in roots {
         search(Path::new(&r), name, 4, &mut best);
+        // An SVG is the best possible match (sharp at any size); stop early.
+        if best.as_ref().map(|(s, _)| *s == 1000).unwrap_or(false) {
+            break;
+        }
     }
     best.map(|(_, p)| p)
 }

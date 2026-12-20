@@ -48,6 +48,8 @@ pub struct Config {
     pub notification_timeout_ms: u32,
     /// quick timer preset buttons in minutes
     pub timer_presets: Vec<u32>,
+    /// show the left-side system update bubble when updates are available
+    pub update_bubble: bool,
     /// visual appearance preset (Classic, Notch, or Curved Notch)
     pub appearance: Appearance,
     /// use pywal's palette from ~/.cache/wal/colors.json; off = Tide fallback colours
@@ -82,6 +84,7 @@ impl Default for Config {
             clock_date: false,
             notification_timeout_ms: 2500,
             timer_presets: vec![1, 5, 10, 15, 20, 30],
+            update_bubble: true,
             appearance: Appearance::Classic,
             pywal: true,
             tray_enabled: true,
@@ -199,7 +202,8 @@ pub const T_SECONDS: u8 = 13;
 pub const T_MUSIC_HOVER: u8 = 14;
 pub const T_POWER_SAVER: u8 = 15;
 pub const T_CLOCK_DATE: u8 = 16;
-pub const TOGGLES: usize = 17;
+pub const T_UPDATE_BUBBLE: u8 = 17;
+pub const TOGGLES: usize = 18;
 /// Live system toggle for NTP (not persisted).
 pub const T_NTP: u8 = 97;
 pub const X_WALLPAPER: u8 = 20;
@@ -208,8 +212,8 @@ pub const X_AGENT_CMD: u8 = 22;
 pub const X_THEME_INSTALL: u8 = 23;
 pub const X_TRAY_HIDDEN: u8 = 24;
 pub const X_TIMER_PRESETS: u8 = 25;
-pub const C_APPEARANCE: u8 = 0;
-pub const C_NOTIF_TIMEOUT: u8 = 1;
+pub const C_APPEARANCE: u8 = 30;
+pub const C_NOTIF_TIMEOUT: u8 = 31;
 /// Live system toggles (not persisted in config.json).
 pub const T_WIFI: u8 = 100;
 pub const T_BT: u8 = 101;
@@ -260,6 +264,8 @@ pub const A_TERMINAL: u8 = 145;
 pub const A_IMAGE_VIEWER: u8 = 146;
 pub const A_AUDIO_PROFILE: u8 = 147;
 pub const A_APP_VOLUME: u8 = 148;
+pub const A_CHECK_UPDATES: u8 = 160;
+pub const A_UPDATE_SYSTEM: u8 = 161;
 /// Read-only info rows.
 pub const I_BATTERY: u8 = 140;
 pub const I_NETWORK: u8 = 141;
@@ -272,6 +278,7 @@ pub const I_HYPR: u8 = 152;
 pub const I_IP: u8 = 153;
 pub const I_UPTIME: u8 = 154;
 pub const I_TIMEZONE: u8 = 155;
+pub const I_UPDATES: u8 = 156;
 // Dependency check rows (order matches DEP_TOOLS)
 pub const I_DEP_BASE: u8 = 200;
 pub const DEP_TOOLS: [&str; 12] = [
@@ -754,6 +761,26 @@ pub const CATEGORIES: [Category; 12] = [
             r(RowKind::Info, "Hyprland", I_HYPR),
             r(RowKind::Info, "IP addresses", I_IP),
             r(RowKind::Info, "Uptime", I_UPTIME),
+            r(RowKind::Section, "UPDATES", 0),
+            r(RowKind::Info, "Updates", I_UPDATES),
+            rh(
+                RowKind::Action,
+                "Check for updates",
+                A_CHECK_UPDATES,
+                "Refresh available package updates now",
+            ),
+            rh(
+                RowKind::Action,
+                "Update system",
+                A_UPDATE_SYSTEM,
+                "Run pacman -Syu (asks for admin authentication)",
+            ),
+            rh(
+                RowKind::Toggle,
+                "Update bubble",
+                T_UPDATE_BUBBLE,
+                "Show a left-side bubble when updates are available",
+            ),
             r(RowKind::Section, "SETTINGS", 0),
             rh(
                 RowKind::Action,
@@ -797,6 +824,7 @@ pub fn toggle_value(c: &Config, id: u8) -> bool {
         T_MUSIC_HOVER => c.music_hover_expand,
         T_POWER_SAVER => c.power_saver,
         T_CLOCK_DATE => c.clock_date,
+        T_UPDATE_BUBBLE => c.update_bubble,
         _ => false,
     }
 }
@@ -820,6 +848,7 @@ pub fn toggle_set(c: &mut Config, id: u8, v: bool) {
         T_MUSIC_HOVER => c.music_hover_expand = v,
         T_POWER_SAVER => c.power_saver = v,
         T_CLOCK_DATE => c.clock_date = v,
+        T_UPDATE_BUBBLE => c.update_bubble = v,
         _ => {}
     }
 }
@@ -920,6 +949,7 @@ fn reset_id(c: &mut Config, id: u8) -> bool {
         T_24H => c.clock_24h = d.clock_24h,
         T_SECONDS => c.clock_seconds = d.clock_seconds,
         T_CLOCK_DATE => c.clock_date = d.clock_date,
+        T_UPDATE_BUBBLE => c.update_bubble = d.update_bubble,
         T_TRAY => c.tray_enabled = d.tray_enabled,
         T_PYWAL => c.pywal = d.pywal,
         T_AGENT => c.agent_enabled = d.agent_enabled,
@@ -1025,7 +1055,7 @@ mod tests {
         assert!(c.agent_enabled && !c.agent_auto && !c.agent_full_access);
         assert!(c.agent_cmd.ends_with("--serve"));
         assert!(!c.dnd && c.notification_popups);
-        assert!(!c.clock_seconds && c.music_hover_expand && !c.power_saver);
+        assert!(!c.clock_seconds && c.music_hover_expand && !c.power_saver && c.update_bubble);
         let c: Config = serde_json::from_str(r#"{"islands": {"lyrics": false}}"#).unwrap();
         assert!(!c.islands.lyrics && c.islands.music && c.islands.visualizer);
     }
@@ -1104,6 +1134,8 @@ mod tests {
         let system = CATEGORIES.iter().find(|c| c.name == "System").unwrap();
         assert!(system.rows.iter().any(|r| r.id == I_HOST));
         assert!(system.rows.iter().any(|r| r.id == I_DEP_BASE));
+        assert!(system.rows.iter().any(|r| r.id == I_UPDATES));
+        assert!(system.rows.iter().any(|r| r.id == T_UPDATE_BUBBLE));
         let tray = CATEGORIES.iter().find(|c| c.name == "System Tray").unwrap();
         assert!(tray.rows.iter().any(|r| r.id == X_TRAY_HIDDEN));
         let appearance = CATEGORIES.iter().find(|c| c.name == "Appearance").unwrap();
