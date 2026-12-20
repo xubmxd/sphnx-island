@@ -12,9 +12,34 @@ pub struct AudioDevice {
 }
 
 #[derive(Clone, Debug, PartialEq)]
+pub struct AudioProfile {
+    pub name: String,
+    pub desc: String,
+    pub available: bool,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct AudioCard {
+    pub name: String,
+    pub desc: String,
+    pub active: String,
+    pub profiles: Vec<AudioProfile>,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct AudioApp {
+    pub id: u32,
+    pub name: String,
+    pub volume: f32,
+    pub muted: bool,
+}
+
+#[derive(Clone, Debug, PartialEq)]
 pub struct AudioState {
     pub sinks: Vec<AudioDevice>,
     pub sources: Vec<AudioDevice>,
+    pub cards: Vec<AudioCard>,
+    pub apps: Vec<AudioApp>,
     pub default_sink: String,
     pub default_source: String,
     pub mic_muted: bool,
@@ -27,6 +52,8 @@ impl Default for AudioState {
         AudioState {
             sinks: Vec::new(),
             sources: Vec::new(),
+            cards: Vec::new(),
+            apps: Vec::new(),
             default_sink: String::new(),
             default_source: String::new(),
             mic_muted: false,
@@ -43,6 +70,24 @@ impl AudioState {
 
     pub fn default_source_desc(&self) -> String {
         device_desc(&self.sources, &self.default_source)
+    }
+
+    pub fn active_profile_desc(&self) -> String {
+        self.cards
+            .iter()
+            .find_map(|c| {
+                c.profiles
+                    .iter()
+                    .find(|p| p.name == c.active)
+                    .map(|p| {
+                        if p.desc.is_empty() {
+                            c.active.clone()
+                        } else {
+                            p.desc.clone()
+                        }
+                    })
+            })
+            .unwrap_or_else(|| "None".to_string())
     }
 }
 
@@ -122,6 +167,129 @@ pub fn parse_pactl_list(text: &str, header: &str, skip_monitor: bool) -> Vec<Aud
     out
 }
 
+
+/// Parse `pactl list cards` into cards + profiles.
+fn parse_pactl_cards(text: &str) -> Vec<AudioCard> {
+    let mut out: Vec<AudioCard> = Vec::new();
+    let mut cur: Option<AudioCard> = None;
+    let mut in_profiles = false;
+    for line in text.lines() {
+        let t = line.trim();
+        if t.starts_with("Card #") {
+            if let Some(c) = cur.take() {
+                out.push(c);
+            }
+            cur = Some(AudioCard {
+                name: String::new(),
+                desc: String::new(),
+                active: String::new(),
+                profiles: Vec::new(),
+            });
+            in_profiles = false;
+            continue;
+        }
+        let Some(card) = cur.as_mut() else {
+            continue;
+        };
+        if let Some(v) = t.strip_prefix("Name:") {
+            if card.name.is_empty() {
+                card.name = v.trim().to_string();
+            }
+        } else if let Some(v) = t.strip_prefix("device.description = ") {
+            if card.desc.is_empty() {
+                card.desc = v.trim().trim_matches('"').to_string();
+            }
+        } else if t.starts_with("Profiles:") {
+            in_profiles = true;
+        } else if let Some(v) = t.strip_prefix("Active Profile:") {
+            card.active = v.trim().to_string();
+            in_profiles = false;
+        } else if in_profiles {
+            if let Some((name, rest)) = t.split_once(':') {
+                let available = rest.contains("available: yes");
+                let desc = rest.split(" (").next().unwrap_or("").trim().to_string();
+                card.profiles.push(AudioProfile {
+                    name: name.trim().to_string(),
+                    desc,
+                    available,
+                });
+            }
+        }
+    }
+    if let Some(c) = cur {
+        out.push(c);
+    }
+    out
+}
+
+fn first_percent(s: &str) -> Option<f32> {
+    let pct = s.find('%')?;
+    let bytes = s.as_bytes();
+    let mut end = pct;
+    while end > 0 && (bytes[end - 1] == b' ' || bytes[end - 1] == b'.') {
+        end -= 1;
+    }
+    let mut start = end;
+    while start > 0 && (bytes[start - 1].is_ascii_digit() || bytes[start - 1] == b'.') {
+        start -= 1;
+    }
+    s[start..end].parse::<f32>().ok().map(|v| (v / 100.0).clamp(0.0, 1.0))
+}
+
+/// Parse `pactl list sink-inputs` into per-application volume rows.
+fn parse_sink_inputs(text: &str) -> Vec<AudioApp> {
+    let mut out: Vec<AudioApp> = Vec::new();
+    let mut cur: Option<AudioApp> = None;
+    let mut media_name: Option<String> = None;
+    for line in text.lines() {
+        let t = line.trim();
+        if let Some(rest) = t.strip_prefix("Sink Input #") {
+            if let Some(a) = cur.take() {
+                out.push(a);
+            }
+            cur = Some(AudioApp {
+                id: rest.trim().parse().unwrap_or(0),
+                name: String::new(),
+                volume: 0.0,
+                muted: false,
+            });
+            media_name = None;
+            continue;
+        }
+        let Some(app) = cur.as_mut() else {
+            continue;
+        };
+        if t.starts_with("Volume:") {
+            if let Some(v) = first_percent(t) {
+                app.volume = v;
+            }
+        } else if t.starts_with("Mute:") {
+            app.muted = t.contains("yes");
+        } else if let Some(v) = t.strip_prefix("application.name = ") {
+            app.name = v.trim().trim_matches('"').to_string();
+        } else if app.name.is_empty() {
+            if let Some(v) = t.strip_prefix("media.name = ") {
+                media_name = Some(v.trim().trim_matches('"').to_string());
+            } else if let Some(v) = t.strip_prefix("process.binary = ") {
+                app.name = v.trim().trim_matches('"').to_string();
+            }
+        }
+    }
+    if let Some(a) = cur {
+        out.push(a);
+    }
+    for a in &mut out {
+        if a.name.is_empty() {
+            if let Some(m) = media_name.take() {
+                a.name = m;
+            } else {
+                a.name = "Application".to_string();
+            }
+        }
+    }
+    out
+}
+
 fn get_default(kind: &str) -> String {
     let arg = format!("get-default-{kind}");
     run("pactl", &[&arg])
@@ -156,6 +324,22 @@ fn read_state() -> AudioState {
     if default_source.is_empty() {
         default_source = sources.first().map(|d| d.name.clone()).unwrap_or_default();
     }
+    let cards = if available {
+        run("pactl", &["list", "cards"])
+            .filter(|(ok, _)| *ok)
+            .map(|(_, s)| parse_pactl_cards(&s))
+            .unwrap_or_default()
+    } else {
+        Vec::new()
+    };
+    let apps = if available {
+        run("pactl", &["list", "sink-inputs"])
+            .filter(|(ok, _)| *ok)
+            .map(|(_, s)| parse_sink_inputs(&s))
+            .unwrap_or_default()
+    } else {
+        Vec::new()
+    };
     let mic_out = run("wpctl", &["get-volume", "@DEFAULT_AUDIO_SOURCE@"])
         .filter(|(ok, _)| *ok)
         .map(|(_, s)| s)
@@ -169,6 +353,8 @@ fn read_state() -> AudioState {
     AudioState {
         sinks,
         sources,
+        cards,
+        apps,
         default_sink,
         default_source,
         mic_muted,
@@ -205,6 +391,23 @@ pub fn toggle_mic_mute(tx: Sender<AudioMsg>) {
             "wpctl",
             &["set-mute", "@DEFAULT_AUDIO_SOURCE@", "toggle"],
         );
+        send_state(tx);
+    });
+}
+
+pub fn set_card_profile(tx: Sender<AudioMsg>, card: String, profile: String) {
+    spawn(move || {
+        let _ = run("pactl", &["set-card-profile", &card, &profile]);
+        send_state(tx);
+    });
+}
+
+pub fn set_app_volume(tx: Sender<AudioMsg>, id: u32, volume: f32) {
+    spawn(move || {
+        let pct = (volume.clamp(0.0, 1.0) * 100.0).round() as i32;
+        let arg = id.to_string();
+        let vol = format!("{pct}%");
+        let _ = run("pactl", &["set-sink-input-volume", &arg, &vol]);
         send_state(tx);
     });
 }
@@ -264,4 +467,22 @@ mod tests {
         assert_eq!(st.default_sink_desc(), "Desk speakers");
         assert_eq!(st.default_source_desc(), "None");
     }
+    #[test]
+    fn parses_card_profiles_and_sink_inputs() {
+        let cards = "\tCard #1\n\t\tName: alsa_card.pci\n\t\tProperties:\n\t\t\tdevice.description = \"Built-in Audio\"\n\t\tProfiles:\n\t\t\toff: Off (sinks: 0, sources: 0, available: yes)\n\t\t\toutput:analog-stereo: Analog Stereo Output (sinks: 1, sources: 0, available: yes)\n\t\tActive Profile: output:analog-stereo\n";
+        let c = parse_pactl_cards(cards);
+        assert_eq!(c.len(), 1);
+        assert_eq!(c[0].desc, "Built-in Audio");
+        assert_eq!(c[0].active, "output:analog-stereo");
+        assert_eq!(c[0].profiles.len(), 2);
+        assert!(c[0].profiles[1].available);
+        let apps = "Sink Input #55\n\tVolume: front-left: 32768 /  50% / -6.00 dB, front-right: 32768 / 50%\n\tMute: no\n\tProperties:\n\t\tapplication.name = \"foot\"\n";
+        let a = parse_sink_inputs(apps);
+        assert_eq!(a.len(), 1);
+        assert_eq!(a[0].id, 55);
+        assert_eq!(a[0].name, "foot");
+        assert!((a[0].volume - 0.5).abs() < 0.02);
+        assert!(!a[0].muted);
+    }
+
 }

@@ -200,6 +200,8 @@ pub const T_MUSIC_HOVER: u8 = 14;
 pub const T_POWER_SAVER: u8 = 15;
 pub const T_CLOCK_DATE: u8 = 16;
 pub const TOGGLES: usize = 17;
+/// Live system toggle for NTP (not persisted).
+pub const T_NTP: u8 = 97;
 pub const X_WALLPAPER: u8 = 20;
 pub const X_GIF: u8 = 21;
 pub const X_AGENT_CMD: u8 = 22;
@@ -253,6 +255,11 @@ pub const A_GTK_THEME: u8 = 136;
 pub const A_DEFAULT_BROWSER: u8 = 137;
 pub const A_RESET_CATEGORY: u8 = 138;
 pub const A_RESET_ALL: u8 = 139;
+pub const A_FILE_MANAGER: u8 = 144;
+pub const A_TERMINAL: u8 = 145;
+pub const A_IMAGE_VIEWER: u8 = 146;
+pub const A_AUDIO_PROFILE: u8 = 147;
+pub const A_APP_VOLUME: u8 = 148;
 /// Read-only info rows.
 pub const I_BATTERY: u8 = 140;
 pub const I_NETWORK: u8 = 141;
@@ -264,6 +271,7 @@ pub const I_KERNEL: u8 = 151;
 pub const I_HYPR: u8 = 152;
 pub const I_IP: u8 = 153;
 pub const I_UPTIME: u8 = 154;
+pub const I_TIMEZONE: u8 = 155;
 // Dependency check rows (order matches DEP_TOOLS)
 pub const I_DEP_BASE: u8 = 200;
 pub const DEP_TOOLS: [&str; 12] = [
@@ -417,6 +425,14 @@ pub const CATEGORIES: [Category; 12] = [
                 "Show the date beside the time on the clock pill",
             ),
             r(RowKind::Text, "Timer presets (minutes)", X_TIMER_PRESETS),
+            r(RowKind::Section, "SYSTEM CLOCK", 0),
+            r(RowKind::Info, "Timezone", I_TIMEZONE),
+            rh(
+                RowKind::Toggle,
+                "Automatic time (NTP)",
+                T_NTP,
+                "Sync the system clock over the network (asks for auth)",
+            ),
         ],
     },
     Category {
@@ -556,6 +572,18 @@ pub const CATEGORIES: [Category; 12] = [
                 T_MIC_MUTE,
                 "Silence the default audio input",
             ),
+            rh(
+                RowKind::Action,
+                "Output profile",
+                A_AUDIO_PROFILE,
+                "Audio card profile (speakers, HDMI, duplex)",
+            ),
+            rh(
+                RowKind::Action,
+                "App volumes",
+                A_APP_VOLUME,
+                "Per-application volume for active audio streams",
+            ),
             r(RowKind::Section, "DISPLAY", 0),
             r(RowKind::Slider, "Brightness", S_BRIGHT),
         ],
@@ -635,6 +663,24 @@ pub const CATEGORIES: [Category; 12] = [
                 "Default browser",
                 A_DEFAULT_BROWSER,
                 "Application used to open web links",
+            ),
+            rh(
+                RowKind::Action,
+                "File manager",
+                A_FILE_MANAGER,
+                "Application used to open folders",
+            ),
+            rh(
+                RowKind::Action,
+                "Terminal",
+                A_TERMINAL,
+                "Application used to open terminal windows",
+            ),
+            rh(
+                RowKind::Action,
+                "Image viewer",
+                A_IMAGE_VIEWER,
+                "Application used to open images",
             ),
             r(RowKind::Section, "ACTIONS", 0),
             rh(
@@ -1044,8 +1090,13 @@ mod tests {
         assert!(desktop.rows.iter().any(|r| r.id == T_NATURAL_SCROLL));
         assert!(desktop.rows.iter().any(|r| r.id == S_REPEAT_RATE));
         assert!(desktop.rows.iter().any(|r| r.id == A_DEFAULT_BROWSER));
+        assert!(desktop.rows.iter().any(|r| r.id == A_FILE_MANAGER));
+        assert!(desktop.rows.iter().any(|r| r.id == A_TERMINAL));
+        assert!(desktop.rows.iter().any(|r| r.id == A_IMAGE_VIEWER));
         let time = CATEGORIES.iter().find(|c| c.name == "Time").unwrap();
         assert!(time.rows.iter().any(|r| r.id == T_SECONDS));
+        assert!(time.rows.iter().any(|r| r.id == T_NTP));
+        assert!(time.rows.iter().any(|r| r.id == I_TIMEZONE));
         let islands = CATEGORIES.iter().find(|c| c.name == "Islands").unwrap();
         assert!(islands.rows.iter().any(|r| r.id == T_MUSIC_HOVER));
         let power = CATEGORIES.iter().find(|c| c.name == "Power").unwrap();
@@ -1065,6 +1116,8 @@ mod tests {
         assert!(sound.rows.iter().any(|r| r.id == A_AUDIO_IN));
         assert!(sound.rows.iter().any(|r| r.id == T_MIC_MUTE));
         assert!(sound.rows.iter().any(|r| r.id == S_MIC_VOLUME));
+        assert!(sound.rows.iter().any(|r| r.id == A_AUDIO_PROFILE));
+        assert!(sound.rows.iter().any(|r| r.id == A_APP_VOLUME));
         let net = CATEGORIES.iter().find(|c| c.name == "Network").unwrap();
         assert!(net.rows.iter().any(|r| r.id == I_NETWORK));
         assert!(net.rows.iter().any(|r| r.id == T_WIFI));

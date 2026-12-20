@@ -45,6 +45,12 @@ pub enum NetMsg {
     BtCmdDone,
     /// one-line summary of the active network connection
     Summary(String),
+    /// IPv4 address / gateway / DNS of the active connection
+    WifiDetails {
+        ip: String,
+        gateway: String,
+        dns: String,
+    },
 }
 
 fn run(prog: &str, args: &[&str]) -> Option<(bool, String)> {
@@ -81,6 +87,45 @@ pub fn nmcli_split(line: &str) -> Vec<String> {
     out
 }
 
+
+
+pub fn wifi_details(tx: Sender<NetMsg>) {
+    spawn(move || {
+        let mut ip = String::new();
+        let mut gateway = String::new();
+        let mut dns = String::new();
+        if let Some((_, out)) = run(
+            "nmcli",
+            &["-t", "-f", "IP4.ADDRESS,IP4.GATEWAY,IP4.DNS", "device", "show"],
+        ) {
+            for block in out.split("\n\n") {
+                let mut b_ip = String::new();
+                let mut b_gw = String::new();
+                let mut b_dns: Vec<String> = Vec::new();
+                for line in block.lines() {
+                    let Some((k, v)) = line.split_once(':') else {
+                        continue;
+                    };
+                    let v = v.trim();
+                    if k.starts_with("IP4.ADDRESS") && !v.starts_with("127.") && b_ip.is_empty() {
+                        b_ip = v.split('/').next().unwrap_or(v).to_string();
+                    } else if k == "IP4.GATEWAY" && !v.is_empty() {
+                        b_gw = v.to_string();
+                    } else if k.starts_with("IP4.DNS") && !v.is_empty() {
+                        b_dns.push(v.to_string());
+                    }
+                }
+                if !b_ip.is_empty() {
+                    ip = b_ip;
+                    gateway = b_gw;
+                    dns = b_dns.join(", ");
+                    break;
+                }
+            }
+        }
+        let _ = tx.send(NetMsg::WifiDetails { ip, gateway, dns });
+    });
+}
 
 /// Read the active wired/wireless connection summary from NetworkManager.
 pub fn net_summary(tx: Sender<NetMsg>) {

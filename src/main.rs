@@ -371,6 +371,8 @@ struct App {
     /// (Wi-Fi / Bluetooth). `None` means the dashboard back button behaves normally.
     settings_back: Option<usize>,
     power_saver_saved: Option<PowerSaverSaved>,
+    app_vol_drag: Option<(u32, f32, f32)>,
+    app_vol_pending: Option<(u32, f32)>,
     cfg: config::Config,
     cfg_mtime: Option<std::time::SystemTime>,
     net_tx: smithay_client_toolkit::reexports::calloop::channel::Sender<NetMsg>,
@@ -579,11 +581,15 @@ impl App {
                 self.dash.cursor_theme = sys::read_cursor_theme();
                 self.dash.icon_theme = sys::read_icon_theme();
                 self.dash.gtk_theme = sys::read_gtk_theme();
-                self.dash.default_browser = sys::read_default_browser();
+                for kind in 0..4u8 {
+                    self.dash.default_apps[kind as usize] = sys::read_default_app(kind);
+                }
+                self.refresh_default_app_names();
+                self.dash.ntp_enabled = sys::read_ntp();
+                self.dash.timezone = sys::read_timezone();
                 self.refresh_cursor_themes();
                 self.refresh_icon_themes();
                 self.refresh_gtk_themes();
-                self.refresh_browsers();
                 self.dash.sys_info = sys::collect_sys_info();
                 if let Some(size) = sys::read_cursor_size() {
                     self.dash.cursor_size = ((size - sys::CURSOR_MIN)
@@ -642,6 +648,15 @@ impl App {
         }
         if s != St::MusicExpanded {
             self.hover_expanded = false;
+        }
+        // Entering a compact media island while the pointer is already over it (swipe/keyboard/
+        // island rotation) does not emit a fresh pointer Enter, so arm hover-expand here too.
+        // Do not re-arm when collapsing from the expanded state by an explicit click.
+        let hover_arm = (s == St::MusicCompact && prev != St::MusicExpanded)
+            || (s == St::Omni && prev != St::OmniExpanded && self.music.is_some());
+        if hover_arm && self.hover && self.cfg.music_hover_expand {
+            self.hgen += 1;
+            self.schedule(250, TimerEv::HoverExpand(self.hgen));
         }
         self.apply_kb_focus();
         self.redraw();
@@ -823,6 +838,14 @@ impl App {
         if saver_changed {
             self.set_power_saver(c.power_saver);
         }
+        if c.music_hover_expand
+            && self.hover
+            && (self.island.state == St::MusicCompact
+                || (self.island.state == St::Omni && self.music.is_some()))
+        {
+            self.hgen += 1;
+            self.schedule(250, TimerEv::HoverExpand(self.hgen));
+        }
         self.redraw();
     }
 
@@ -928,13 +951,27 @@ impl App {
         self.dash.gtk_themes = themes;
     }
 
-    fn refresh_browsers(&mut self) {
-        let current = self.dash.default_browser.clone();
-        let mut browsers = sys::list_web_browsers();
-        if !current.is_empty() && !browsers.iter().any(|(_, id)| *id == current) {
-            browsers.insert(0, (current.clone(), current));
+    fn refresh_default_app_names(&mut self) {
+        for kind in 0..4u8 {
+            let current = self.dash.default_apps[kind as usize].clone();
+            let list = sys::list_default_apps(kind);
+            let name = list
+                .iter()
+                .find(|(_, id)| *id == current)
+                .map(|(name, _)| name.clone())
+                .unwrap_or_else(|| current.clone());
+            self.dash.default_app_names[kind as usize] = name;
         }
-        self.dash.browsers = browsers;
+    }
+
+    fn refresh_app_choices(&mut self, kind: u8) {
+        let current = self.dash.default_apps[kind as usize].clone();
+        let mut apps = sys::list_default_apps(kind);
+        if !current.is_empty() && !apps.iter().any(|(_, id)| *id == current) {
+            apps.insert(0, (current.clone(), current));
+        }
+        self.dash.app_choices = apps;
+        self.dash.app_pick_kind = kind;
     }
 
     fn refresh_hypr_settings(&mut self) {
@@ -1013,6 +1050,7 @@ impl App {
                     net::bt_scan(self.net_tx.clone());
                 }
             }
+            DView::WifiDetail => net::wifi_details(self.net_tx.clone()),
             _ => {}
         }
         self.apply_kb_focus();
@@ -1062,8 +1100,10 @@ impl App {
     }
 
     fn flush_slider(&mut self) {
-        if let Some((k, v)) = self.slider_pending.take() {
+        if self.slider_pending.is_some() || self.app_vol_pending.is_some() {
             self.slider_last = Instant::now();
+        }
+        if let Some((k, v)) = self.slider_pending.take() {
             match k {
                 0 => sys::run_detached(&format!(
                     "brightnessctl set {}%",
@@ -1112,6 +1152,29 @@ impl App {
                 _ => {}
             }
         }
+        if let Some((id, v)) = self.app_vol_pending.take() {
+            audio::set_app_volume(self.audio_tx.clone(), id, v);
+        }
+    }
+
+    fn set_app_volume_ui(&mut self, id: u32, v: f32) {
+        let v = v.clamp(0.0, 1.0);
+        if let Some(a) = self.dash.audio.apps.iter_mut().find(|a| a.id == id) {
+            a.volume = v;
+            if v > 0.0 {
+                a.muted = false;
+            }
+        }
+        self.app_vol_pending = Some((id, v));
+        let el = self.slider_last.elapsed();
+        if el >= Duration::from_millis(70) {
+            self.flush_slider();
+        } else if !self.slider_sched {
+            self.slider_sched = true;
+            let ms = (70 - el.as_millis() as u64).max(5);
+            self.schedule(ms, TimerEv::SliderFlush);
+        }
+        self.redraw();
     }
 
     fn slider_frac(&self, k: u8, x: f64) -> f32 {
@@ -1250,7 +1313,7 @@ impl App {
             }
             NetMsg::BtScanDone => {
                 self.dash.bt_scanning = false;
-                if dash_open {
+                if open {
                     net::bt_poll(self.net_tx.clone());
                 }
             }
@@ -1261,6 +1324,11 @@ impl App {
             }
             NetMsg::Summary(s) => {
                 self.dash.net_summary = s;
+            }
+            NetMsg::WifiDetails { ip, gateway, dns } => {
+                self.dash.wifi_ip = ip;
+                self.dash.wifi_gateway = gateway;
+                self.dash.wifi_dns = dns;
             }
         }
         if open {
@@ -1724,7 +1792,7 @@ impl App {
 
     /// Cursor shape for whatever is under the pointer. Read-only backgrounds stay an arrow.
     fn cursor_target(&self) -> CursorIcon {
-        if self.dash.drag.is_some() || self.seek_drag.is_some() {
+        if self.dash.drag.is_some() || self.app_vol_drag.is_some() || self.seek_drag.is_some() {
             return CursorIcon::Grabbing;
         }
         let Some(hit) = self
@@ -1737,7 +1805,7 @@ impl App {
         match hit.act {
             Act::Noop | Act::DashClose | Act::TrayMenuBg => CursorIcon::Default,
             Act::SetText(_) | Act::CalEditor | Act::AgentInput => CursorIcon::Text,
-            Act::Slider(_) => CursorIcon::Grab,
+            Act::Slider(_) | Act::AppVolume(_) => CursorIcon::Grab,
             _ => CursorIcon::Pointer,
         }
     }
@@ -2299,23 +2367,33 @@ impl App {
                 }
             }
             TimerEv::HoverExpand(g) => {
-                if g == self.hgen
-                    && self.hover
-                    && self.island.state == St::MusicCompact
-                    && config::get().music_hover_expand
-                {
-                    self.go(St::MusicExpanded);
-                    self.hover_expanded = true;
+                if g == self.hgen && self.hover && config::get().music_hover_expand {
+                    match self.island.state {
+                        St::MusicCompact => {
+                            self.go(St::MusicExpanded);
+                            self.hover_expanded = true;
+                        }
+                        St::Omni if self.music.is_some() => {
+                            self.go(St::OmniExpanded);
+                            self.hover_expanded = true;
+                        }
+                        _ => {}
+                    }
                 }
             }
             TimerEv::HoverCollapse(g) => {
-                if g == self.hgen
-                    && !self.hover
-                    && self.hover_expanded
-                    && self.island.state == St::MusicExpanded
-                {
-                    self.hover_expanded = false;
-                    self.go_resting();
+                if g == self.hgen && !self.hover && self.hover_expanded {
+                    match self.island.state {
+                        St::MusicExpanded => {
+                            self.hover_expanded = false;
+                            self.go_resting();
+                        }
+                        St::OmniExpanded => {
+                            self.hover_expanded = false;
+                            self.go(St::Omni);
+                        }
+                        _ => {}
+                    }
                 }
             }
             TimerEv::TimerTick(g) => {
@@ -2350,6 +2428,11 @@ impl App {
                                     }
                                 }
                                 DView::Bt => net::bt_poll(self.net_tx.clone()),
+                                DView::WifiDetail => {
+                                    if n % 5 == 0 {
+                                        net::wifi_details(self.net_tx.clone());
+                                    }
+                                }
                                 _ => {}
                             }
                             self.schedule(2000, TimerEv::DashPoll(g));
@@ -2361,6 +2444,8 @@ impl App {
                                 net::wifi_status(self.net_tx.clone());
                                 net::bt_poll(self.net_tx.clone());
                                 net::net_summary(self.net_tx.clone());
+                                self.dash.ntp_enabled = sys::read_ntp();
+                                self.dash.timezone = sys::read_timezone();
                                 self.dash.sys_info = sys::collect_sys_info();
                                 if self.dash.drag.is_none() {
                                     self.refresh_hypr_settings();
@@ -3374,9 +3459,29 @@ impl App {
                         acts.push(Act::SetThemeChoice(2, i as u16));
                     }
                 }
-                SetPage::DefaultBrowser => {
-                    for i in 0..self.dash.browsers.len() {
+                SetPage::DefaultApp(_) => {
+                    for i in 0..self.dash.app_choices.len() {
                         acts.push(Act::SetBrowser(i as u16));
+                    }
+                }
+                SetPage::AudioProfile => {
+                    for (ci, card) in self.dash.audio.cards.iter().enumerate() {
+                        for (pi, p) in card.profiles.iter().enumerate() {
+                            if p.available || p.name == card.active {
+                                acts.push(Act::SetCardProfile(ci as u8, pi as u16));
+                            }
+                        }
+                    }
+                }
+                SetPage::AppVolume => {
+                    for app in &self.dash.audio.apps {
+                        acts.push(Act::AppVolume(app.id));
+                    }
+                }
+                SetPage::Bluetooth => {
+                    acts.push(Act::BtScanNow);
+                    for i in 0..self.dash.bt_devices.len() {
+                        acts.push(Act::BtDevice(i as u16));
                     }
                 }
             }
@@ -3704,6 +3809,11 @@ impl App {
                     self.dash.hypr_tap_click = Some(next);
                     hypr::set_tap_to_click(next);
                     self.redraw();
+                } else if id == config::T_NTP {
+                    let next = !self.dash.ntp_enabled;
+                    self.dash.ntp_enabled = next;
+                    sys::set_ntp(next);
+                    self.redraw();
                 } else {
                     let mut c = config::get();
                     let v = !config::toggle_value(&c, id);
@@ -3753,11 +3863,18 @@ impl App {
                             self.dash_set_view(DView::Wifi);
                         }
                         config::A_BT => {
-                            let cat = config::category_of_row(other)
-                                .unwrap_or(self.dash.set_cat);
-                            self.go(St::Dashboard);
-                            self.settings_back = Some(cat);
-                            self.dash_set_view(DView::Bt);
+                            if let Some(ci) = config::category_of_row(other) {
+                                self.dash.set_cat = ci;
+                            }
+                            self.dash.set_search.clear();
+                            self.dash.set_search_cursor = 0;
+                            self.dash.set_search_anchor = None;
+                            self.dash.set_focus = None;
+                            net::bt_poll(self.net_tx.clone());
+                            self.dash.set_page = Some(SetPage::Bluetooth);
+                            self.island.snap_dash_scroll();
+                            self.island.pulse();
+                            self.redraw();
                         }
                         config::A_WIFI_DISC => {
                             let ssid = self.dash.wifi_ssid.clone();
@@ -3831,7 +3948,16 @@ impl App {
                             self.island.pulse();
                             self.redraw();
                         }
-                        config::A_DEFAULT_BROWSER => {
+                        config::A_DEFAULT_BROWSER
+                        | config::A_FILE_MANAGER
+                        | config::A_TERMINAL
+                        | config::A_IMAGE_VIEWER => {
+                            let kind = match other {
+                                config::A_DEFAULT_BROWSER => 0,
+                                config::A_FILE_MANAGER => 1,
+                                config::A_TERMINAL => 2,
+                                _ => 3,
+                            };
                             if let Some(ci) = config::category_of_row(other) {
                                 self.dash.set_cat = ci;
                             }
@@ -3839,8 +3965,36 @@ impl App {
                             self.dash.set_search_cursor = 0;
                             self.dash.set_search_anchor = None;
                             self.dash.set_focus = None;
-                            self.refresh_browsers();
-                            self.dash.set_page = Some(SetPage::DefaultBrowser);
+                            self.refresh_app_choices(kind);
+                            self.dash.set_page = Some(SetPage::DefaultApp(kind));
+                            self.island.snap_dash_scroll();
+                            self.island.pulse();
+                            self.redraw();
+                        }
+                        config::A_AUDIO_PROFILE => {
+                            if let Some(ci) = config::category_of_row(other) {
+                                self.dash.set_cat = ci;
+                            }
+                            self.dash.set_search.clear();
+                            self.dash.set_search_cursor = 0;
+                            self.dash.set_search_anchor = None;
+                            self.dash.set_focus = None;
+                            audio::poll(self.audio_tx.clone());
+                            self.dash.set_page = Some(SetPage::AudioProfile);
+                            self.island.snap_dash_scroll();
+                            self.island.pulse();
+                            self.redraw();
+                        }
+                        config::A_APP_VOLUME => {
+                            if let Some(ci) = config::category_of_row(other) {
+                                self.dash.set_cat = ci;
+                            }
+                            self.dash.set_search.clear();
+                            self.dash.set_search_cursor = 0;
+                            self.dash.set_search_anchor = None;
+                            self.dash.set_focus = None;
+                            audio::poll(self.audio_tx.clone());
+                            self.dash.set_page = Some(SetPage::AppVolume);
                             self.island.snap_dash_scroll();
                             self.island.pulse();
                             self.redraw();
@@ -3880,13 +4034,41 @@ impl App {
                 }
             },
             Some(Act::SetBrowser(idx)) => {
-                if let Some((_, id)) = self.dash.browsers.get(idx as usize).cloned() {
+                if let Some((_, id)) = self.dash.app_choices.get(idx as usize).cloned() {
                     self.dash.set_armed = None;
-                    self.dash.default_browser = id.clone();
-                    sys::set_default_browser(&id);
+                    let kind = self.dash.app_pick_kind;
+                    self.dash.default_apps[kind.min(3) as usize] = id.clone();
+                    sys::set_default_app(kind, &id);
+                    self.refresh_default_app_names();
                     self.redraw();
                 }
             }
+            Some(Act::SetCardProfile(ci, pi)) => {
+                let card = self.dash.audio.cards.get(ci as usize).cloned();
+                if let Some(card) = card {
+                    if let Some(prof) = card.profiles.get(pi as usize).cloned() {
+                        if let Some(c) = self.dash.audio.cards.get_mut(ci as usize) {
+                            c.active = prof.name.clone();
+                        }
+                        audio::set_card_profile(self.audio_tx.clone(), card.name, prof.name);
+                        self.redraw();
+                    }
+                }
+            }
+            Some(Act::BtDevice(i)) => {
+                if let Some(dev) = self.dash.bt_devices.get(i as usize).cloned() {
+                    self.bt_toggle_device(dev.mac, dev.connected, dev.paired);
+                    self.redraw();
+                }
+            }
+            Some(Act::BtScanNow) => {
+                if self.dash.bt_powered {
+                    self.dash.bt_scanning = true;
+                    net::bt_scan(self.net_tx.clone());
+                }
+                self.redraw();
+            }
+            Some(Act::AppVolume(_)) => {}
             Some(Act::SetThemeChoice(kind, idx)) => {
                 self.dash.set_armed = None;
                 let theme = match kind {
@@ -4639,7 +4821,9 @@ impl PointerHandler for App {
                 PointerEventKind::Enter { .. } => {
                     self.hover = true;
                     self.hgen += 1;
-                    if self.island.state == St::MusicCompact && self.cfg.music_hover_expand {
+                    let can_expand = self.island.state == St::MusicCompact
+                        || (self.island.state == St::Omni && self.music.is_some());
+                    if can_expand && self.cfg.music_hover_expand {
                         self.schedule(250, TimerEv::HoverExpand(self.hgen));
                     }
                 }
@@ -4650,7 +4834,9 @@ impl PointerHandler for App {
                     if self.seek_drag.take().is_some() {
                         self.redraw();
                     }
-                    if self.hover_expanded && self.island.state == St::MusicExpanded {
+                    if self.hover_expanded
+                        && matches!(self.island.state, St::MusicExpanded | St::OmniExpanded)
+                    {
                         self.schedule(250, TimerEv::HoverCollapse(self.hgen));
                     }
                 }
@@ -4705,6 +4891,16 @@ impl PointerHandler for App {
                                 self.update_cursor(false);
                                 continue;
                             }
+                            if let Act::AppVolume(id) = h.act {
+                                let x0 = h.x + 16.0;
+                                let w = (h.w - 32.0).max(1.0);
+                                self.app_vol_drag = Some((id, x0, w));
+                                let v = ((pos.0 as f32 - x0) / w).clamp(0.0, 1.0);
+                                self.set_app_volume_ui(id, v);
+                                self.press = None;
+                                self.update_cursor(false);
+                                continue;
+                            }
                         }
                     }
                     if self.island.state == St::OmniCalendar {
@@ -4743,6 +4939,10 @@ impl PointerHandler for App {
                         let v = self.slider_frac(k, pos.0);
                         self.set_slider(k, v);
                     }
+                    if let Some((id, x0, w)) = self.app_vol_drag {
+                        let v = ((pos.0 as f32 - x0) / w).clamp(0.0, 1.0);
+                        self.set_app_volume_ui(id, v);
+                    }
                 }
                 PointerEventKind::Press { button, .. } if button == BTN_RIGHT => {
                     let hit = self.hits.iter().find(|h| h.contains(pos.0, pos.1)).copied();
@@ -4775,9 +4975,11 @@ impl PointerHandler for App {
                     self.agent_drag = false;
                 }
                 PointerEventKind::Release { button, .. }
-                    if button == BTN_LEFT && self.dash.drag.is_some() =>
+                    if button == BTN_LEFT
+                        && (self.dash.drag.is_some() || self.app_vol_drag.is_some()) =>
                 {
                     self.dash.drag = None;
+                    self.app_vol_drag = None;
                     self.update_cursor(false);
                     self.redraw();
                 }
@@ -5189,6 +5391,8 @@ fn main() {
         dash: Dash::new(),
         settings_back: None,
         power_saver_saved: None,
+        app_vol_drag: None,
+        app_vol_pending: None,
         cfg,
         cfg_mtime: config::mtime(),
         net_tx: ntx2,

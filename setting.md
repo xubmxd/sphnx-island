@@ -84,10 +84,11 @@ Config fields: `dnd: bool` (default `false`), `notification_popups: bool` (defau
 | Row | Kind | ID | Behavior |
 |---|---|---|---|
 | Wi-Fi | Toggle | `T_WIFI` | `nmcli radio wifi on/off` |
+| Wi-Fi detail | Info | — | Dashboard Network Info shows IP / gateway / DNS from `NetMsg::WifiDetails` |
 | Wi-Fi networks | Action | `A_WIFI` | Opens Dashboard Wi-Fi view; back returns to Settings Network |
 | Disconnect Wi-Fi | Action | `A_WIFI_DISC` | `nmcli connection down id <current SSID>` |
 | Bluetooth | Toggle | `T_BT` | `bluetoothctl power on/off` |
-| Bluetooth devices | Action | `A_BT` | Opens Dashboard Bluetooth view; back returns to Settings Network |
+| Bluetooth devices | Action | `A_BT` | Opens the in-Settings Bluetooth manager (scan, pair, connect/disconnect) |
 | Airplane mode | Toggle | `T_AIRPLANE` | Turns both radios off together, or both on if both are already off |
 | Connection | Info | `I_NETWORK` | Active wired/wireless connection summary from `nmcli device` |
 
@@ -104,6 +105,8 @@ the same shared 150 ms OutCubic micro-interaction tweeper as the other system sw
 | Input device | Action | `A_AUDIO_IN` | Opens in-Settings device list (default source) |
 | Microphone volume | Slider | `S_MIC_VOLUME` | `wpctl set-volume @DEFAULT_AUDIO_SOURCE@` |
 | Mute microphone | Toggle | `T_MIC_MUTE` | `wpctl set-mute @DEFAULT_AUDIO_SOURCE@ toggle` |
+| Output profile | Action | `A_AUDIO_PROFILE` | In-Settings card profile picker (`pactl set-card-profile`, available + active profiles) |
+| App volumes | Action | `A_APP_VOLUME` | In-Settings per-application volume sliders (`pactl list/set-sink-input-volume`) |
 | Brightness | Slider | `S_BRIGHT` | Existing brightnessctl / sysfs path |
 
 Audio state is read from `pactl list sinks` / `pactl list sources` and
@@ -165,7 +168,10 @@ not written to disk and reset on logout/reload.
 | GTK theme | Action | `A_GTK_THEME` | Opens GTK theme list; applies `gsettings gtk-theme` |
 | GTK dark style | Toggle | `T_GTK` | Sets `org.gnome.desktop.interface color-scheme` to `prefer-dark` / `default` |
 | Install theme | Text | `X_THEME_INSTALL` | Local path or http(s) URL to an archive/folder; auto-detects cursor / icon / GTK and applies it |
-| Default browser | Action | `A_DEFAULT_BROWSER` | Opens browser picker; applies via `xdg-settings` / `xdg-mime` |
+| Default browser | Action | `A_DEFAULT_BROWSER` | Opens app picker; applies via `xdg-settings` / `xdg-mime` |
+| File manager | Action | `A_FILE_MANAGER` | In-Settings picker; applies `xdg-mime default ... inode/directory` |
+| Terminal | Action | `A_TERMINAL` | In-Settings picker; sets gsettings terminal exec command |
+| Image viewer | Action | `A_IMAGE_VIEWER` | In-Settings picker; applies `xdg-mime default` for common image MIME types |
 | Reload Hyprland config | Action | `A_HYPR_RELOAD` | `hyprctl reload` |
 
 Read via `hyprctl getoption` over the Hyprland socket (handles `int:`, `bool:`, and 0.57's
@@ -281,7 +287,9 @@ pub struct Dash {
 Implemented: Notifications page (DND, popup toggle, clear history), Network airplane mode +
 disconnect Wi-Fi, Sound & Display audio device subpage + microphone mute, GTK dark style toggle,
 Folders quick-open actions, Desktop runtime Hyprland controls, Power battery info + suspend /
-restart / power off, microphone volume, active connection summary, clock seconds, clock date,
+restart / power off, microphone volume, active connection summary, audio card profiles, per-app
+volume sliders, in-Settings Bluetooth device manager, Wi-Fi detail IP/gateway/DNS, file manager /
+terminal / image viewer defaults, timezone info + NTP toggle, clock seconds, clock date,
 timer presets, music hover toggle, notification timeout, default browser picker, cursor size,
 battery health/cycles, system info and dependency health page, global settings search, keyboard
 navigation, per-page/all reset, additional Hyprland border/opacity/input controls,

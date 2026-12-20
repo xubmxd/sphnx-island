@@ -349,11 +349,18 @@ pub fn list_gtk_themes() -> Vec<String> {
 }
 
 
-fn parse_desktop_entry(path: &std::path::Path) -> Option<(String, String)> {
+pub const APP_BROWSER: u8 = 0;
+pub const APP_FILE_MANAGER: u8 = 1;
+pub const APP_TERMINAL: u8 = 2;
+pub const APP_IMAGE_VIEWER: u8 = 3;
+
+fn parse_desktop_entry(path: &std::path::Path) -> Option<(String, String, String, String)> {
     let text = std::fs::read_to_string(path).ok()?;
     let mut in_entry = false;
     let mut name: Option<String> = None;
     let mut categories = String::new();
+    let mut mimes = String::new();
+    let mut exec = String::new();
     let mut hidden = false;
     for line in text.lines() {
         let l = line.trim();
@@ -368,6 +375,10 @@ fn parse_desktop_entry(path: &std::path::Path) -> Option<(String, String)> {
             name.get_or_insert_with(|| v.trim().to_string());
         } else if let Some(v) = l.strip_prefix("Categories=") {
             categories = v.trim().to_string();
+        } else if let Some(v) = l.strip_prefix("MimeType=") {
+            mimes = v.trim().to_string();
+        } else if let Some(v) = l.strip_prefix("Exec=") {
+            exec = v.trim().to_string();
         } else if l == "NoDisplay=true" || l == "Hidden=true" {
             hidden = true;
         }
@@ -376,18 +387,25 @@ fn parse_desktop_entry(path: &std::path::Path) -> Option<(String, String)> {
         return None;
     }
     let name = name?;
-    let is_browser = categories
-        .split(';')
-        .any(|c| c.trim() == "WebBrowser");
-    if !is_browser {
-        return None;
-    }
     let id = path.file_name()?.to_str()?.to_string();
-    Some((name, id))
+    Some((name, id, categories, format!("{exec}\n{mimes}")))
 }
 
-/// Installed web browsers from `.desktop` entries (user overrides win over system ones).
-pub fn list_web_browsers() -> Vec<(String, String)> {
+fn desktop_matches_kind(kind: u8, categories: &str, extra: &str) -> bool {
+    let has = |cat: &str| categories.split(';').any(|c| c.trim() == cat);
+    match kind {
+        APP_BROWSER => has("WebBrowser"),
+        APP_FILE_MANAGER => has("FileManager"),
+        APP_TERMINAL => has("TerminalEmulator"),
+        APP_IMAGE_VIEWER => {
+            has("ImageViewer") || (has("Graphics") && !has("WebBrowser"))
+        }
+        _ => false,
+    }
+}
+
+/// Installed applications for one of the default-app pickers (user overrides win over system).
+pub fn list_default_apps(kind: u8) -> Vec<(String, String)> {
     let home = std::env::var("HOME").unwrap_or_default();
     let dirs = [
         format!("{home}/.local/share/applications"),
@@ -404,9 +422,11 @@ pub fn list_web_browsers() -> Vec<(String, String)> {
             if p.extension().and_then(|x| x.to_str()) != Some("desktop") {
                 continue;
             }
-            if let Some(entry) = parse_desktop_entry(&p) {
-                if !out.iter().any(|(_, id)| *id == entry.1) {
-                    out.push(entry);
+            if let Some((name, id, cats, extra)) = parse_desktop_entry(&p) {
+                if desktop_matches_kind(kind, &cats, &extra)
+                    && !out.iter().any(|(_, existing)| *existing == id)
+                {
+                    out.push((name, id));
                 }
             }
         }
@@ -415,26 +435,110 @@ pub fn list_web_browsers() -> Vec<(String, String)> {
     out
 }
 
-pub fn read_default_browser() -> String {
-    let out = Command::new("xdg-settings")
-        .args(["get", "default-web-browser"])
-        .stdin(Stdio::null())
-        .stderr(Stdio::null())
-        .output()
-        .ok();
-    out.map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
-        .filter(|s| !s.is_empty())
-        .unwrap_or_default()
+fn desktop_exec(id: &str) -> Option<String> {
+    let home = std::env::var("HOME").unwrap_or_default();
+    for dir in [
+        format!("{home}/.local/share/applications"),
+        "/usr/share/applications".to_string(),
+        "/usr/local/share/applications".to_string(),
+    ] {
+        let p = std::path::Path::new(&dir).join(id);
+        if let Some((_, _, _, extra)) = parse_desktop_entry(&p) {
+            let exec = extra.lines().next().unwrap_or("").trim();
+            if !exec.is_empty() {
+                return Some(exec.split_whitespace().next().unwrap_or(exec).to_string());
+            }
+        }
+    }
+    None
 }
 
-pub fn set_default_browser(desktop_id: &str) {
-    let id = desktop_id.replace('\'', "");
-    run_detached(&format!("xdg-settings set default-web-browser '{id}'"));
-    for scheme in ["x-scheme-handler/http", "x-scheme-handler/https"] {
-        run_detached(&format!("xdg-mime default '{id}' {scheme}"));
+pub fn read_default_app(kind: u8) -> String {
+    match kind {
+        APP_BROWSER => {
+            let out = Command::new("xdg-settings")
+                .args(["get", "default-web-browser"])
+                .stdin(Stdio::null())
+                .stderr(Stdio::null())
+                .output()
+                .ok();
+            out.map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
+                .filter(|s| !s.is_empty())
+                .unwrap_or_default()
+        }
+        APP_FILE_MANAGER => command_output("xdg-mime", &["query", "default", "inode/directory"])
+            .unwrap_or_default(),
+        APP_TERMINAL => {
+            let cur = read_gsettings_string(
+                "org.gnome.desktop.default-applications.terminal",
+                "exec",
+            )
+            .unwrap_or_else(|| "xdg-terminal-exec".to_string());
+            for (name, id) in list_default_apps(APP_TERMINAL) {
+                if desktop_exec(&id).as_deref() == Some(cur.as_str()) {
+                    return id;
+                }
+                let _ = name;
+            }
+            cur
+        }
+        APP_IMAGE_VIEWER => command_output("xdg-mime", &["query", "default", "image/png"])
+            .unwrap_or_default(),
+        _ => String::new(),
     }
 }
 
+pub fn set_default_app(kind: u8, desktop_id: &str) {
+    let id = desktop_id.replace('\'', "");
+    match kind {
+        APP_BROWSER => {
+            run_detached(&format!("xdg-settings set default-web-browser '{id}'"));
+            for scheme in ["x-scheme-handler/http", "x-scheme-handler/https"] {
+                run_detached(&format!("xdg-mime default '{id}' {scheme}"));
+            }
+        }
+        APP_FILE_MANAGER => {
+            run_detached(&format!("xdg-mime default '{id}' inode/directory"));
+        }
+        APP_TERMINAL => {
+            if let Some(cmd) = desktop_exec(&id) {
+                let cmd = cmd.replace('\'', "");
+                run_detached(&format!(
+                    "gsettings set org.gnome.desktop.default-applications.terminal exec '{cmd}'"
+                ));
+                run_detached("gsettings set org.gnome.desktop.default-applications.terminal exec-arg '--'");
+            }
+        }
+        APP_IMAGE_VIEWER => {
+            for mime in [
+                "image/png",
+                "image/jpeg",
+                "image/webp",
+                "image/gif",
+                "image/bmp",
+            ] {
+                run_detached(&format!("xdg-mime default '{id}' {mime}"));
+            }
+        }
+        _ => {}
+    }
+}
+
+pub fn read_timezone() -> String {
+    command_output("timedatectl", &["show", "-p", "Timezone", "--value"])
+        .unwrap_or_else(|| "unknown".to_string())
+}
+
+pub fn read_ntp() -> bool {
+    command_output("timedatectl", &["show", "-p", "NTP", "--value"])
+        .map(|s| s.trim() == "yes")
+        .unwrap_or(false)
+}
+
+pub fn set_ntp(on: bool) {
+    let arg = if on { "true" } else { "false" };
+    run_detached(&format!("pkexec timedatectl set-ntp {arg}"));
+}
 
 fn foot_ini_path() -> Option<std::path::PathBuf> {
     let base = match std::env::var("XDG_CONFIG_HOME") {

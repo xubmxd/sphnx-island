@@ -583,11 +583,14 @@ while still storing history; `A_CLEAR_NOTIF` empties the store.
   triggers `TrayCmd::SetActive` so the list re-filters immediately.
 - **Network**: Wi-Fi / Bluetooth radio toggles (`T_WIFI`, `T_BT`), airplane mode (`T_AIRPLANE`
 flips both radios), disconnect Wi-Fi (`A_WIFI_DISC`), an `I_NETWORK` connection-summary info row
-(`NetMsg::Summary` from `nmcli device`), and action rows that open the dashboard's Wi-Fi /
-Bluetooth management views (`A_WIFI`, `A_BT`). Entering Settings polls `wifi_status` + `bt_poll`
+(`NetMsg::Summary` from `nmcli device`), `A_WIFI` opens the dashboard Wi-Fi list (whose detail view
+shows IP/gateway/DNS from `NetMsg::WifiDetails`) and `A_BT` opens the in-Settings Bluetooth manager
+(`SetPage::Bluetooth`: scan, connect/disconnect/pair). Entering Settings polls `wifi_status` + `bt_poll`
 + `net_summary` and the `DashPoll` timer keeps them fresh; `on_net` accepts `NetMsg` updates while
 Settings is open, not just Dashboard.
 - **Sound & Display**: `S_VOLUME` / `S_MIC_VOLUME` / `S_BRIGHT` sliders, `T_MUTE`, `T_MIC_MUTE`,
+  `A_AUDIO_PROFILE` (card profile list) and `A_APP_VOLUME` (per-app sink-input volume sliders with
+  drag),
 output/input device picker subpages (`A_AUDIO_OUT` / `A_AUDIO_IN` -> `Dash::set_page`) backed by
 `audio.rs` (`pactl list sinks/sources`, monitor filtering, `pactl set-default-*`, `wpctl` mic
 mute/volume).
@@ -603,8 +606,9 @@ root with `cursors/`, `gtk-2.0/3.0/4.0/` or `index.theme`, auto-detects cursor/i
 `~/.local/share/icons` or `~/.local/share/themes`, refreshes the matching picker and applies it.
 Hyprland changes are runtime-only, not persisted. `gaps_out` reads as
 `css gap data:` on Hyprland 0.57; opacity options are `float:`.
-- **Desktop / Applications**: `A_DEFAULT_BROWSER` opens an in-Settings picker built from
-  `.desktop` entries with `Categories=...WebBrowser`, applies via `xdg-settings set default-web-browser` + `xdg-mime` for http/https.
+- **Desktop / Applications**: `A_DEFAULT_BROWSER`, `A_FILE_MANAGER`, `A_TERMINAL`, `A_IMAGE_VIEWER`
+  open an in-Settings picker for `.desktop` entries by category, applying via `xdg-settings` /
+  `xdg-mime` (terminal via gsettings `org.gnome.desktop.default-applications.terminal exec`).
 - **Power**: battery info (with estimated time left from sysfs energy/power), `T_POWER_SAVER`
   (App `set_power_saver`: snapshots and restores brightness + Hyprland animations/blur; lowers
   brightness to <=30%; edits foot.ini `[colors-dark]` alpha to 0.95 / blur=no with backup restore), `A_LOCK` (`hyprlock`), `A_SUSPEND`, `A_POWER` (opens `St::Power`), and

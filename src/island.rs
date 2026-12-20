@@ -146,6 +146,10 @@ pub enum Act {
     SetAudioDevice(u8, u16),
     SetThemeChoice(u8, u16),
     SetBrowser(u16),
+    BtDevice(u16),
+    BtScanNow,
+    SetCardProfile(u8, u16),
+    AppVolume(u32),
     DashWifi,
     DashBt,
     WifiToggle,
@@ -302,8 +306,8 @@ pub struct Island {
     settings_dir: f32,
     /// Animated 0..1 system toggle knobs: wifi, bluetooth, trusted device, airplane mode,
     /// GTK dark style, microphone mute, Hyprland animations, Hyprland blur, natural scrolling,
-    /// tap-to-click.
-    toggles: [Tween; 10],
+    /// tap-to-click, NTP.
+    toggles: [Tween; 11],
     /// Settings-screen toggle knobs (one per `config::TOGGLES` row).
     knob_set: [Tween; crate::config::TOGGLES],
     /// System settings mute toggle knob.
@@ -460,7 +464,7 @@ impl Island {
             settings_prev_scroll: 0.0,
             settings_scroll_shown: 0.0,
             settings_dir: 0.0,
-            toggles: [Tween::new(0.0, 0.15, out_cubic); 10],
+            toggles: [Tween::new(0.0, 0.15, out_cubic); 11],
             knob_set: [Tween::new(0.0, 0.15, out_cubic); crate::config::TOGGLES],
             knob_mute: Tween::new(0.0, 0.15, out_cubic),
             sl_bright: Tween::new(0.0, 0.15, out_cubic),
@@ -1077,6 +1081,7 @@ impl Island {
         } else {
             0.0
         });
+        self.toggles[10].set(if d.ntp_enabled { 1.0 } else { 0.0 });
         for (i, s) in self.knob_set.iter_mut().enumerate() {
             s.set(if crate::config::toggle_value(cx.cfg, i as u8) {
                 1.0
@@ -3438,13 +3443,13 @@ impl Island {
         let d = cx.dash;
         Self::dash_header(pm, cx, ix, iy, "Network Info", a, hits);
         let mx = ix + iw / 2.0;
-        wifi_icon(pm, mx, iy + 110.0, 34.0, rgba(th.c[4], a));
+        wifi_icon(pm, mx, iy + 90.0, 26.0, rgba(th.c[4], a));
         text_centered(
             pm,
             &cx.fonts.bold,
             16.0,
             mx,
-            iy + 148.0,
+            iy + 128.0,
             th.c[15],
             a,
             &elide(&cx.fonts.bold, 16.0, &d.target_ssid, iw - 48.0),
@@ -3454,56 +3459,66 @@ impl Island {
             &cx.fonts.regular,
             12.0,
             mx,
-            iy + 170.0,
+            iy + 148.0,
             th.c[8],
             a,
             "Connected",
         );
+        // network details card: IP / gateway / DNS
         let bw = iw - 32.0;
-        let y1 = iy + 336.0 - 16.0 - 44.0 - 16.0 - 44.0;
-        fill_rrect(
-            pm,
-            ix + 16.0,
-            y1,
-            bw,
-            44.0,
-            12.0,
-            rgba([255, 255, 255], 0.08 * a),
-        );
-        text_centered(
-            pm,
-            &cx.fonts.regular,
-            14.0,
-            mx,
-            y1 + 22.0,
-            th.c[15],
-            a,
-            "Disconnect",
-        );
+        let cx0 = ix + 16.0;
+        let cy0 = iy + 160.0;
+        fill_rrect(pm, cx0, cy0, bw, 64.0, 12.0, rgba([255, 255, 255], 0.05 * a));
+        let rows = [
+            ("IP address", d.wifi_ip.as_str()),
+            ("Gateway", d.wifi_gateway.as_str()),
+            ("DNS", d.wifi_dns.as_str()),
+        ];
+        for (i, (label, val)) in rows.iter().enumerate() {
+            let ry = cy0 + 18.0 + i as f32 * 18.0;
+            draw_text(pm, &cx.fonts.regular, 11.0, cx0 + 12.0, ry, th.c[8], a, label);
+            let lw = text_width(&cx.fonts.regular, 11.0, label);
+            let max_w = (bw - 24.0 - lw - 12.0).max(30.0);
+            let shown = elide(&cx.fonts.regular, 11.0, val, max_w);
+            let vw = text_width(&cx.fonts.regular, 11.0, &shown);
+            draw_text(
+                pm,
+                &cx.fonts.regular,
+                11.0,
+                cx0 + bw - 12.0 - vw,
+                ry,
+                th.c[15],
+                a,
+                &shown,
+            );
+        }
+        let y1 = iy + 236.0;
+        fill_rrect(pm, cx0, y1, bw, 36.0, 10.0, rgba([255, 255, 255], 0.08 * a));
+        text_centered(pm, &cx.fonts.regular, 13.0, mx, y1 + 18.0, th.c[15], a, "Disconnect");
         hits.push(Hit {
-            x: ix + 16.0,
+            x: cx0,
             y: y1,
             w: bw,
-            h: 44.0,
+            h: 36.0,
             act: Act::WifiDisconnect,
         });
-        let y2 = iy + 336.0 - 16.0 - 44.0;
-        fill_rrect(pm, ix + 16.0, y2, bw, 44.0, 12.0, rgba(th.c[1], 0.15 * a));
+        let y2 = iy + 280.0;
+        fill_rrect(pm, cx0, y2, bw, 36.0, 10.0, rgba(th.c[1], 0.15 * a));
         text_centered(
             pm,
             &cx.fonts.regular,
-            14.0,
+            13.0,
             mx,
-            y2 + 22.0,
+            y2 + 18.0,
             th.c[1],
             a,
             "Forget This Network",
         );
         hits.push(Hit {
-            x: ix + 16.0,
+            x: cx0,
             y: y2,
             w: bw,
-            h: 44.0,
+            h: 36.0,
             act: Act::WifiForget,
         });
     }
@@ -4287,8 +4302,8 @@ impl Island {
         // in-Settings picker subpages (audio output/input devices, cursor theme)
         if let Some(page) = view.page {
             use crate::dash::SetPage;
-            if page == SetPage::DefaultBrowser {
-                let browsers = &cx.dash.browsers;
+            if let SetPage::DefaultApp(app_kind) = page {
+                let browsers = &cx.dash.app_choices;
                 let n = browsers.len();
                 if n == 0 {
                     text_centered(
@@ -4299,7 +4314,7 @@ impl Island {
                         top + view_h / 2.0,
                         th.c[8],
                         a,
-                        "No web browsers found",
+                        "No applications found",
                     );
                 } else {
                     let content = n as f32 * 56.0 + (n.saturating_sub(1) as f32) * 8.0;
@@ -4319,7 +4334,7 @@ impl Island {
                         if y + h > top - 4.0 && y < top + view_h {
                             let hy = y.max(top);
                             let hb = (y + h).min(top + view_h);
-                            let sel = *id == cx.dash.default_browser;
+                            let sel = *id == cx.dash.default_apps[app_kind.min(3) as usize];
                             let hov = cx.hover == Some(Act::SetBrowser(i as u16));
                             let bg = if sel {
                                 rgba(accent, 0.17 * a)
@@ -4476,6 +4491,7 @@ impl Island {
                 }
                 return;
             }
+            if matches!(page, SetPage::AudioOut | SetPage::AudioIn) {
             let (kind, devices, current) = match page {
                 SetPage::AudioOut => (
                     0u8,
@@ -4490,7 +4506,10 @@ impl Island {
                 SetPage::CursorTheme
                 | SetPage::IconTheme
                 | SetPage::GtkTheme
-                | SetPage::DefaultBrowser => unreachable!(),
+                | SetPage::DefaultApp(_)
+                | SetPage::AudioProfile
+                | SetPage::AppVolume
+                | SetPage::Bluetooth => unreachable!(),
             };
             let n = devices.len();
             if n == 0 {
@@ -4583,6 +4602,215 @@ impl Island {
                 }
             }
             return;
+            }
+
+        if page == SetPage::AudioProfile {
+            let mut items: Vec<(u8, u16, &crate::audio::AudioCard, &crate::audio::AudioProfile)> =
+                Vec::new();
+            for (ci, card) in cx.dash.audio.cards.iter().enumerate() {
+                for (pi, p) in card.profiles.iter().enumerate() {
+                    if p.available || p.name == card.active {
+                        items.push((ci as u8, pi as u16, card, p));
+                    }
+                }
+            }
+            let n = items.len();
+            if n == 0 {
+                text_centered(
+                    pm,
+                    &cx.fonts.regular,
+                    13.0,
+                    px + pw / 2.0,
+                    top + view_h / 2.0,
+                    th.c[8],
+                    a,
+                    "No audio profiles found",
+                );
+            } else {
+                let content = n as f32 * 56.0 + (n.saturating_sub(1) as f32) * 8.0;
+                let max_scroll = (content - view_h).max(0.0);
+                let shown = if interactive {
+                    self.dash_scroll = self.dash_scroll.clamp(0.0, max_scroll);
+                    self.dash_scroll_a.set(self.dash_scroll);
+                    self.settings_scroll_shown = self.dash_scroll_a.value().clamp(0.0, max_scroll);
+                    self.settings_scroll_shown
+                } else {
+                    scroll_in.clamp(0.0, max_scroll)
+                };
+                let mut y = top - shown;
+                for (i, (ci, pi, card, prof)) in items.iter().enumerate() {
+                    let h = 56.0;
+                    if y + h > top - 4.0 && y < top + view_h {
+                        let hy = y.max(top);
+                        let hb = (y + h).min(top + view_h);
+                        let sel = prof.name == card.active;
+                        let hov = cx.hover == Some(Act::SetCardProfile(*ci, *pi));
+                        let bg = if sel {
+                            rgba(accent, 0.17 * a)
+                        } else if hov {
+                            rgba([255, 255, 255], 0.09 * a)
+                        } else {
+                            rgba([255, 255, 255], 0.05 * a)
+                        };
+                        fill_rrect(pm, px, y, pw, h, 12.0, bg);
+                        if interactive && cx.dash.set_focus == Some(i) {
+                            stroke_rrect(pm, px + 0.5, y + 0.5, pw - 1.0, h - 1.0, 12.0, 1.5, rgba(accent, a * 0.9));
+                        }
+                        let label = if prof.desc.is_empty() { prof.name.as_str() } else { prof.desc.as_str() };
+                        let room = if sel { pw - 32.0 - 36.0 } else { pw - 32.0 };
+                        let shown = elide(&cx.fonts.regular, 13.0, label, room.max(20.0));
+                        draw_text(pm, &cx.fonts.regular, 13.0, px + 16.0, y + 21.0, th.c[15], a, &shown);
+                        let card_label = if card.desc.is_empty() { card.name.as_str() } else { card.desc.as_str() };
+                        let sub = format!("{card_label} · {}", prof.name);
+                        let sub = elide(&cx.fonts.regular, 11.0, &sub, room.max(20.0));
+                        draw_text(pm, &cx.fonts.regular, 11.0, px + 16.0, y + 39.0, th.c[8], a * 0.95, &sub);
+                        if sel {
+                            let kx = px + pw - 24.0;
+                            let ky = y + 28.0;
+                            fill_circle(pm, kx, ky, 9.0, rgba(accent, a));
+                            line(pm, kx - 3.5, ky, kx - 1.0, ky + 2.5, 1.8, rgba(th.c[0], a));
+                            line(pm, kx - 1.0, ky + 2.5, kx + 4.0, ky - 3.0, 1.8, rgba(th.c[0], a));
+                        }
+                        if hb > hy {
+                            hits.push(Hit { x: px, y: hy, w: pw, h: hb - hy, act: Act::SetCardProfile(*ci, *pi) });
+                        }
+                    }
+                    y += h + 8.0;
+                }
+            }
+            return;
+        }
+
+        if page == SetPage::AppVolume {
+            let apps = &cx.dash.audio.apps;
+            let n = apps.len();
+            if n == 0 {
+                text_centered(pm, &cx.fonts.regular, 13.0, px + pw / 2.0, top + view_h / 2.0, th.c[8], a, "No apps are playing audio");
+            } else {
+                let content = n as f32 * 64.0 + (n.saturating_sub(1) as f32) * 8.0;
+                let max_scroll = (content - view_h).max(0.0);
+                let shown = if interactive {
+                    self.dash_scroll = self.dash_scroll.clamp(0.0, max_scroll);
+                    self.dash_scroll_a.set(self.dash_scroll);
+                    self.settings_scroll_shown = self.dash_scroll_a.value().clamp(0.0, max_scroll);
+                    self.settings_scroll_shown
+                } else {
+                    scroll_in.clamp(0.0, max_scroll)
+                };
+                let mut y = top - shown;
+                for (i, app) in apps.iter().enumerate() {
+                    let h = 64.0;
+                    if y + h > top - 4.0 && y < top + view_h {
+                        let hy = y.max(top);
+                        let hb = (y + h).min(top + view_h);
+                        let hov = cx.hover == Some(Act::AppVolume(app.id));
+                        let bg = if hov { rgba([255, 255, 255], 0.08 * a) } else { rgba([255, 255, 255], 0.05 * a) };
+                        fill_rrect(pm, px, y, pw, h, 12.0, bg);
+                        if interactive && cx.dash.set_focus == Some(i) {
+                            stroke_rrect(pm, px + 0.5, y + 0.5, pw - 1.0, h - 1.0, 12.0, 1.5, rgba(accent, a * 0.9));
+                        }
+                        let label = elide(&cx.fonts.regular, 13.0, &app.name, pw - 32.0 - 70.0);
+                        draw_text(pm, &cx.fonts.regular, 13.0, px + 16.0, y + 21.0, th.c[15], a, &label);
+                        let val = if app.muted { "Muted".to_string() } else { format!("{}%", (app.volume * 100.0).round() as i32) };
+                        let vw = text_width(&cx.fonts.bold, 12.0, &val);
+                        Self::bold(pm, cx, 12.0, px + pw - 16.0 - vw, y + 21.0, th.c[15], a, &val);
+                        let tx = px + 16.0;
+                        let tw = (pw - 32.0).max(10.0);
+                        let ty = y + 38.0;
+                        fill_rrect(pm, tx, ty, tw, 8.0, 4.0, rgba([255, 255, 255], 0.12 * a));
+                        let level = app.volume.clamp(0.0, 1.0);
+                        if level > 0.0 {
+                            fill_rrect(pm, tx, ty, (tw * level).max(8.0), 8.0, 4.0, rgba(if app.muted { th.c[8] } else { th.c[2] }, a));
+                        }
+                        let kx = (tx + tw * level).clamp(tx + 4.0, tx + tw - 4.0);
+                        fill_circle(pm, kx, ty + 4.0, 6.0, rgba([255, 255, 255], a));
+                        if hb > hy {
+                            hits.push(Hit { x: px, y: hy, w: pw, h: hb - hy, act: Act::AppVolume(app.id) });
+                        }
+                    }
+                    y += h + 8.0;
+                }
+            }
+            return;
+        }
+
+        if page == SetPage::Bluetooth {
+            let scanning = cx.dash.bt_scanning;
+            let devices = &cx.dash.bt_devices;
+            let n = devices.len();
+            let device_content = if n > 0 { n as f32 * 56.0 + (n.saturating_sub(1) as f32) * 8.0 } else { 24.0 };
+            let content = 44.0 + 8.0 + device_content;
+            let max_scroll = (content - view_h).max(0.0);
+            let shown = if interactive {
+                self.dash_scroll = self.dash_scroll.clamp(0.0, max_scroll);
+                self.dash_scroll_a.set(self.dash_scroll);
+                self.settings_scroll_shown = self.dash_scroll_a.value().clamp(0.0, max_scroll);
+                self.settings_scroll_shown
+            } else {
+                scroll_in.clamp(0.0, max_scroll)
+            };
+            let mut y = top - shown;
+            let scan_hov = cx.hover == Some(Act::BtScanNow);
+            if y + 44.0 > top - 4.0 && y < top + view_h {
+                let hy = y.max(top);
+                let hb = (y + 44.0).min(top + view_h);
+                fill_rrect(pm, px, y, pw, 44.0, 12.0, rgba([255, 255, 255], if scan_hov { 0.09 } else { 0.06 } * a));
+                if interactive && cx.dash.set_focus == Some(0) {
+                    stroke_rrect(pm, px + 0.5, y + 0.5, pw - 1.0, 43.0, 12.0, 1.5, rgba(accent, a * 0.9));
+                }
+                draw_text(pm, &cx.fonts.regular, 13.0, px + 16.0, y + 22.0, th.c[15], a, if scanning { "Scanning…" } else { "Scan for devices" });
+                if hb > hy {
+                    hits.push(Hit { x: px, y: hy, w: pw, h: hb - hy, act: Act::BtScanNow });
+                }
+            }
+            y += 44.0 + 8.0;
+            if n == 0 {
+                if y + 24.0 > top - 4.0 && y < top + view_h {
+                    text_centered(pm, &cx.fonts.regular, 12.0, px + pw / 2.0, y + 12.0, th.c[8], a, if scanning { "Searching for Bluetooth devices…" } else { "No Bluetooth devices found" });
+                }
+            } else {
+                for (i, dev) in devices.iter().enumerate() {
+                    let h = 56.0;
+                    if y + h > top - 4.0 && y < top + view_h {
+                        let hy = y.max(top);
+                        let hb = (y + h).min(top + view_h);
+                        let hov = cx.hover == Some(Act::BtDevice(i as u16));
+                        let bg = if dev.connected {
+                            rgba(accent, 0.17 * a)
+                        } else if hov {
+                            rgba([255, 255, 255], 0.09 * a)
+                        } else {
+                            rgba([255, 255, 255], 0.05 * a)
+                        };
+                        fill_rrect(pm, px, y, pw, h, 12.0, bg);
+                        if interactive && cx.dash.set_focus == Some(1 + i) {
+                            stroke_rrect(pm, px + 0.5, y + 0.5, pw - 1.0, h - 1.0, 12.0, 1.5, rgba(accent, a * 0.9));
+                        }
+                        let label = elide(&cx.fonts.regular, 13.0, &dev.name, pw - 32.0 - 80.0);
+                        draw_text(pm, &cx.fonts.regular, 13.0, px + 16.0, y + 21.0, th.c[15], a, &label);
+                        let mut sub = if dev.connected {
+                            "Connected".to_string()
+                        } else if dev.paired {
+                            "Paired".to_string()
+                        } else {
+                            "Available".to_string()
+                        };
+                        if let Some(b) = dev.battery {
+                            sub.push_str(&format!(" · {b}%"));
+                        }
+                        draw_text(pm, &cx.fonts.regular, 11.0, px + 16.0, y + 39.0, th.c[8], a * 0.95, &sub);
+                        let val = if dev.connected { "Disconnect" } else if dev.paired { "Connect" } else { "Pair" };
+                        let vw = text_width(&cx.fonts.regular, 11.0, val);
+                        draw_text(pm, &cx.fonts.regular, 11.0, px + pw - 16.0 - vw, y + 21.0, if dev.connected { th.c[2] } else { th.c[8] }, a, val);
+                        if hb > hy {
+                            hits.push(Hit { x: px, y: hy, w: pw, h: hb - hy, act: Act::BtDevice(i as u16) });
+                        }
+                    }
+                    y += h + 8.0;
+                }
+            }
+            return;
+        }
         }
 
         // rows (drawn before the header cover so scrolled rows slide under it)
@@ -4945,6 +5173,7 @@ impl Island {
                             crate::config::T_BLUR => self.toggles[7].value(),
                             crate::config::T_NATURAL_SCROLL => self.toggles[8].value(),
                             crate::config::T_TAP_CLICK => self.toggles[9].value(),
+                            crate::config::T_NTP => self.toggles[10].value(),
                             crate::config::T_MUTE => self.knob_mute.value(),
                             id => self
                                 .knob_set
@@ -5307,19 +5536,21 @@ impl Island {
                             crate::config::A_CURSOR_THEME => cx.dash.cursor_theme.clone(),
                             crate::config::A_ICON_THEME => cx.dash.icon_theme.clone(),
                             crate::config::A_GTK_THEME => cx.dash.gtk_theme.clone(),
-                            crate::config::A_DEFAULT_BROWSER => cx
-                                .dash
-                                .browsers
-                                .iter()
-                                .find(|(_, id)| *id == cx.dash.default_browser)
-                                .map(|(name, _)| name.clone())
-                                .unwrap_or_else(|| {
-                                    if cx.dash.default_browser.is_empty() {
-                                        "None".to_string()
-                                    } else {
-                                        cx.dash.default_browser.clone()
-                                    }
-                                }),
+                            crate::config::A_DEFAULT_BROWSER => default_app_label(cx, 0),
+                            crate::config::A_FILE_MANAGER => default_app_label(cx, 1),
+                            crate::config::A_TERMINAL => default_app_label(cx, 2),
+                            crate::config::A_IMAGE_VIEWER => default_app_label(cx, 3),
+                            crate::config::A_AUDIO_PROFILE => cx.dash.audio.active_profile_desc(),
+                            crate::config::A_APP_VOLUME => {
+                                let n = cx.dash.audio.apps.len();
+                                if n == 0 {
+                                    "None".to_string()
+                                } else if n == 1 {
+                                    "1 app".to_string()
+                                } else {
+                                    format!("{n} apps")
+                                }
+                            }
                             crate::config::A_CLEAR_NOTIF => {
                                 if cx.notifs.is_empty() {
                                     String::new()
@@ -5421,6 +5652,7 @@ impl Island {
                             crate::config::I_HYPR => (cx.dash.sys_info.hyprland.clone(), th.c[8]),
                             crate::config::I_IP => (cx.dash.sys_info.ips.clone(), th.c[8]),
                             crate::config::I_UPTIME => (cx.dash.sys_info.uptime.clone(), th.c[8]),
+                            crate::config::I_TIMEZONE => (cx.dash.timezone.clone(), th.c[8]),
                             id if id >= crate::config::I_DEP_BASE => {
                                 let idx = (id - crate::config::I_DEP_BASE) as usize;
                                 match cx.dash.sys_info.deps.get(idx) {
@@ -5497,6 +5729,19 @@ impl Island {
 }
 
 
+fn default_app_label(cx: &Ctx, kind: usize) -> String {
+    let id = &cx.dash.default_apps[kind];
+    if id.is_empty() {
+        return "None".to_string();
+    }
+    let name = &cx.dash.default_app_names[kind];
+    if name.is_empty() {
+        id.clone()
+    } else {
+        name.clone()
+    }
+}
+
 fn idle_clock_text(cx: &Ctx) -> String {
     if cx.cfg.clock_date {
         format!("{} • {}", cx.now.date_string(), cx.now.time_string())
@@ -5529,9 +5774,23 @@ fn settings_view_text(view: SettingsView) -> (&'static str, &'static str) {
                 "GTK theme",
                 "Choose the GTK theme for applications.",
             ),
-            SetPage::DefaultBrowser => (
-                "Default browser",
-                "Choose the application used to open web links.",
+            SetPage::DefaultApp(kind) => match kind {
+                0 => ("Default browser", "Choose the application used to open web links."),
+                1 => ("File manager", "Choose the application used to open folders."),
+                2 => ("Terminal", "Choose the application used to open terminals."),
+                _ => ("Image viewer", "Choose the application used to open images."),
+            },
+            SetPage::AudioProfile => (
+                "Audio profile",
+                "Choose the active profile for an audio card.",
+            ),
+            SetPage::AppVolume => (
+                "App volumes",
+                "Per-application volume for active audio streams.",
+            ),
+            SetPage::Bluetooth => (
+                "Bluetooth devices",
+                "Pair, connect and manage Bluetooth devices.",
             ),
         }
     } else {
@@ -7515,5 +7774,122 @@ mod tests {
     }
 
 
+
+    #[test]
+    fn every_settings_page_and_subpage_renders_without_panicking() {
+        let _g = crate::gfx::lock_render();
+        crate::gfx::set_gscale(1.0);
+        let mut fx = Fx::new(crate::appearance::Appearance::Classic);
+        fx.dash.audio = crate::audio::AudioState {
+            sinks: vec![crate::audio::AudioDevice { name: "sink".into(), desc: "Speakers".into() }],
+            sources: vec![crate::audio::AudioDevice { name: "mic".into(), desc: "Microphone".into() }],
+            cards: vec![crate::audio::AudioCard {
+                name: "card".into(),
+                desc: "Built-in Audio".into(),
+                active: "output:analog-stereo".into(),
+                profiles: vec![
+                    crate::audio::AudioProfile { name: "off".into(), desc: "Off".into(), available: true },
+                    crate::audio::AudioProfile { name: "output:analog-stereo".into(), desc: "Analog Stereo Output".into(), available: true },
+                    crate::audio::AudioProfile { name: "output:hdmi".into(), desc: "HDMI".into(), available: false },
+                ],
+            }],
+            apps: vec![crate::audio::AudioApp { id: 55, name: "foot".into(), volume: 0.5, muted: false }],
+            default_sink: "sink".into(),
+            default_source: "mic".into(),
+            mic_muted: false,
+            mic_volume: 0.5,
+            available: true,
+        };
+        fx.dash.bt_devices = vec![crate::net::BtDevice {
+            mac: "AA:BB".into(),
+            name: "Headphones".into(),
+            connected: true,
+            paired: true,
+            trusted: true,
+            battery: Some(80),
+            }];
+        fx.dash.bt_powered = true;
+        fx.dash.cursor_themes = vec!["Bibata".into(), "default".into()];
+        fx.dash.icon_themes = vec!["Adwaita".into(), "Papirus".into()];
+        fx.dash.gtk_themes = vec!["Adwaita".into(), "Graphite".into()];
+        fx.dash.app_choices = vec![("Brave".into(), "brave.desktop".into())];
+        fx.dash.cursor_theme = "Bibata".into();
+        fx.dash.icon_theme = "Adwaita".into();
+        fx.dash.gtk_theme = "Adwaita".into();
+        fx.dash.default_apps[0] = "brave.desktop".into();
+        fx.dash.default_app_names[0] = "Brave".into();
+        fx.dash.sys_info = crate::sys::SysInfo {
+            host: "host".into(),
+            kernel: "6.12".into(),
+            hyprland: "Hyprland 0.57.2".into(),
+            ips: "192.168.1.2".into(),
+            uptime: "1h 2m".into(),
+            deps: crate::config::DEP_TOOLS.iter().map(|t| (t.to_string(), true)).collect(),
+        };
+        let mut isl = Island::new();
+        let mut pm = Pixmap::new(SURF_W, SURF_H).unwrap();
+        isl.set_state(St::Settings, &fx.now);
+        let mut render = |fx: &Fx, isl: &mut Island, pm: &mut Pixmap| -> Vec<Hit> {
+            let cx = fx.ctx();
+            let mut hits = Vec::new();
+            for _ in 0..8 {
+                isl.retarget(&cx);
+                isl.step(1.0 / 60.0);
+                hits = isl.render(pm, &cx);
+            }
+            hits
+        };
+        // every sidebar category
+        for cat in 0..crate::config::CATEGORIES.len() {
+            fx.dash.set_cat = cat;
+            fx.dash.set_page = None;
+            fx.dash.set_search.clear();
+            fx.dash.set_search_edit = false;
+            let hits = render(&fx, &mut isl, &mut pm);
+            assert!(!hits.is_empty(), "category {cat} produced no hits");
+        }
+        // every picker subpage, populated and empty
+        let subpages = [
+            crate::dash::SetPage::AudioOut,
+            crate::dash::SetPage::AudioIn,
+            crate::dash::SetPage::CursorTheme,
+            crate::dash::SetPage::IconTheme,
+            crate::dash::SetPage::GtkTheme,
+            crate::dash::SetPage::DefaultApp(0),
+            crate::dash::SetPage::DefaultApp(1),
+            crate::dash::SetPage::DefaultApp(2),
+            crate::dash::SetPage::DefaultApp(3),
+            crate::dash::SetPage::AudioProfile,
+            crate::dash::SetPage::AppVolume,
+            crate::dash::SetPage::Bluetooth,
+        ];
+        for page in subpages {
+            fx.dash.set_page = Some(page);
+            let hits = render(&fx, &mut isl, &mut pm);
+            assert!(
+                hits.iter().any(|h| h.act == Act::SettingsPageBack),
+                "subpage {page:?} has no back button"
+            );
+        }
+        // search view
+        fx.dash.set_page = None;
+        fx.dash.set_search = "volume".into();
+        fx.dash.set_focus = Some(0);
+        let hits = render(&fx, &mut isl, &mut pm);
+        assert!(!hits.is_empty());
+        // empty states for the dynamic lists
+        fx.dash.set_search.clear();
+        fx.dash.audio.cards.clear();
+        fx.dash.audio.apps.clear();
+        fx.dash.bt_devices.clear();
+        for page in [
+            crate::dash::SetPage::AudioProfile,
+            crate::dash::SetPage::AppVolume,
+            crate::dash::SetPage::Bluetooth,
+        ] {
+            fx.dash.set_page = Some(page);
+            let _ = render(&fx, &mut isl, &mut pm);
+        }
+    }
 
 }
