@@ -188,7 +188,8 @@ QML source of truth: `LyricsService.qml`, `LyricsPill.qml`, island order / evict
   while a track plays and the backend `has || loading`; a 150 ms eviction timer drops it.
   `restore_lyrics` mirrors `restoreLyricsAfterTrackChange`.
 - State size: 40 px high, radius 20, width `clamp(138 + text, 200, 1000)` (morphs 400 ms OutQuint).
-  Click / swipe behave like `music-compact` (click opens `MusicExpanded`; no hover expand).
+  Click / swipe behave like `music-compact` (click opens `MusicExpanded`; hover-expand when
+  `music_hover_expand` is on, collapsing back to the lyrics pill on leave).
 - Line change: old line slides up 22 px and fades, new line slides in from below:
   y 260 ms OutCubic, opacity 220 ms OutCubic (`lyr_y`, `lyr_a`). The visualizer is never hidden: when paused
   it shows the balanced paused pattern (`vis_mix`), like the omni strip.
@@ -652,7 +653,10 @@ drill-in/back direction.
 - 24-hour clock and seconds (`timeinfo::set_24h` / `set_seconds`; every clock reads them on draw;
   the 500 ms tick only redraws every second when `show_seconds()` is on),
 - music compact hover expand (`T_MUSIC_HOVER` -> `config.music_hover_expand`, checked before
-  scheduling/acting on `TimerEv::HoverExpand`),
+  scheduling/acting on `TimerEv::HoverExpand`). Hover-expand only arms when the pointer is over
+  an `Act::MediaToggle` hit (the compact music/lyrics pill or the omni media group), never from
+  the rest of the layer surface: hovering the omni clock/calendar, tray or agent bubbles must not
+  open the player.
 - pywal colours (`Theme::set_pywal`; off = the static Tide Island fallback palette, on =
   `~/.cache/wal/colors.json` when present, still polled by mtime for live wallpaper changes).
   The fallback panel is near-black `#131417` rather than Tide's `#202125`: this shell paints the

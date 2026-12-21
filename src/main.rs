@@ -428,6 +428,9 @@ struct App {
     start: Instant,
     restore_music: bool,
     hover: bool,
+    /// Pointer is currently over an `Act::MediaToggle` hit (the compact media pill itself, not
+    /// the omni clock/calendar or a bubble).
+    media_hover: bool,
     hover_expanded: bool,
     hgen: u64,
     dgen: u64,
@@ -675,7 +678,7 @@ impl App {
         // Entering a compact media island while the pointer is already over it (swipe/keyboard/
         // island rotation) does not emit a fresh pointer Enter, so arm hover-expand here too.
         // Do not re-arm when collapsing from the expanded state by an explicit click.
-        let hover_arm = (s == St::MusicCompact && prev != St::MusicExpanded)
+        let hover_arm = ((s == St::MusicCompact || s == St::Lyrics) && prev != St::MusicExpanded)
             || (s == St::Omni && prev != St::OmniExpanded && self.music.is_some());
         if hover_arm && self.hover && self.cfg.music_hover_expand {
             self.hgen += 1;
@@ -874,11 +877,7 @@ impl App {
         } else if !c.update_bubble && bubble_before {
             self.update_gen += 1;
         }
-        if c.music_hover_expand
-            && self.hover
-            && (self.island.state == St::MusicCompact
-                || (self.island.state == St::Omni && self.music.is_some()))
-        {
+        if c.music_hover_expand && self.hover && self.over_media_hit() && self.can_hover_expand() {
             self.hgen += 1;
             self.schedule(250, TimerEv::HoverExpand(self.hgen));
         }
@@ -1911,6 +1910,20 @@ impl App {
         self.agent_changed(fresh);
     }
 
+    /// Compact states whose media pill opens the player on hover.
+    fn can_hover_expand(&self) -> bool {
+        matches!(self.island.state, St::MusicCompact | St::Lyrics)
+            || (self.island.state == St::Omni && self.music.is_some())
+    }
+
+    /// True when the pointer is over the media control itself (`Act::MediaToggle`), not merely
+    /// somewhere on the island or a bubble.
+    fn over_media_hit(&self) -> bool {
+        self.hits
+            .iter()
+            .any(|h| h.act == Act::MediaToggle && h.contains(self.ptr.0, self.ptr.1))
+    }
+
     fn update_hover(&mut self) {
         let under = self
             .hits
@@ -2531,9 +2544,14 @@ impl App {
                 }
             }
             TimerEv::HoverExpand(g) => {
-                if g == self.hgen && self.hover && config::get().music_hover_expand {
+                if g == self.hgen
+                    && self.hover
+                    && self.over_media_hit()
+                    && config::get().music_hover_expand
+                    && self.can_hover_expand()
+                {
                     match self.island.state {
-                        St::MusicCompact => {
+                        St::MusicCompact | St::Lyrics => {
                             self.go(St::MusicExpanded);
                             self.hover_expanded = true;
                         }
@@ -5288,6 +5306,20 @@ impl PointerHandler for App {
                 PointerEventKind::Enter { .. } | PointerEventKind::Motion { .. } => {
                     self.ptr = pos;
                     self.update_hover();
+                    // Hover-expand follows the media control, not the whole layer surface: the
+                    // omni pill's clock/calendar, tray/agent bubbles and other regions must not
+                    // open the player. Moving onto the media hit arms it; moving off cancels a
+                    // pending expand.
+                    let over_media = self.over_media_hit();
+                    if over_media != self.media_hover {
+                        self.media_hover = over_media;
+                        if self.hover && self.can_hover_expand() && self.cfg.music_hover_expand {
+                            self.hgen += 1;
+                            if over_media {
+                                self.schedule(250, TimerEv::HoverExpand(self.hgen));
+                            }
+                        }
+                    }
                     self.update_cursor(matches!(ev.kind, PointerEventKind::Enter { .. }));
                 }
                 PointerEventKind::Leave { .. } => {
@@ -5314,14 +5346,13 @@ impl PointerHandler for App {
                 PointerEventKind::Enter { .. } => {
                     self.hover = true;
                     self.hgen += 1;
-                    let can_expand = self.island.state == St::MusicCompact
-                        || (self.island.state == St::Omni && self.music.is_some());
-                    if can_expand && self.cfg.music_hover_expand {
+                    if self.media_hover && self.can_hover_expand() && self.cfg.music_hover_expand {
                         self.schedule(250, TimerEv::HoverExpand(self.hgen));
                     }
                 }
                 PointerEventKind::Leave { .. } => {
                     self.hover = false;
+                    self.media_hover = false;
                     self.hgen += 1;
                     // a lost grab cancels the scrub without seeking (QML `onCanceled`)
                     if self.seek_drag.take().is_some() {
@@ -5974,6 +6005,7 @@ fn main() {
         start: Instant::now(),
         restore_music: false,
         hover: false,
+        media_hover: false,
         hover_expanded: false,
         hgen: 0,
         dgen: 0,
