@@ -397,6 +397,8 @@ struct App {
     /// True while the pending swap is being applied in `apply_config`.
     preset_swapping: bool,
     preset_swap_gen: u64,
+    /// Persistent Hyprland workspaces currently applied (1..=n), None = disabled.
+    ws_rules: Option<u8>,
     net_tx: smithay_client_toolkit::reexports::calloop::channel::Sender<NetMsg>,
     audio_tx: smithay_client_toolkit::reexports::calloop::channel::Sender<AudioMsg>,
     theme_tx: smithay_client_toolkit::reexports::calloop::channel::Sender<ThemeMsg>,
@@ -1169,6 +1171,17 @@ impl App {
             self.lyrics_changed(ch);
         }
         self.sync_lyrics_flag();
+        // persistent workspaces: keep 1..N alive in Hyprland while the toggle is on, and clear
+        // the rules we added when it is turned off or the count changes.
+        if c.bar_ws_persistent {
+            let want = c.bar_ws_count.clamp(1, 10);
+            if self.ws_rules != Some(want) {
+                hypr::set_persistent_workspaces(Some(want));
+                self.ws_rules = Some(want);
+            }
+        } else if self.ws_rules.take().is_some() {
+            hypr::set_persistent_workspaces(None);
+        }
         // tray
         let _ = self.tray_tx.send(TrayCmd::SetActive(c.tray_enabled));
         if !c.tray_enabled {
@@ -6939,6 +6952,7 @@ fn main() {
         preset_swap_pending: false,
         preset_swapping: false,
         preset_swap_gen: 0,
+        ws_rules: None,
         net_tx: ntx2,
         audio_tx: aud_tx,
         theme_tx: thtx,

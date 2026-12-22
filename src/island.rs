@@ -10271,6 +10271,51 @@ mod tests {
     }
 
     #[test]
+    fn top_bar_persistent_workspaces_fill_pills_and_keep_the_clock_clear() {
+        let _g = crate::gfx::lock_render();
+        crate::gfx::set_gscale(1.0);
+        let mut fx = Fx::new(crate::appearance::Appearance::Bar);
+        fx.cfg.bar_ws_persistent = true;
+        fx.cfg.bar_ws_count = 10;
+        let w = 1400.0f32;
+        let mut isl = Island::new();
+        isl.set_surf_size(w, crate::appearance::BAR_H);
+        isl.set_state(St::Idle, &fx.now);
+        let (hits, _, _) = bar_frames(&mut isl, &fx, w, 300.0, 40);
+        let mut ws: Vec<&Hit> = (1..=10)
+            .map(|id| {
+                hits.iter()
+                    .find(|h| h.act == Act::BarWorkspace(id))
+                    .unwrap_or_else(|| panic!("missing persistent workspace pill {id}"))
+            })
+            .collect();
+        ws.sort_by(|a, b| a.x.partial_cmp(&b.x).unwrap());
+        for pair in ws.windows(2) {
+            assert!(
+                pair[0].x + pair[0].w <= pair[1].x + 0.01,
+                "persistent workspace pills must not overlap"
+            );
+        }
+        // Clock sits on the left after the workspace pills and never collides with them.
+        let clock = hits
+            .iter()
+            .find(|h| h.act == Act::BarCalendar)
+            .expect("bar clock hit");
+        let last = ws.last().unwrap();
+        assert!(
+            clock.x >= last.x + last.w,
+            "clock must clear the workspace pills: clock x={} last right={}",
+            clock.x,
+            last.x + last.w
+        );
+        assert!(clock.x < w * 0.5, "clock moved to the left cluster: {}", clock.x);
+        // Toggling persistence off drops the synthetic pills (Fx has only workspace 1).
+        fx.cfg.bar_ws_persistent = false;
+        let (hits, _, _) = bar_frames(&mut isl, &fx, w, 300.0, 4);
+        assert!(!hits.iter().any(|h| h.act == Act::BarWorkspace(10)));
+    }
+
+    #[test]
     fn top_bar_start_button_opens_a_paged_app_grid() {
         let _g = crate::gfx::lock_render();
         crate::gfx::set_gscale(1.0);

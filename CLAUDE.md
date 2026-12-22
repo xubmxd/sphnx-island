@@ -205,11 +205,13 @@ different shell layout on top of the same content renderers, not just a containe
   add `BAR_H` to their local y before hit-testing. Panel input region is its local panel card +
   tray menu rect (empty at idle); bar input region is the full strip. Keyboard focus
   (`apply_kb_focus`) switches to `panel_layer` in bar mode.
-- `src/bar_ui.rs` draws the bar: left = workspace pills (active accent pill, click
+- `src/bar_ui.rs` draws the bar: left = start button + workspace pills (active accent pill, click
   `Act::BarWorkspace(id)` -> `hypr::switch_workspace`, which must use the Hyprland 0.57 Lua
   dispatcher `hl.dispatch(hl.dsp.focus({ workspace = N }))`; `hyprctl dispatch workspace N`
-  fails to parse in Lua) + divider + media pill (art, elided
-  title, 5-bar visualizer; `Act::BarMedia`); centre = date/time clock (`Act::BarCalendar`);
+  fails to parse in Lua) + divider + the **date/time clock** (`Act::BarCalendar`, moved off the
+  centre so ten workspace pills fit without colliding); **centre** = the media pill (art, elided
+  title, 5-bar visualizer; `Act::BarMedia`) and lyrics pill, laid out as one group centred in
+  the free span between the left cluster and the right cluster/tray, elided to that span;
   right = settings sliders (`BarSettings`), bell + unread badge (`BarNotif`), battery (`BarBattery`
   -> compact battery popover), volume + brightness (sun icon + %, `BarVolume` / `BarBrightness` ->
   compact volume+brightness popover anchored under whichever module opened it; wheel adjusts
@@ -217,14 +219,21 @@ different shell layout on top of the same content renderers, not just a containe
   (`TimerExpand`), agent status ring (`AgentBubble`), updates arrow (`BarUpdates`), then the
   tray bubbles via `tray_ui::draw_bubbles` (its `TrayParams::surf_w` clamps the menu;
   `draw_popups` renders tooltip/menu on the panel surface with a vertically translated `cy`).
+  **Persistent workspaces**: `cfg.bar_ws_persistent` (`T_BAR_WS_PERSISTENT`) + `cfg.bar_ws_count`
+  (`C_BAR_WS_COUNT`, 1-10) keep workspaces 1..N alive in Hyprland: `apply_config` calls
+  `hypr::set_persistent_workspaces` (`hl.workspace_rule({ workspace = "i", persistent = true/false })`
+  for 1..=10, tracked in `App::ws_rules` so turning it off clears the rules we added) and
+  `bar_ui` unions 1..=N into the displayed workspace pills so they appear immediately and stay
+  visible even before Hyprland creates a workspace. The right cluster is drawn first in
+  `draw_bar` only to learn its left edge for centring the media/lyrics group; hits do not overlap.
   Modules can be hidden from Settings (`cfg.bar_workspaces`, `bar_media`, `bar_lyrics`,
   `bar_clock`, `bar_volume`, `bar_brightness`, `bar_battery`, `bar_notifications`,
   `bar_settings`) and `cfg.bar_labels` hides the percentage text next to volume/brightness/battery
   (icon-only compact modules).
   When `islands.lyrics` and `cfg.bar_lyrics` are on and the backend has/loading lyrics, a lyrics
   pill follows the media pill (`Act::BarLyrics`, current synced line or "Searching lyrics…", click
-  opens the player). It uses all the room up to the centre clock (no fixed small cap); the media
-  title yields space (max 120 px) when lyrics are shown. Line changes use the same animation as
+  opens the player). The media+lyrics pair is centred in the free span; the media title yields
+  space (max 110 px) when lyrics are shown and both elide to the available width. Line changes use the same animation as
   the Classic lyrics pill (`lyr_y`/`lyr_a` tweens: previous line slides up 22 px and fades out,
   new line rises from below; 260 ms y / 220 ms alpha OutCubic); the pill width covers the wider of
   current/previous line during the transition. The module can be hidden with `cfg.bar_lyrics`.
@@ -432,8 +441,12 @@ actually playing on the default sink, like cava. Bar heights are the real spectr
   `bar_delimiter = 59` (`;`), `frame_delimiter = 10` (newline), and `[input] method = pulse`
   with `source = auto`. cava ends each frame with a trailing `;`, so a frame is 18 non-empty fields plus
   an empty one; `parse_frame` skips empty fields and requires exactly `BARS` numbers, rejecting
-  anything else. Orphaned cava processes are reaped with an anchored `pkill -f` on the config path,
-  which never matches the user's own cava.
+  anything else. Orphaned cava processes are reaped with a `pkill -f` on the patterns
+  `(^|/)cava -p .*island-cava\.conf`, which never matches the user's own cava.
+  `spawn()` tries `cava` from PATH, then `/usr/bin/cava`, and skips a candidate that exits within
+  60 ms: a broken local cava (e.g. `/usr/local/bin/cava` missing `libsndio.so.7`) spawns fine but
+  the dynamic loader exits it immediately, which previously left the visualizer retrying an empty
+  stream forever instead of falling back to the distro package.
 - cava is an audio capture + FFT loop, so it only runs while the pill is on screen:
   `App::sync_vis()` (called from `draw_inner`) starts it when the state becomes `St::Visualizer`
   and kills it when it leaves, so an idle island pays nothing. A read callback on its stdout feeds

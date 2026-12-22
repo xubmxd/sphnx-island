@@ -156,6 +156,26 @@ pub fn switch_workspace(id: i32) {
     eval_lua(workspace_focus_lua(id));
 }
 
+/// Lua chunk that sets the persistent workspace rules for workspaces 1..=10: the first `count`
+/// stay alive (`persistent = true`) and the rest are cleared (`persistent = false`), so lowering
+/// the count or turning the toggle off releases the workspaces we created.
+pub fn persistent_rules_lua(count: Option<u8>) -> String {
+    let n = count.unwrap_or(0).min(10) as i32;
+    let mut code = String::new();
+    for i in 1..=10 {
+        let p = i <= n;
+        code.push_str(&format!(
+            "hl.workspace_rule({{ workspace = \"{i}\", persistent = {p} }}); "
+        ));
+    }
+    code
+}
+
+/// Keep workspaces 1..N alive in Hyprland (persistent workspace rules).
+pub fn set_persistent_workspaces(count: Option<u8>) {
+    eval_lua(persistent_rules_lua(count));
+}
+
 pub fn set_gaps(px: i32) {
     let px = px.clamp(0, GAPS_MAX as i32);
     eval_lua(format!("hl.config({{ general = {{ gaps_out = {px} }} }})"));
@@ -311,7 +331,7 @@ impl Hypr {
 
 #[cfg(test)]
 mod tests {
-    use super::{parse_float_option, parse_option, workspace_focus_lua};
+    use super::{parse_float_option, parse_option, persistent_rules_lua, workspace_focus_lua};
 
     #[test]
     fn workspace_switch_uses_the_lua_focus_dispatcher() {
@@ -319,6 +339,17 @@ mod tests {
             workspace_focus_lua(3),
             "hl.dispatch(hl.dsp.focus({ workspace = 3 }))"
         );
+    }
+
+    #[test]
+    fn persistent_workspace_rules_mark_the_kept_range_only() {
+        let code = persistent_rules_lua(Some(3));
+        assert!(code.contains("workspace = \"1\", persistent = true"));
+        assert!(code.contains("workspace = \"3\", persistent = true"));
+        assert!(code.contains("workspace = \"4\", persistent = false"));
+        assert!(code.contains("workspace = \"10\", persistent = false"));
+        let off = persistent_rules_lua(None);
+        assert!(!off.contains("persistent = true"));
     }
 
     #[test]

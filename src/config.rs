@@ -58,6 +58,10 @@ pub struct Config {
     pub bar_height: f32,
     pub bar_start: bool,
     pub bar_workspaces: bool,
+    /// Keep workspaces 1..bar_ws_count alive in Hyprland and always shown in the bar.
+    pub bar_ws_persistent: bool,
+    /// How many workspaces to keep available when `bar_ws_persistent` is on (1-10).
+    pub bar_ws_count: u8,
     pub bar_media: bool,
     pub bar_lyrics: bool,
     pub bar_clock: bool,
@@ -104,6 +108,8 @@ impl Default for Config {
             bar_height: 36.0,
             bar_start: true,
             bar_workspaces: true,
+            bar_ws_persistent: false,
+            bar_ws_count: 5,
             bar_media: true,
             bar_lyrics: true,
             bar_clock: true,
@@ -240,7 +246,8 @@ pub const T_BAR_NOTIFICATIONS: u8 = 25;
 pub const T_BAR_SETTINGS: u8 = 26;
 pub const T_BAR_LABELS: u8 = 27;
 pub const T_BAR_START: u8 = 28;
-pub const TOGGLES: usize = 29;
+pub const T_BAR_WS_PERSISTENT: u8 = 29;
+pub const TOGGLES: usize = 30;
 /// Live system toggle for NTP (not persisted).
 pub const T_NTP: u8 = 97;
 pub const X_WALLPAPER: u8 = 60;
@@ -252,6 +259,7 @@ pub const X_TIMER_PRESETS: u8 = 65;
 pub const C_APPEARANCE: u8 = 30;
 pub const C_NOTIF_TIMEOUT: u8 = 31;
 pub const C_BAR_HEIGHT: u8 = 32;
+pub const C_BAR_WS_COUNT: u8 = 33;
 /// Live system toggles (not persisted in config.json).
 pub const T_WIFI: u8 = 100;
 pub const T_BT: u8 = 101;
@@ -462,6 +470,18 @@ pub const CATEGORIES: [Category; 12] = [
                 "Top Bar: workspaces",
                 T_BAR_WORKSPACES,
                 "Workspace pills on the left",
+            ),
+            rh(
+                RowKind::Toggle,
+                "Top Bar: keep workspaces",
+                T_BAR_WS_PERSISTENT,
+                "Keep workspaces 1..N available at all times",
+            ),
+            rh(
+                RowKind::Choice,
+                "Top Bar: workspaces kept",
+                C_BAR_WS_COUNT,
+                "How many workspaces stay available (1-10)",
             ),
             rh(
                 RowKind::Toggle,
@@ -955,6 +975,7 @@ pub fn toggle_value(c: &Config, id: u8) -> bool {
         T_BAR_SETTINGS => c.bar_settings,
         T_BAR_LABELS => c.bar_labels,
         T_BAR_START => c.bar_start,
+        T_BAR_WS_PERSISTENT => c.bar_ws_persistent,
         _ => false,
     }
 }
@@ -990,6 +1011,7 @@ pub fn toggle_set(c: &mut Config, id: u8, v: bool) {
         T_BAR_SETTINGS => c.bar_settings = v,
         T_BAR_LABELS => c.bar_labels = v,
         T_BAR_START => c.bar_start = v,
+        T_BAR_WS_PERSISTENT => c.bar_ws_persistent = v,
         _ => {}
     }
 }
@@ -1027,6 +1049,7 @@ pub fn choice_get(c: &Config, id: u8) -> String {
         C_APPEARANCE => c.appearance.label().to_string(),
         C_NOTIF_TIMEOUT => timeout_label(c.notification_timeout_ms),
         C_BAR_HEIGHT => format!("{} px", c.bar_height.round() as i32),
+        C_BAR_WS_COUNT => format!("{}", c.bar_ws_count.clamp(1, 10)),
         _ => String::new(),
     }
 }
@@ -1048,6 +1071,10 @@ pub fn choice_cycle(c: &mut Config, id: u8) {
                 .position(|v| (*v - c.bar_height).abs() < 0.01)
                 .unwrap_or(0);
             c.bar_height = BAR_HEIGHT_CHOICES[(cur + 1) % BAR_HEIGHT_CHOICES.len()];
+        }
+        C_BAR_WS_COUNT => {
+            let cur = c.bar_ws_count.clamp(1, 10) as u8;
+            c.bar_ws_count = if cur >= 10 { 1 } else { cur + 1 };
         }
         _ => {}
     }
@@ -1117,9 +1144,11 @@ fn reset_id(c: &mut Config, id: u8) -> bool {
         T_BAR_SETTINGS => c.bar_settings = d.bar_settings,
         T_BAR_LABELS => c.bar_labels = d.bar_labels,
         T_BAR_START => c.bar_start = d.bar_start,
+        T_BAR_WS_PERSISTENT => c.bar_ws_persistent = d.bar_ws_persistent,
         C_APPEARANCE => c.appearance = d.appearance,
         C_NOTIF_TIMEOUT => c.notification_timeout_ms = d.notification_timeout_ms,
         C_BAR_HEIGHT => c.bar_height = d.bar_height,
+        C_BAR_WS_COUNT => c.bar_ws_count = d.bar_ws_count,
         X_WALLPAPER => c.wallpaper_dir = d.wallpaper_dir,
         X_GIF => c.gif_dir = d.gif_dir,
         X_AGENT_CMD => c.agent_cmd = d.agent_cmd,
@@ -1250,6 +1279,32 @@ mod tests {
         assert_eq!(back.appearance, Appearance::Bar);
         choice_cycle(&mut c, C_APPEARANCE);
         assert_eq!(c.appearance, Appearance::Classic);
+    }
+
+    #[test]
+    fn workspace_kept_count_cycles_one_to_ten_and_persists() {
+        let mut c = Config::default();
+        assert!(!c.bar_ws_persistent);
+        assert_eq!(c.bar_ws_count, 5);
+        assert_eq!(choice_get(&c, C_BAR_WS_COUNT), "5");
+        c.bar_ws_count = 10;
+        choice_cycle(&mut c, C_BAR_WS_COUNT);
+        assert_eq!(c.bar_ws_count, 1, "wraps from 10 back to 1");
+        assert_eq!(choice_get(&c, C_BAR_WS_COUNT), "1");
+        choice_cycle(&mut c, C_BAR_WS_COUNT);
+        assert_eq!(c.bar_ws_count, 2);
+        c.bar_ws_count = 99;
+        assert_eq!(choice_get(&c, C_BAR_WS_COUNT), "10");
+        toggle_set(&mut c, T_BAR_WS_PERSISTENT, true);
+        let json = serde_json::to_string(&c).unwrap();
+        let back: Config = serde_json::from_str(&json).unwrap();
+        assert!(back.bar_ws_persistent);
+        let appearance = CATEGORIES.iter().position(|x| x.name == "Appearance").unwrap();
+        c.bar_ws_count = 7;
+        c.bar_ws_persistent = true;
+        assert!(reset_category(&mut c, appearance));
+        assert!(!c.bar_ws_persistent);
+        assert_eq!(c.bar_ws_count, 5);
     }
 
     #[test]

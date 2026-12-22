@@ -10,6 +10,7 @@
 use std::io::Read;
 use std::os::fd::AsRawFd;
 use std::process::{Child, ChildStdout, Command, Stdio};
+use std::time::Duration;
 
 /// Bars in the pill. Must match `bars` in the generated config.
 pub const BARS: usize = 18;
@@ -65,29 +66,47 @@ pub fn spawn() -> Option<(Child, ChildStdout)> {
         return None;
     }
     // Reap an orphan from an earlier shell instance (a capture process that outlived a crash).
-    // The anchored pattern cannot match the user's own `cava` or this process.
+    // The pattern includes the private config path, so it cannot match the user's own cava.
     let _ = Command::new("pkill")
         .arg("-f")
-        .arg(format!("^{BIN} -p .*island-cava\\.conf"))
+        .arg("(^|/)cava -p .*island-cava\\.conf")
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null())
         .status();
-    let mut child = Command::new(BIN)
-        .arg("-p")
-        .arg(&path)
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::null())
-        .spawn()
-        .ok()?;
-    let out = child.stdout.take()?;
-    unsafe {
-        let fd = out.as_raw_fd();
-        let fl = libc::fcntl(fd, libc::F_GETFL);
-        libc::fcntl(fd, libc::F_SETFL, fl | libc::O_NONBLOCK);
+    // A `cava` earlier in PATH can be broken (e.g. a local build missing a shared library): it
+    // spawns fine, then the dynamic loader exits it immediately. Try the PATH binary, then the
+    // distro package at /usr/bin/cava, skipping any candidate that dies right after spawn.
+    for bin in [BIN, "/usr/bin/cava"] {
+        let Ok(mut child) = Command::new(bin)
+            .arg("-p")
+            .arg(&path)
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .spawn()
+        else {
+            continue;
+        };
+        std::thread::sleep(Duration::from_millis(60));
+        if matches!(child.try_wait(), Ok(Some(_))) {
+            let _ = child.kill();
+            let _ = child.wait();
+            continue;
+        }
+        let Some(out) = child.stdout.take() else {
+            let _ = child.kill();
+            let _ = child.wait();
+            continue;
+        };
+        unsafe {
+            let fd = out.as_raw_fd();
+            let fl = libc::fcntl(fd, libc::F_GETFL);
+            libc::fcntl(fd, libc::F_SETFL, fl | libc::O_NONBLOCK);
+        }
+        return Some((child, out));
     }
-    Some((child, out))
+    None
 }
 
 /// One `0;12;...` line -> bar heights. A short line (cava still starting) is ignored.
@@ -182,3 +201,4 @@ mod tests {
         assert!(parse_frame(&bad).is_none(), "non-numeric bar");
     }
 }
+
