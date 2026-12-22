@@ -221,10 +221,12 @@ different shell layout on top of the same content renderers, not just a containe
   horizontal anchor clamp (`8 + bar_shoulder fx`) and panel damage band all grow by
   `bar_shoulder().0`. The bar itself has no bottom hairline (`bar_ui` paints only the near-black
   strip) so the popup joins seamlessly. `render_bar_panel` **unfolds the notch downward from the
-  bar edge and collapses it back up**: the panel shape and its clip mask use height `ah * panel_a`
-  (`presence`), while the content is drawn at full size underneath and revealed by the mask; on
-  close the shape shrinks/fades upward with the outgoing content and `bar_panel_visible()` ends
-  at `BAR_CLOSE`. A dropdown opens at its final size immediately (`bar_open_done` jumps w/h/r on
+  bar edge and collapses it back up**: the panel shape and its clip mask use height
+  `ah * presence`, while the content is drawn at full size underneath and revealed by the mask.
+  Opening fades/scales the content in (`0.94 -> 1`) with the shape's fade. Closing keeps the shape
+  and outgoing content fully opaque at scale 1.0 (`draw_outgoing` overrides the bar-closing
+  alpha/scale), so the notch visibly retracts upward into the bar instead of fading out;
+  `bar_panel_visible()` ends at `BAR_CLOSE`. A dropdown opens at its final size immediately (`bar_open_done` jumps w/h/r on
   the resting -> panel transition; no grow-from-pill), panel-to-panel size changes tween over
   240 ms `OutCubic`, and closing holds the panel dimensions while it collapses before the panel
   surface commits a transparent frame and shrinks back to 1 px. Tray tooltips/menus use

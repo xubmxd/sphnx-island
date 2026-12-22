@@ -1894,23 +1894,31 @@ impl Island {
 
         let cur_panel = bar_panel_state(self.state);
         let prev_panel = bar_panel_state(self.prev_state) && self.trans < self.morph_dur();
-        let panel_a = match (cur_panel, prev_panel) {
-            (true, true) => 1.0,
-            (true, false) => self.content_anim().0,
-            (false, true) => self.outgoing_anim().0,
-            (false, false) => 0.0,
+        let closing = !cur_panel && prev_panel;
+        let e = self.morph_ease((self.trans / self.morph_dur()).clamp(0.0, 1.0));
+        let presence = if cur_panel {
+            if prev_panel {
+                1.0
+            } else {
+                self.content_anim().0
+            }
+        } else if prev_panel {
+            1.0 - e
+        } else {
+            0.0
         };
         // Notch unfold/collapse: the attached tab grows downward from the bar edge to reveal
-        // the content (and collapses back up into the bar on close); content keeps its own
-        // 0.94 -> 1.0 fade/scale so the two motions read together instead of sliding a block.
-        let presence = panel_a.clamp(0.0, 1.0);
+        // the content (and collapses back up into the bar on close). Opening fades the content
+        // and shape in; closing keeps shape/content opaque and only clips it away upward.
+        let presence = presence.clamp(0.0, 1.0);
+        let bg_a = if closing { 1.0 } else { presence };
         let reveal_h = ah * presence;
         if presence > 0.002 && reveal_h > 0.5 {
             let shape = crate::appearance::bar_popup_path(ax, ay, aw, reveal_h, r);
             let flare = crate::appearance::bar_shoulder(aw, ah).0;
             if let Some(p) = &shape {
                 let mut paint = Paint::default();
-                paint.set_color(rgba(NOTCH_BG, presence));
+                paint.set_color(rgba(NOTCH_BG, bg_a));
                 paint.anti_alias = true;
                 pm.fill_path(p, &paint, FillRule::Winding, tf(), None);
             }
@@ -1946,7 +1954,7 @@ impl Island {
                 r,
             ) {
                 let mut paint = Paint::default();
-                paint.set_color(rgba([255, 255, 255], 0.12 * presence));
+                paint.set_color(rgba([255, 255, 255], 0.12 * bg_a));
                 paint.anti_alias = true;
                 let stroke = Stroke {
                     width: 1.0,
@@ -2006,13 +2014,20 @@ impl Island {
         if self.trans >= self.morph_dur() || self.prev_state == self.state {
             return;
         }
-        let (a_out, s_out) = self.outgoing_anim();
-        if a_out <= 0.002 {
-            return;
-        }
         let st = self.prev_state;
         // The Top Bar draws resting states in its modules, never inside the dropdown panel.
         if cx.cfg.appearance.is_bar() && !bar_panel_state(st) {
+            return;
+        }
+        // Top Bar dropdown closing: collapse into the bar by clipping the full-opacity content
+        // under the shrinking notch mask; do not fade or shrink it.
+        let bar_closing = cx.cfg.appearance.is_bar() && !bar_panel_state(self.state);
+        let (a_out, s_out) = if bar_closing {
+            (1.0, 1.0)
+        } else {
+            self.outgoing_anim()
+        };
+        if a_out <= 0.002 {
             return;
         }
         let (x, y, w, h) = self.state_content_rect(cx, st, ax, ay, aw, ah);
@@ -10148,9 +10163,10 @@ mod tests {
             0,
             "closing panel bottom should clip away"
         );
-        assert!(
-            px(&pm, (rx + rw / 2.0) as u32, (ry + 2.0) as u32)[3] > 0,
-            "top should still be visible early in the collapse"
+        assert_eq!(
+            px(&pm, (rx + rw / 2.0) as u32, (ry + 2.0) as u32)[3],
+            255,
+            "closing collapse must clip the notch upward without fading it out"
         );
     }
 
