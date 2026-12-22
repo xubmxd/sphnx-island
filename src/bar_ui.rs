@@ -52,6 +52,12 @@ fn module_bg(pm: &mut Pixmap, x: f32, w: f32, cy: f32, active: bool, hovered: bo
     }
 }
 
+fn mix_col(a: [u8; 3], b: [u8; 3], t: f32) -> [u8; 3] {
+    let t = t.clamp(0.0, 1.0);
+    let f = |x: u8, y: u8| (x as f32 + (y as f32 - x as f32) * t).round() as u8;
+    [f(a[0], b[0]), f(a[1], b[1]), f(a[2], b[2])]
+}
+
 fn fg(active: bool, th: &Theme) -> [u8; 3] {
     if active {
         th.c[5]
@@ -142,6 +148,7 @@ pub fn draw_bar(
     state: St,
     controls_from_brightness: bool,
     lyrics_anim: (f32, f32, &str),
+    ws_anim: (i32, i32, f32),
     hits: &mut Vec<Hit>,
 ) -> BarLayout {
     let th = cx.theme;
@@ -186,33 +193,85 @@ pub fn draw_bar(
     // ---------------- left: workspaces + media ----------------
     let mut x = PAD_X;
     if cx.cfg.bar_workspaces {
+        let mut rects: Vec<(i32, f32, f32)> = Vec::with_capacity(cx.ws_ids.len());
         for id in cx.ws_ids.iter().copied() {
             let label = id.to_string();
             let tw = ui::width(cx.fonts, &WS_TEXT, &label);
             let w = (tw + 14.0).max(24.0);
             let active = id == cx.ws_active;
             let hovered = cx.hover == Some(Act::BarWorkspace(id));
-            if active {
-                fill_rrect(pm, x, cy - 11.0, w, 22.0, 7.0, rgba(th.c[5], 0.95));
-            } else if hovered {
+            if !active && hovered {
                 fill_rrect(pm, x, cy - 11.0, w, 22.0, 7.0, rgba([255, 255, 255], 0.09));
             }
-            let col = if active {
-                th.c[0]
-            } else if hovered {
-                th.c[15]
-            } else {
-                th.c[8]
-            };
-            ui::centered(pm, cx.fonts, &WS_TEXT, x + w / 2.0, cy, col, 1.0, &label);
-            hits.push(Hit {
-                x,
-                y: 0.0,
-                w,
-                h: bar_h,
-                act: Act::BarWorkspace(id),
-            });
+            rects.push((id, x, w));
             x += w + 4.0;
+        }
+        // Animated active-workspace pill: slides and stretches between pills (260 ms OutQuint),
+        // with label colours cross-fading; a brand-new workspace pops in from 0.65 scale.
+        let (prev_id, cur_id, t) = ws_anim;
+        let t = t.clamp(0.0, 1.0);
+        let cur = rects
+            .iter()
+            .find(|(id, _, _)| *id == cur_id)
+            .copied();
+        let prev = if prev_id != cur_id {
+            rects
+                .iter()
+                .find(|(id, _, _)| *id == prev_id)
+                .copied()
+        } else {
+            None
+        };
+        if let Some((_, cxp, cw)) = cur {
+            let (ix, iw, ih, ia) = if let Some((_, pxp, pw)) = prev.filter(|_| t < 0.999) {
+                let bump = (t * std::f32::consts::PI).sin();
+                (
+                    pxp + (cxp - pxp) * t,
+                    pw + (cw - pw) * t + 2.0 * bump,
+                    22.0 + 2.5 * bump,
+                    1.0,
+                )
+            } else if prev.is_none() && t < 0.999 {
+                let sc = 0.65 + 0.35 * t;
+                (cxp + cw * (1.0 - sc) / 2.0, cw * sc, 22.0, t)
+            } else {
+                (cxp, cw, 22.0, 1.0)
+            };
+            fill_rrect(pm, ix, cy - ih / 2.0, iw, ih, 7.0, rgba(th.c[5], 0.95 * ia));
+        }
+        for (id, px, w) in &rects {
+            let active = *id == cur_id;
+            let was = prev_id != cur_id && *id == prev_id;
+            let hovered = cx.hover == Some(Act::BarWorkspace(*id));
+            let dim = if hovered { th.c[15] } else { th.c[8] };
+            let col = if active {
+                if prev.is_some() && t < 0.999 {
+                    mix_col(dim, th.c[0], t)
+                } else {
+                    th.c[0]
+                }
+            } else if was && t < 0.999 {
+                mix_col(th.c[0], dim, t)
+            } else {
+                dim
+            };
+            ui::centered(
+                pm,
+                cx.fonts,
+                &WS_TEXT,
+                *px + w / 2.0,
+                cy,
+                col,
+                1.0,
+                &id.to_string(),
+            );
+            hits.push(Hit {
+                x: *px,
+                y: 0.0,
+                w: *w,
+                h: bar_h,
+                act: Act::BarWorkspace(*id),
+            });
         }
         if !cx.ws_ids.is_empty() {
             x += 3.0;

@@ -430,6 +430,10 @@ pub struct Island {
     bar_controls_brightness: bool,
     /// Top Bar: current transition is a panel closing back into the bar.
     bar_closing: bool,
+    /// Top Bar workspace-switch animation: last active id, outgoing id and slide progress.
+    bar_ws_active: i32,
+    bar_ws_prev: i32,
+    bar_ws_switch: Tween,
     // agent: bubble entrance (300 ms OutQuint), chat transcript scroll, hit rects
     agent_appear: Tween,
     pub agent_scroll: f32,
@@ -632,6 +636,9 @@ impl Island {
             bar_panel_anchor: None,
             bar_controls_brightness: false,
             bar_closing: false,
+            bar_ws_active: i32::MIN,
+            bar_ws_prev: i32::MIN,
+            bar_ws_switch: Tween::new(1.0, 0.26, out_quint),
             surf_w: SURF_W as f32,
             surf_h: SURF_H as f32,
             bar_mode: false,
@@ -881,6 +888,7 @@ impl Island {
             && self.sl_repeat_rate.done()
             && self.sl_repeat_delay.done()
             && self.osd.done()
+            && self.bar_ws_switch.done()
             && self.power.iter().all(|s| s.done())
             && self.notif_scroll_a.done()
             && self.dash_scroll_a.done()
@@ -1164,6 +1172,21 @@ impl Island {
 
     pub fn retarget(&mut self, cx: &Ctx) {
         self.bar_mode = cx.cfg.appearance.is_bar();
+        if self.bar_mode {
+            if self.bar_ws_active == i32::MIN {
+                self.bar_ws_active = cx.ws_active;
+                self.bar_ws_prev = cx.ws_active;
+            } else if self.bar_ws_active != cx.ws_active {
+                self.bar_ws_prev = self.bar_ws_active;
+                self.bar_ws_active = cx.ws_active;
+                self.bar_ws_switch.dur = 0.26;
+                self.bar_ws_switch.ease = out_quint;
+                self.bar_ws_switch.restart(0.0, 1.0);
+            }
+        } else {
+            self.bar_ws_active = i32::MIN;
+            self.bar_ws_prev = i32::MIN;
+        }
         // Settings navigation: snapshot the outgoing page so a category/subpage switch can
         // cross-fade and slide instead of blinking the whole window.
         let cur_settings = if self.state == St::Settings {
@@ -1587,6 +1610,7 @@ impl Island {
         self.sl_repeat_rate.step(dt);
         self.sl_repeat_delay.step(dt);
         self.osd.step(dt);
+        self.bar_ws_switch.step(dt);
         self.notif_scroll_a.step(dt);
         self.dash_scroll_a.step(dt);
         self.cal_x.step(dt);
@@ -1834,6 +1858,11 @@ impl Island {
             self.lyr_a.value(),
             self.lyr_prev.as_str(),
         );
+        let ws_anim = (
+            self.bar_ws_prev,
+            self.bar_ws_active,
+            self.bar_ws_switch.value(),
+        );
         let layout = crate::bar_ui::draw_bar(
             pm,
             cx,
@@ -1841,6 +1870,7 @@ impl Island {
             self.state,
             self.bar_controls_brightness,
             lyrics_anim,
+            ws_anim,
             &mut hits,
         );
         self.bar_layout = layout;
@@ -2756,7 +2786,7 @@ impl Island {
         if n == 0 {
             let mx = ix + CENTER_W / 2.0;
             let my = iy + HEADER_H + (ih - HEADER_H) / 2.0;
-            bell(pm, mx, my - 30.0, 3.0, rgba(th.c[8], 0.7 * a));
+            bell(pm, mx, my - 30.0, 2.4, rgba(th.c[8], 0.75 * a));
             text_centered(
                 pm,
                 &cx.fonts.bold,
@@ -3145,7 +3175,7 @@ impl Island {
         let scroll = self.notif_scroll_a.value().clamp(0.0, max_scroll);
 
         if n == 0 {
-            bell(pm, ix + iw / 2.0, iy + BAR_NOTIF_HEADER + 26.0, 2.0, rgba(th.c[8], 0.8 * a));
+            bell(pm, ix + iw / 2.0, iy + BAR_NOTIF_HEADER + 26.0, 1.8, rgba(th.c[8], 0.8 * a));
             ui::centered(
                 pm,
                 cx.fonts,
@@ -10151,6 +10181,70 @@ mod tests {
             255,
             "closing collapse must clip the notch upward without fading it out"
         );
+    }
+
+    #[test]
+    fn top_bar_workspace_switch_animates_the_active_pill() {
+        let _g = crate::gfx::lock_render();
+        crate::gfx::set_gscale(1.0);
+        let fx = Fx::new(crate::appearance::Appearance::Bar);
+        let w = 1400.0f32;
+        let mut isl = Island::new();
+        isl.set_surf_size(w, crate::appearance::BAR_H);
+        isl.set_state(St::Idle, &fx.now);
+        let mut pm = Pixmap::new(w as u32, crate::appearance::BAR_H as u32).unwrap();
+        let cx1 = fx.ctx();
+        isl.retarget(&cx1);
+        isl.step(1.0 / 60.0);
+        assert_eq!(isl.bar_ws_active, 1);
+        assert!(isl.bar_ws_switch.done());
+        pm.data_mut().fill(0);
+        let _ = isl.render_bar_strip(&mut pm, &cx1);
+
+        // Switching workspace starts the 260 ms slide/morph of the active indicator.
+        let cx2 = Ctx {
+            ws_active: 2,
+            ..fx.ctx()
+        };
+        isl.retarget(&cx2);
+        assert_eq!(isl.bar_ws_prev, 1);
+        assert_eq!(isl.bar_ws_active, 2);
+        assert!(!isl.bar_ws_switch.done());
+        isl.step(1.0 / 60.0);
+        assert!(isl.animating(), "workspace switch must drive redraws");
+        let mid = isl.bar_ws_switch.value();
+        assert!(mid > 0.0 && mid < 1.0, "workspace tween not running: {mid}");
+        // The intermediate indicator is wider than either pill while it stretches between them.
+        pm.data_mut().fill(0);
+        let hits = isl.render_bar_strip(&mut pm, &cx2);
+        let x1 = hits
+            .iter()
+            .find(|h| h.act == Act::BarWorkspace(1))
+            .map(|h| h.x + h.w / 2.0)
+            .unwrap();
+        let x2 = hits
+            .iter()
+            .find(|h| h.act == Act::BarWorkspace(2))
+            .map(|h| h.x + h.w / 2.0)
+            .unwrap();
+        // Somewhere between the two labels there is the accent indicator at this mid frame.
+        let accent = cx2.theme.c[5];
+        let mut found = false;
+        for x in (x1.min(x2) as u32)..(x1.max(x2) as u32) {
+            let p = px(&pm, x, rect_cy(crate::appearance::BAR_H));
+            if p[3] > 0 && (p[0] as i32 - accent[0] as i32).abs() < 80 && p[0] != p[1] {
+                found = true;
+            }
+        }
+        assert!(found, "mid-switch accent pill should be between the workspace labels");
+        for _ in 0..24 {
+            isl.step(1.0 / 60.0);
+        }
+        assert!(isl.bar_ws_switch.done());
+    }
+
+    fn rect_cy(h: f32) -> u32 {
+        (h / 2.0) as u32
     }
 
 }

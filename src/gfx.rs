@@ -1138,27 +1138,54 @@ pub fn apply_mask_rect(pm: &mut Pixmap, mask: &Mask, x0: f32, y0: f32, x1: f32, 
     }
 }
 
-/// Simple bell glyph built from shapes. `s` = scale (1.0 ~ 14px tall).
+/// Smooth bell silhouette (dome + rim + clapper). `s` = scale (1.0 ~ 14px tall).
 pub fn bell(pm: &mut Pixmap, cx: f32, cy: f32, s: f32, color: Color) {
-    fill_rrect(
-        pm,
-        cx - 4.5 * s,
-        cy - 6.0 * s,
-        9.0 * s,
-        9.0 * s,
-        4.5 * s,
-        color,
+    let top = cy - 5.6 * s;
+    let bottom = cy + 2.6 * s;
+    let mut pb = PathBuilder::new();
+    pb.move_to(cx - 5.1 * s, bottom);
+    pb.cubic_to(
+        cx - 3.6 * s,
+        bottom - 0.6 * s,
+        cx - 4.1 * s,
+        top + 2.4 * s,
+        cx - 2.5 * s,
+        top + 0.9 * s,
     );
-    fill_rrect(
-        pm,
-        cx - 6.5 * s,
-        cy + 1.0 * s,
-        13.0 * s,
-        3.0 * s,
-        1.5 * s,
-        color,
+    pb.cubic_to(
+        cx - 1.7 * s,
+        top + 0.1 * s,
+        cx - 0.8 * s,
+        top - 0.3 * s,
+        cx,
+        top - 0.3 * s,
     );
-    fill_circle(pm, cx, cy + 6.5 * s, 1.8 * s, color);
+    pb.cubic_to(
+        cx + 0.8 * s,
+        top - 0.3 * s,
+        cx + 1.7 * s,
+        top + 0.1 * s,
+        cx + 2.5 * s,
+        top + 0.9 * s,
+    );
+    pb.cubic_to(
+        cx + 4.1 * s,
+        top + 2.4 * s,
+        cx + 3.6 * s,
+        bottom - 0.6 * s,
+        cx + 5.1 * s,
+        bottom,
+    );
+    pb.close();
+    if let Some(p) = pb.finish() {
+        let mut paint = Paint::default();
+        paint.set_color(color);
+        paint.anti_alias = true;
+        pm.fill_path(&p, &paint, FillRule::Winding, tf(), None);
+    }
+    fill_circle(pm, cx, top - 0.6 * s, 1.15 * s, color);
+    fill_rrect(pm, cx - 6.4 * s, bottom - 0.5 * s, 12.8 * s, 2.1 * s, 1.05 * s, color);
+    fill_circle(pm, cx, bottom + 2.5 * s, 1.5 * s, color);
 }
 
 /// Serializes every test that draws or measures text. The content scale and letter spacing are

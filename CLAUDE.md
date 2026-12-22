@@ -186,7 +186,15 @@ different shell layout on top of the same content renderers, not just a containe
   The media visualizer runs off `cx.vis_phase`, and `vis_active()` includes the Top Bar while a
   track is playing so the 16 ms `TimerEv::Vis` redraw loop keeps the bar pill animating even when
   no island panel is open (`on_mpris` also redraws the bar for non-position changes).
+  Workspace switches animate the active pill: `bar_ws_switch` (260 ms `OutQuint`, restarted in
+  `retarget` when `ws_active` changes, stepped/awaited in `step`/`animating`) slides and slightly
+  stretches the accent indicator between the previous/current workspace pills (label colours
+  cross-fade); a newly created workspace pops in from 0.65 scale because it has no previous pill
+  rect. This replaces the Classic `WorkspaceOsd` in Bar mode.
   Hover washes use `cx.hover` (bar acts are allowed in `update_hover`) and active accents.
+- `gfx::bell()` is one smooth bell silhouette (dome + rim + clapper) shared by the bar bell,
+  notification cards/toasts and both empty states, instead of the old rounded-rect blob; the empty
+  states use a smaller 2.4/1.8 scale.
 - **Custom compact bar popovers**: volume, battery and the notification bell no longer open the
   island Dashboard / big notification centre in Bar mode. `St::BarVolume` (236x140: speaker/mute
   button `Act::BarMute`, volume percentage + `Act::Slider(1)` track, then brightness percentage +
