@@ -3889,18 +3889,20 @@ impl App {
         if let Ok(region) = Region::new(&self.compositor) {
             if self.island.bar_panel_visible() {
                 let (x, y, w, h) = self.island.bar_panel_rect_for(self.panel_w);
+                let flank = appearance::shoulder(w, h).0;
                 region.add(
-                    x.floor() as i32,
+                    (x - flank).floor() as i32,
                     y.floor() as i32,
-                    w.ceil() as i32 + 1,
+                    (w + 2.0 * flank).ceil() as i32 + 1,
                     h.ceil() as i32 + 1,
                 );
             }
             if let Some((x, y, w, h)) = self.island.tray_menu_rect {
+                let flank = appearance::shoulder(w, h).0;
                 region.add(
-                    x.floor() as i32,
+                    (x - flank).floor() as i32,
                     y.floor() as i32,
-                    w.ceil() as i32 + 1,
+                    (w + 2.0 * flank).ceil() as i32 + 1,
                     h.ceil() as i32 + 1,
                 );
             }
@@ -3945,18 +3947,19 @@ impl App {
                         let gs = gfx::gscale();
                         let sw_log = self.panel_w;
                         let (mut x0, mut x1) = if self.island.bar_panel_visible() {
-                            let (rx, _, rw, _) = self.island.bar_panel_rect_for(self.panel_w);
-                            (rx, rx + rw)
+                            let (rx, _, rw, rh) = self.island.bar_panel_rect_for(self.panel_w);
+                            let flank = appearance::shoulder(rw, rh).0;
+                            (rx - flank, rx + rw + flank)
                         } else {
                             (sw_log / 2.0, sw_log / 2.0)
                         };
                         if let Some(r) = self.island.tray_bar {
-                            x0 = x0.min(r.0 - 120.0);
-                            x1 = x1.max(r.0 + r.2 + 120.0);
+                            x0 = x0.min(r.0 - 160.0);
+                            x1 = x1.max(r.0 + r.2 + 160.0);
                         }
                         if let Some((mx, _, mw, _)) = self.island.tray_menu_rect {
-                            x0 = x0.min(mx);
-                            x1 = x1.max(mx + mw);
+                            x0 = x0.min(mx - 30.0);
+                            x1 = x1.max(mx + mw + 30.0);
                         }
                         let cur = ((x0 - 6.0).max(0.0), (x1 + 6.0).min(sw_log));
                         let (dx0, dx1) = match self.prev_dmg {

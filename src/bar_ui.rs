@@ -170,17 +170,8 @@ pub fn draw_bar(
     let cw = ui::width(cx.fonts, &ui::BAR_CLOCK, &clock);
     let clock_left = surf_w / 2.0 - cw / 2.0 - 12.0;
 
-    // Persistent strip background + hairline bottom edge.
+    // Persistent strip background (no bottom hairline: attached notch popups blend into the bar).
     fill_rrect(pm, 0.0, 0.0, surf_w, BAR_H, 0.0, rgba(NOTCH_BG, 1.0));
-    fill_rrect(
-        pm,
-        0.0,
-        BAR_H - 1.0,
-        surf_w,
-        1.0,
-        0.0,
-        rgba([255, 255, 255], 0.08),
-    );
 
     // ---------------- left: workspaces + media ----------------
     let mut x = PAD_X;

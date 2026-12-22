@@ -513,25 +513,6 @@ pub fn bar_panel_state(st: St) -> bool {
     )
 }
 
-/// Open outline for a notch-style attached Top Bar popup: starts at the top-left, runs down the
-/// left side, around the rounded bottom corners and up the right side, leaving the bar-attached
-/// top edge unstroked.
-fn notch_outline_path(x: f32, y: f32, w: f32, h: f32, r: f32) -> Option<Path> {
-    if w <= 0.5 || h <= 0.5 {
-        return None;
-    }
-    let r = r.max(0.0).min(w / 2.0).min(h);
-    let k = 0.552_284_75 * r;
-    let mut pb = PathBuilder::new();
-    pb.move_to(x, y);
-    pb.line_to(x, y + h - r);
-    pb.cubic_to(x, y + h - r + k, x + r - k, y + h, x + r, y + h);
-    pb.line_to(x + w - r, y + h);
-    pb.cubic_to(x + w - r + k, y + h, x + w, y + h - r + k, x + w, y + h - r);
-    pb.line_to(x + w, y);
-    pb.finish()
-}
-
 /// QML uses `transformOrigin: Item.Center`, except omni-expanded which unfolds
 /// from the island's top edge. `h` is the *content* height (logical), so scaling content about
 /// its centre keeps it on the panel.
@@ -1611,8 +1592,12 @@ impl Island {
     pub fn bar_panel_rect_for(&self, surf_w: f32) -> (f32, f32, f32, f32) {
         let w = self.w.value();
         let (x, y) = if self.bar_mode {
+            let hcur = self.h.value();
+            let fx = crate::appearance::shoulder(w, hcur).0;
+            let room = ((surf_w - w) / 2.0).max(0.0);
+            let margin = (8.0 + fx).min(room).max(0.0);
             let x = match self.bar_panel_anchor {
-                Some(anchor) => (anchor - w / 2.0).clamp(8.0, (surf_w - w - 8.0).max(8.0)),
+                Some(anchor) => (anchor - w / 2.0).clamp(margin, (surf_w - w - margin).max(margin)),
                 None => (surf_w - w) / 2.0,
             };
             (x, crate::appearance::BAR_GAP)
@@ -1875,7 +1860,8 @@ impl Island {
         ay -= slide;
 
         if panel_a > 0.002 {
-            let shape = crate::appearance::notch_path(ax, ay, aw, ah, r);
+            let shape = crate::appearance::curved_notch_path(ax, ay, aw, ah, r);
+            let flare = crate::appearance::shoulder(aw, ah).0;
             if let Some(p) = &shape {
                 let mut paint = Paint::default();
                 paint.set_color(rgba(NOTCH_BG, panel_a));
@@ -1893,20 +1879,26 @@ impl Island {
             apply_mask_rect(
                 pm,
                 &self.mask,
-                ax * gs,
+                (ax - flare) * gs,
                 ay * gs,
-                (ax + aw) * gs,
+                (ax + aw + flare) * gs,
                 (ay + ah) * gs,
             );
             clear_outside_rect(
                 pm,
-                ax * gs,
+                (ax - flare) * gs,
                 ay * gs,
-                (ax + aw) * gs,
+                (ax + aw + flare) * gs,
                 (ay + ah) * gs,
             );
-            // Hairline outline on the sides/bottom only (no top line: it is attached to the bar).
-            if let Some(p) = notch_outline_path(ax + 0.5, ay, aw - 1.0, ah, r) {
+            // Hairline outline on the curved shoulders/sides/bottom only (no line along the bar).
+            if let Some(p) = crate::appearance::curved_notch_outline_path(
+                ax + 0.5,
+                ay,
+                aw - 1.0,
+                ah,
+                r,
+            ) {
                 let mut paint = Paint::default();
                 paint.set_color(rgba([255, 255, 255], 0.12 * panel_a));
                 paint.anti_alias = true;
@@ -9580,7 +9572,8 @@ mod tests {
         for x in [1, 10, 700, 1200, 1398] {
             assert_eq!(px(&bar_pm, x, 10)[3], 255, "bar background missing at x={x}");
         }
-        assert_eq!(px(&bar_pm, 700, 34)[3], 255);
+        // No white bottom hairline: the last bar row is the same near-black as the strip.
+        assert_eq!(&px(&bar_pm, 700, 35)[..3], &[6, 6, 8]);
         // Resting states live in the modules: the panel surface stays fully transparent.
         assert_eq!(px(&panel_pm, 700, 6)[3], 0);
         assert_eq!(px(&panel_pm, 700, 100)[3], 0);
@@ -9628,7 +9621,10 @@ mod tests {
         let (hits, bar_pm, pm) = bar_frames(&mut isl, &fx, w, panel_h, 40);
         let (rx, ry, rw, rh) = isl.bar_panel_rect_for(w);
         assert!((ry - crate::appearance::BAR_GAP).abs() < 0.01);
-        let want_x = (vol_cx - rw / 2.0).clamp(8.0, (w - rw - 8.0).max(8.0));
+        let sh_fx = crate::appearance::shoulder(rw, rh).0;
+        let room = ((w - rw) / 2.0).max(0.0);
+        let margin = (8.0 + sh_fx).min(room).max(0.0);
+        let want_x = (vol_cx - rw / 2.0).clamp(margin, (w - rw - margin).max(margin));
         assert!(
             (rx - want_x.round()).abs() < 0.6,
             "dashboard should open under volume module: x={rx}, want={want_x}, vol={vol_cx}"
@@ -9642,11 +9638,22 @@ mod tests {
         assert_eq!(px(&bar_pm, 700, 9)[3], 255);
         assert_eq!(px(&pm, (rx + 4.0) as u32, (ry + rh / 2.0) as u32)[3], 255);
         assert_eq!(px(&pm, (rx - 4.0).max(1.0) as u32, (ry + rh / 2.0) as u32)[3], 0);
-        // Notch-type attached popup: square top corners meeting the bar, rounded bottom corners.
+        // Curved-notch attached popup: the top flares out past the panel rect through concave
+        // shoulders, while the body side below the shoulder and the bottom corner stay rounded.
         assert_eq!(
             px(&pm, rx as u32, ry as u32)[3],
             255,
-            "top corner should be square/attached"
+            "top edge should be attached to the bar"
+        );
+        assert_eq!(
+            px(&pm, (rx - 6.0) as u32, ry as u32)[3],
+            255,
+            "curved shoulder should flare past the panel side at the bar edge"
+        );
+        assert_eq!(
+            px(&pm, (rx - 6.0) as u32, (ry + 60.0) as u32)[3],
+            0,
+            "below the shoulder the side should be straight"
         );
         assert_eq!(
             px(&pm, rx as u32, (ry + rh - 1.0) as u32)[3],
@@ -9661,8 +9668,12 @@ mod tests {
             .find(|h| h.act == Act::BarNotif)
             .map(|h| h.x + h.w / 2.0)
             .expect("bell hit");
-        let (nrx, _, nrw, _) = isl.bar_panel_rect_for(w);
-        let want_nx = (bell_cx - nrw / 2.0).clamp(8.0, (w - nrw - 8.0).max(8.0));
+        let (nrx, _, nrw, nrh) = isl.bar_panel_rect_for(w);
+        let n_sh_fx = crate::appearance::shoulder(nrw, nrh).0;
+        let nroom = ((w - nrw) / 2.0).max(0.0);
+        let nmargin = (8.0 + n_sh_fx).min(nroom).max(0.0);
+        let want_nx =
+            (bell_cx - nrw / 2.0).clamp(nmargin, (w - nrw - nmargin).max(nmargin));
         assert!(
             (nrx - want_nx.round()).abs() < 0.6,
             "notifications should open under bell: x={nrx}, want={want_nx}, bell={bell_cx}"
@@ -9872,7 +9883,10 @@ mod tests {
         let (rx, ry, rw, rh) = isl.bar_panel_rect_for(w);
         assert_eq!((rw, rh), (BAR_POP_W, BAR_VOLUME_H));
         assert!((ry - crate::appearance::BAR_GAP).abs() < 0.01);
-        let want_x = (vol_cx - rw / 2.0).clamp(8.0, (w - rw - 8.0).max(8.0));
+        let sh_fx = crate::appearance::shoulder(rw, rh).0;
+        let room = ((w - rw) / 2.0).max(0.0);
+        let margin = (8.0 + sh_fx).min(room).max(0.0);
+        let want_x = (vol_cx - rw / 2.0).clamp(margin, (w - rw - margin).max(margin));
         assert!((rx - want_x.round()).abs() < 0.6, "volume popover not anchored under icon");
 
         // Battery has its own compact details popover.

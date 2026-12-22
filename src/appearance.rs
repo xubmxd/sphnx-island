@@ -432,6 +432,61 @@ pub fn curved_notch_path(x: f32, y: f32, w: f32, h: f32, r: f32) -> Option<Path>
     pb.finish()
 }
 
+/// Open outline matching `curved_notch_path` without its top edge: the curved shoulders, straight
+/// sides and rounded bottom corners. Used for attached Top Bar popups (no border line along the
+/// bar join, but a hairline along the curved flare).
+pub fn curved_notch_outline_path(x: f32, y: f32, w: f32, h: f32, r: f32) -> Option<Path> {
+    if w <= 0.5 || h <= 0.5 {
+        return None;
+    }
+    let radius = r.max(0.0).min(w / 2.0).min(h / 2.0);
+    let (fx, fy) = shoulder(w, h);
+    let fx = fx.min(w / 2.0);
+    let fy = fy.min(h - radius).max(0.0);
+    let k = 0.552_284_75;
+    let (l, rr) = (x, x + w);
+    let mut pb = PathBuilder::new();
+    pb.move_to(l - fx, y);
+    // left concave shoulder, down into the straight side
+    pb.cubic_to(
+        l - fx + k * fx,
+        y,
+        l,
+        y + fy - k * fy,
+        l,
+        y + fy,
+    );
+    pb.line_to(l, y + h - radius);
+    pb.cubic_to(
+        l,
+        y + h - radius + k * radius,
+        l + radius - k * radius,
+        y + h,
+        l + radius,
+        y + h,
+    );
+    pb.line_to(rr - radius, y + h);
+    pb.cubic_to(
+        rr - radius + k * radius,
+        y + h,
+        rr,
+        y + h - radius + k * radius,
+        rr,
+        y + h - radius,
+    );
+    pb.line_to(rr, y + fy);
+    // right concave shoulder, back up to the bar edge
+    pb.cubic_to(
+        rr,
+        y + fy - k * fy,
+        rr + fx - k * fx,
+        y,
+        rr + fx,
+        y,
+    );
+    pb.finish()
+}
+
 /// Clip/mask path for the current preset.
 pub fn clip_path(preset: Appearance, x: f32, y: f32, w: f32, h: f32, r: f32) -> Option<Path> {
     match preset {

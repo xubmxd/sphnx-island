@@ -199,15 +199,20 @@ different shell layout on top of the same content renderers, not just a containe
   others centre). `bar_panel_rect_for()` clamps the panel to an 8 px screen margin.
 - **Panel motion (Top Bar has its own Waybar-style animation, not the 400 ms island morph)**:
   `BAR_MORPH` = 0.22 s `OutCubic`; content scales 0.94 -> 1.0 (not 0.45) and drops in from under
-  the bar: `BAR_GAP` is 0 and panels are **notch-style attached** tabs (square top corners meeting
-  the bar, rounded 20 px bottom corners via `appearance::notch_path`, hairline sides/bottom only);
-  `render_bar_panel` starts the panel 8 px up behind the bar (`ay -= 8 * (1 - panel_a)`, clipped by
-  the panel surface) while fading it in, and closing reverses it upward. A dropdown opens at its
-  final size immediately (`bar_open_done` jumps w/h/r on the resting -> panel transition; no
-  grow-from-pill), panel-to-panel size changes tween over 220 ms `OutCubic`, and closing holds the
-  panel dimensions while it slides/fades out before the panel surface shrinks back to 1 px. Tray
-  tooltips/menus use `TrayParams::bar_attached` for the same attached notch shape (2 px below the
-  bubble row, flush under the bar). Classic and
+  the bar: `BAR_GAP` is 0 and panels are **curved-notch attached** tabs — the join with the bar
+  flares outward through the same concave shoulders as the Curved Notch preset
+  (`appearance::curved_notch_path`, 20 px rounded bottom corners, `curved_notch_outline_path` for
+  a hairline along shoulders/sides/bottom only). The flare reaches past the panel rect, so the
+  mask/`clear_outside_rect` box, input region, horizontal anchor clamp (`8 + shoulder fx`) and
+  panel damage band all grow by `shoulder().0`. The bar itself has no bottom hairline (`bar_ui`
+  paints only the near-black strip) so the popup joins seamlessly. `render_bar_panel` starts the
+  panel 8 px up behind the bar (`ay -= 8 * (1 - panel_a)`, clipped by the panel surface) while
+  fading it in, and closing reverses it upward. A dropdown opens at its final size immediately
+  (`bar_open_done` jumps w/h/r on the resting -> panel transition; no grow-from-pill),
+  panel-to-panel size changes tween over 220 ms `OutCubic`, and closing holds the panel dimensions
+  while it slides/fades out before the panel surface shrinks back to 1 px. Tray tooltips/menus use
+  `TrayParams::bar_attached` for the same curved-notch shape (2 px below the bubble row, flush
+  under the bar). Classic and
   Notch keep the 400 ms OutQuint motion contract untouched (`morph_dur`/`morph_ease` branch);
   leaving Bar clears `bar_panel_anchor`/`bar_open_done` and restores the shared w/h/r tween
   duration/easing, and `bar_panel_rect_for` centres Classic/Notch rects instead of using the Bar
