@@ -494,12 +494,12 @@ struct App {
 }
 
 /// Configure the layer surface geometry for an appearance preset.
-fn configure_layer(layer: &LayerSurface, preset: appearance::Appearance) {
+fn configure_layer(layer: &LayerSurface, preset: appearance::Appearance, bar_h: f32) {
     if preset.is_bar() {
         // Full output width: two opposite anchors + width 0 asks the compositor for the width in
-        // the configure event; height stays the fixed logical surface height.
+        // the configure event; height is the configurable Top Bar height.
         layer.set_anchor(Anchor::TOP | Anchor::LEFT | Anchor::RIGHT);
-        layer.set_size(0, appearance::BAR_H.ceil() as u32);
+        layer.set_size(0, bar_h.clamp(28.0, 56.0).ceil() as u32);
     } else {
         layer.set_anchor(Anchor::TOP);
         layer.set_size(SURF_W, SURF_H);
@@ -1012,16 +1012,17 @@ impl App {
     fn apply_config(&mut self) {
         let c = config::get();
         let appearance_changed = self.cfg.appearance != c.appearance;
+        let bar_height_changed = (self.cfg.bar_height - c.bar_height).abs() > 0.01;
         let was_bar = self.cfg.appearance.is_bar();
         let saver_changed = self.cfg.power_saver != c.power_saver;
         let bubble_before = self.cfg.update_bubble;
         self.cfg = c.clone();
-        if appearance_changed {
-            let now_bar = c.appearance.is_bar();
+        let now_bar = c.appearance.is_bar();
+        if appearance_changed || bar_height_changed {
             // the cached destination carries the previous preset's dimensions/radius
             self.island.invalidate_target();
             self.prev_dmg = None;
-            if was_bar != now_bar {
+            if appearance_changed && was_bar != now_bar {
                 if was_bar {
                     if matches!(
                         self.island.state,
@@ -1041,13 +1042,18 @@ impl App {
                 self.layer.commit();
                 self.apply_kb_focus();
             }
-            if self.configured {
-                // Layer geometry: fixed centred buffer for Classic/Notch; fixed BAR_H full-width
-                // strip for the Top Bar. Only entering/leaving the Top Bar changes the surface
-                // size, so only then wait for the compositor's configure before drawing.
-                configure_layer(&self.layer, c.appearance);
+            if self.configured && (appearance_changed || now_bar) {
+                // Layer geometry: fixed centred buffer for Classic/Notch; full-width adjustable
+                // strip for the Top Bar. Height changes while in Bar also reconfigure the bar
+                // surface and move the panel surface's top margin.
+                configure_layer(&self.layer, c.appearance, c.bar_height);
                 self.layer.commit();
-                if was_bar != now_bar {
+                if now_bar || was_bar {
+                    self.panel_layer
+                        .set_margin(c.bar_height.clamp(28.0, 56.0).ceil() as i32, 0, 0, 0);
+                    self.panel_layer.commit();
+                }
+                if was_bar != now_bar || bar_height_changed {
                     self.configured = false;
                     self.frame_pending = false;
                 } else {
@@ -3839,7 +3845,7 @@ impl App {
                             self.panel_w,
                             self.panel_h,
                         );
-                        let off = appearance::BAR_H;
+                        let off = self.cfg.bar_height;
                         for h in &mut ph {
                             h.y += off;
                         }
@@ -3881,7 +3887,7 @@ impl App {
                 0,
                 0,
                 self.surf_w.ceil() as i32,
-                appearance::BAR_H.ceil() as i32,
+                self.cfg.bar_height.ceil() as i32,
             );
             self.layer
                 .wl_surface()
@@ -6031,7 +6037,7 @@ impl PointerHandler for App {
             let panel_event = self.cfg.appearance.is_bar()
                 && ev.surface.id() == self.panel_layer.wl_surface().id();
             let py = if panel_event {
-                ev.position.1 + appearance::BAR_H as f64
+                ev.position.1 + self.cfg.bar_height as f64
             } else {
                 ev.position.1
             };
@@ -6624,7 +6630,7 @@ fn main() {
         .map(|m| m.get_fractional_scale(&surface, &qh, ()));
     let layer =
         layer_shell.create_layer_surface(&qh, surface, Layer::Top, Some("custom-island"), None);
-    configure_layer(&layer, cfg.appearance);
+    configure_layer(&layer, cfg.appearance, cfg.bar_height);
     layer.set_keyboard_interactivity(KeyboardInteractivity::None);
     layer.commit();
 
@@ -6645,7 +6651,7 @@ fn main() {
         layer_shell.create_layer_surface(&qh, panel_surface, Layer::Top, Some("custom-island"), None);
     panel_layer.set_anchor(Anchor::TOP | Anchor::LEFT | Anchor::RIGHT);
     panel_layer.set_size(0, 1);
-    panel_layer.set_margin(appearance::BAR_H.ceil() as i32, 0, 0, 0);
+    panel_layer.set_margin(cfg.bar_height.clamp(28.0, 56.0).ceil() as i32, 0, 0, 0);
     // Ignore the bar's exclusive zone: the panel is positioned purely by its top margin.
     panel_layer.set_exclusive_zone(-1);
     panel_layer.set_keyboard_interactivity(KeyboardInteractivity::None);

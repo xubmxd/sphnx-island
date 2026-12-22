@@ -138,14 +138,16 @@ unscaled pixels with Classic's own numbers. The config key is `appearance` (`"cl
 different shell layout on top of the same content renderers, not just a container skin:
 
 - **Two layer surfaces (do not merge them back into one).** The bar surface (`self.layer`,
-  namespace `custom-island`, anchored `TOP | LEFT | RIGHT`, requested height `BAR_H` = 36,
-  exclusive zone 36) is a fixed full-width strip that **never resizes when panels open or
+  namespace `custom-island`, anchored `TOP | LEFT | RIGHT`, requested height
+  `cfg.bar_height` — default `BAR_H` = 36, configurable 36/40/44 via `C_BAR_HEIGHT`, exclusive
+  zone = bar height) is a fixed full-width strip that **never resizes when panels open or
   close**. The panel surface (`self.panel_layer`, same namespace, anchored `TOP | LEFT | RIGHT`
-  with `margin_top = BAR_H` and `exclusive_zone = -1` so it ignores the bar's zone) sits below
-  it and hosts every dropdown panel plus tray tooltips/menus. A single full-width surface that
+  with `margin_top = bar_height` and `exclusive_zone = -1` so it ignores the bar's zone) sits
+  below it and hosts every dropdown panel plus tray tooltips/menus. Changing `bar_height` in
+  Settings reconfigures the bar surface and moves the panel margin (then waits for configure). A single full-width surface that
   grew/shrunk with panels made Hyprland's layer animation flex the whole top bar on every open
   (`animation = layers`); the bar strip must keep its geometry constant. Panel local y=0 is the
-  screen's y=BAR_H (`rect()` returns the panel's local rect starting at `BAR_GAP` = 0).
+  screen's y=`cfg.bar_height` (`rect()` returns the panel's local rect starting at `BAR_GAP` = 0).
 - **Panel surface lifecycle**: at startup it is committed as a 1 px transparent strip and stays
   mapped. `draw_inner_bar` grows it on demand (`panel_layer.set_size(0, ceil(need))` +
   `panel_configured = false`, wait for configure) for a dropdown (`bar_panel_target_bottom()` +
@@ -170,10 +172,17 @@ different shell layout on top of the same content renderers, not just a containe
   (`TimerExpand`), agent status ring (`AgentBubble`), updates arrow (`BarUpdates`), then the
   tray bubbles via `tray_ui::draw_bubbles` (its `TrayParams::surf_w` clamps the menu;
   `draw_popups` renders tooltip/menu on the panel surface with a vertically translated `cy`).
-  When `islands.lyrics` is on and the backend has/loading lyrics, a lyrics pill follows the media
-  pill (`Act::BarLyrics`, current synced line or "Searching lyrics…", click opens the player). It
-  uses all the room up to the centre clock (no fixed small cap); the media title yields space
-  (max 120 px) when lyrics are shown.
+  Modules can be hidden from Settings (`cfg.bar_workspaces`, `bar_media`, `bar_lyrics`,
+  `bar_clock`, `bar_volume`, `bar_brightness`, `bar_battery`, `bar_notifications`,
+  `bar_settings`) and `cfg.bar_labels` hides the percentage text next to volume/brightness/battery
+  (icon-only compact modules).
+  When `islands.lyrics` and `cfg.bar_lyrics` are on and the backend has/loading lyrics, a lyrics
+  pill follows the media pill (`Act::BarLyrics`, current synced line or "Searching lyrics…", click
+  opens the player). It uses all the room up to the centre clock (no fixed small cap); the media
+  title yields space (max 120 px) when lyrics are shown. Line changes use the same animation as
+  the Classic lyrics pill (`lyr_y`/`lyr_a` tweens: previous line slides up 22 px and fades out,
+  new line rises from below; 260 ms y / 220 ms alpha OutCubic); the pill width covers the wider of
+  current/previous line during the transition. The module can be hidden with `cfg.bar_lyrics`.
   The media visualizer runs off `cx.vis_phase`, and `vis_active()` includes the Top Bar while a
   track is playing so the 16 ms `TimerEv::Vis` redraw loop keeps the bar pill animating even when
   no island panel is open (`on_mpris` also redraws the bar for non-position changes).

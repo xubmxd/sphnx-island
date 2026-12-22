@@ -1813,14 +1813,20 @@ impl Island {
     /// Top Bar bar surface: the persistent full-width strip, its modules and tray bubbles.
     /// Hits are in bar-surface coordinates (x = screen x, y = screen y from 0 to BAR_H).
     pub fn render_bar_strip(&mut self, pm: &mut Pixmap, cx: &Ctx) -> Vec<Hit> {
-        use crate::appearance::BAR_H;
+        let bar_h = cx.cfg.bar_height.clamp(28.0, 56.0);
         let mut hits = Vec::new();
+        let lyrics_anim = (
+            self.lyr_y.value(),
+            self.lyr_a.value(),
+            self.lyr_prev.as_str(),
+        );
         let layout = crate::bar_ui::draw_bar(
             pm,
             cx,
             self.surf_w,
             self.state,
             self.bar_controls_brightness,
+            lyrics_anim,
             &mut hits,
         );
         self.bar_layout = layout;
@@ -1842,7 +1848,7 @@ impl Island {
                 .collect();
             let p = tray_ui::TrayParams {
                 right: layout.tray_right,
-                cy: BAR_H / 2.0,
+                cy: bar_h / 2.0,
                 appear: &appear,
                 tip_a: self.tray_tip.value(),
                 tip_idx: self.tray_tip_idx,
@@ -1867,7 +1873,7 @@ impl Island {
         surf_w: f32,
         _surf_h: f32,
     ) -> Vec<Hit> {
-        use crate::appearance::{BAR_H, BAR_PANEL_RADIUS, NOTCH_BG};
+        use crate::appearance::{BAR_PANEL_RADIUS, NOTCH_BG};
         let mut hits = Vec::new();
         let (ax, mut ay, aw, ah) = self.bar_panel_rect_for(surf_w);
         let r = self.r.value().min(BAR_PANEL_RADIUS);
@@ -1943,7 +1949,7 @@ impl Island {
         if !cx.tray.items.is_empty() && (self.tray_tip.value() > 0.01 || self.tray_menu_a.value() > 0.01) {
             let p = tray_ui::TrayParams {
                 right: self.tray_right,
-                cy: BAR_H / 2.0 - BAR_H,
+                cy: -18.0,
                 appear: &[],
                 tip_a: self.tray_tip.value(),
                 tip_idx: self.tray_tip_idx,
@@ -9983,6 +9989,88 @@ mod tests {
         assert!(hits.iter().any(|h| h.act == Act::Dismiss(2)));
         assert!(hits.iter().any(|h| h.act == Act::ClearAll));
         assert!(!hits.iter().any(|h| h.act == Act::OpenDashboard));
+    }
+
+    #[test]
+    fn top_bar_lyrics_animates_line_changes_like_the_island_pill() {
+        let _g = crate::gfx::lock_render();
+        crate::gfx::set_gscale(1.0);
+        let mut fx = Fx::new(crate::appearance::Appearance::Bar);
+        fx.cfg.islands.lyrics = true;
+        fx.lyrics.has = true;
+        fx.lyrics.line = "First line".into();
+        let w = 1500.0f32;
+        let mut isl = Island::new();
+        isl.set_surf_size(w, crate::appearance::BAR_H);
+        isl.set_state(St::Idle, &fx.now);
+        let mut pm = Pixmap::new(w as u32, crate::appearance::BAR_H as u32).unwrap();
+        for _ in 0..40 {
+            let cx = fx.ctx();
+            isl.retarget(&cx);
+            isl.step(1.0 / 60.0);
+            pm.data_mut().fill(0);
+            let _ = isl.render_bar_strip(&mut pm, &cx);
+        }
+        assert!((isl.lyr_a.value() - 1.0).abs() < 1e-6);
+        fx.lyrics.line = "Second line".into();
+        let cx = fx.ctx();
+        isl.retarget(&cx);
+        assert_eq!(isl.lyr_prev, "First line");
+        assert!(isl.lyr_y.value() < 0.01 && isl.lyr_a.value() < 0.01);
+        isl.step(1.0 / 60.0);
+        let y = isl.lyr_y.value();
+        let a = isl.lyr_a.value();
+        assert!(y > 0.0 && y < 1.0, "lyrics y tween not running: {y}");
+        assert!(a > 0.0 && a < 1.0, "lyrics alpha tween not running: {a}");
+        for _ in 0..30 {
+            isl.step(1.0 / 60.0);
+        }
+        assert!(isl.lyr_y.done() && isl.lyr_a.done());
+    }
+
+    #[test]
+    fn top_bar_customization_toggles_modules_labels_and_height() {
+        let _g = crate::gfx::lock_render();
+        crate::gfx::set_gscale(1.0);
+        let mut fx = Fx::new(crate::appearance::Appearance::Bar);
+        fx.cfg.bar_height = 44.0;
+        fx.cfg.bar_media = false;
+        fx.cfg.bar_lyrics = false;
+        fx.cfg.bar_volume = false;
+        fx.cfg.bar_brightness = false;
+        fx.cfg.bar_labels = false;
+        fx.cfg.islands.lyrics = true;
+        fx.lyrics.has = true;
+        fx.lyrics.line = "A line".into();
+        let w = 1500.0f32;
+        let mut isl = Island::new();
+        isl.set_surf_size(w, 44.0);
+        isl.set_state(St::Idle, &fx.now);
+        let mut pm = Pixmap::new(w as u32, 44).unwrap();
+        let cx = fx.ctx();
+        let mut hits = Vec::new();
+        for _ in 0..40 {
+            isl.retarget(&cx);
+            isl.step(1.0 / 60.0);
+            pm.data_mut().fill(0);
+            hits = isl.render_bar_strip(&mut pm, &cx);
+        }
+        for gone in [
+            Act::BarMedia,
+            Act::BarLyrics,
+            Act::BarVolume,
+            Act::BarBrightness,
+        ] {
+            assert!(
+                !hits.iter().any(|h| h.act == gone),
+                "module {gone:?} should be hidden"
+            );
+        }
+        assert!(hits.iter().any(|h| h.act == Act::BarCalendar));
+        assert!(hits.iter().any(|h| h.act == Act::BarNotif));
+        assert!(hits.iter().all(|h| (h.h - 44.0).abs() < 1e-4));
+        // The taller background fills the configured height.
+        assert_eq!(px(&pm, 10, 43)[3], 255);
     }
 
 }

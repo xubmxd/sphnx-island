@@ -54,6 +54,19 @@ pub struct Config {
     pub appearance: Appearance,
     /// use pywal's palette from ~/.cache/wal/colors.json; off = Tide fallback colours
     pub pywal: bool,
+    /// Top Bar geometry and module visibility (Appearance::Bar only)
+    pub bar_height: f32,
+    pub bar_workspaces: bool,
+    pub bar_media: bool,
+    pub bar_lyrics: bool,
+    pub bar_clock: bool,
+    pub bar_volume: bool,
+    pub bar_brightness: bool,
+    pub bar_battery: bool,
+    pub bar_notifications: bool,
+    pub bar_settings: bool,
+    /// show percentage labels next to the volume / brightness / battery icons
+    pub bar_labels: bool,
     pub tray_enabled: bool,
     /// tray apps hidden by their `Id`
     pub tray_hidden: Vec<String>,
@@ -87,6 +100,17 @@ impl Default for Config {
             update_bubble: true,
             appearance: Appearance::Classic,
             pywal: true,
+            bar_height: 36.0,
+            bar_workspaces: true,
+            bar_media: true,
+            bar_lyrics: true,
+            bar_clock: true,
+            bar_volume: true,
+            bar_brightness: true,
+            bar_battery: true,
+            bar_notifications: true,
+            bar_settings: true,
+            bar_labels: true,
             tray_enabled: true,
             tray_hidden: vec!["nm-applet".to_string()],
             wallpaper_dir: "~/Pictures/wallpapers".to_string(),
@@ -203,17 +227,28 @@ pub const T_MUSIC_HOVER: u8 = 14;
 pub const T_POWER_SAVER: u8 = 15;
 pub const T_CLOCK_DATE: u8 = 16;
 pub const T_UPDATE_BUBBLE: u8 = 17;
-pub const TOGGLES: usize = 18;
+pub const T_BAR_WORKSPACES: u8 = 18;
+pub const T_BAR_MEDIA: u8 = 19;
+pub const T_BAR_LYRICS: u8 = 20;
+pub const T_BAR_CLOCK: u8 = 21;
+pub const T_BAR_VOLUME: u8 = 22;
+pub const T_BAR_BRIGHTNESS: u8 = 23;
+pub const T_BAR_BATTERY: u8 = 24;
+pub const T_BAR_NOTIFICATIONS: u8 = 25;
+pub const T_BAR_SETTINGS: u8 = 26;
+pub const T_BAR_LABELS: u8 = 27;
+pub const TOGGLES: usize = 28;
 /// Live system toggle for NTP (not persisted).
 pub const T_NTP: u8 = 97;
-pub const X_WALLPAPER: u8 = 20;
-pub const X_GIF: u8 = 21;
-pub const X_AGENT_CMD: u8 = 22;
-pub const X_THEME_INSTALL: u8 = 23;
-pub const X_TRAY_HIDDEN: u8 = 24;
-pub const X_TIMER_PRESETS: u8 = 25;
+pub const X_WALLPAPER: u8 = 60;
+pub const X_GIF: u8 = 61;
+pub const X_AGENT_CMD: u8 = 62;
+pub const X_THEME_INSTALL: u8 = 63;
+pub const X_TRAY_HIDDEN: u8 = 64;
+pub const X_TIMER_PRESETS: u8 = 65;
 pub const C_APPEARANCE: u8 = 30;
 pub const C_NOTIF_TIMEOUT: u8 = 31;
+pub const C_BAR_HEIGHT: u8 = 32;
 /// Live system toggles (not persisted in config.json).
 pub const T_WIFI: u8 = 100;
 pub const T_BT: u8 = 101;
@@ -406,6 +441,73 @@ pub const CATEGORIES: [Category; 12] = [
         rows: &[
             rh(RowKind::Choice, "Appearance", C_APPEARANCE, "Classic, Notch, Curved Notch or Top Bar"),
             rh(RowKind::Toggle, "Pywal colors", T_PYWAL, "Follow the pywal wallpaper palette"),
+            r(RowKind::Section, "TOP BAR", 0),
+            rh(
+                RowKind::Choice,
+                "Top Bar height",
+                C_BAR_HEIGHT,
+                "36 (normal), 40 or 44 px tall",
+            ),
+            rh(
+                RowKind::Toggle,
+                "Top Bar: workspaces",
+                T_BAR_WORKSPACES,
+                "Workspace pills on the left",
+            ),
+            rh(
+                RowKind::Toggle,
+                "Top Bar: media",
+                T_BAR_MEDIA,
+                "Current track pill and visualizer",
+            ),
+            rh(
+                RowKind::Toggle,
+                "Top Bar: lyrics",
+                T_BAR_LYRICS,
+                "Synced lyric line beside the media pill",
+            ),
+            rh(
+                RowKind::Toggle,
+                "Top Bar: clock",
+                T_BAR_CLOCK,
+                "Date and time in the centre",
+            ),
+            rh(
+                RowKind::Toggle,
+                "Top Bar: volume",
+                T_BAR_VOLUME,
+                "Speaker module and volume slider popover",
+            ),
+            rh(
+                RowKind::Toggle,
+                "Top Bar: brightness",
+                T_BAR_BRIGHTNESS,
+                "Sun module and brightness slider popover",
+            ),
+            rh(
+                RowKind::Toggle,
+                "Top Bar: battery",
+                T_BAR_BATTERY,
+                "Battery module and details popover",
+            ),
+            rh(
+                RowKind::Toggle,
+                "Top Bar: notifications",
+                T_BAR_NOTIFICATIONS,
+                "Bell module and compact notification list",
+            ),
+            rh(
+                RowKind::Toggle,
+                "Top Bar: settings",
+                T_BAR_SETTINGS,
+                "Settings sliders button on the right",
+            ),
+            rh(
+                RowKind::Toggle,
+                "Top Bar: percentage labels",
+                T_BAR_LABELS,
+                "Show numeric % beside volume, brightness and battery",
+            ),
         ],
     },
     Category {
@@ -833,6 +935,16 @@ pub fn toggle_value(c: &Config, id: u8) -> bool {
         T_POWER_SAVER => c.power_saver,
         T_CLOCK_DATE => c.clock_date,
         T_UPDATE_BUBBLE => c.update_bubble,
+        T_BAR_WORKSPACES => c.bar_workspaces,
+        T_BAR_MEDIA => c.bar_media,
+        T_BAR_LYRICS => c.bar_lyrics,
+        T_BAR_CLOCK => c.bar_clock,
+        T_BAR_VOLUME => c.bar_volume,
+        T_BAR_BRIGHTNESS => c.bar_brightness,
+        T_BAR_BATTERY => c.bar_battery,
+        T_BAR_NOTIFICATIONS => c.bar_notifications,
+        T_BAR_SETTINGS => c.bar_settings,
+        T_BAR_LABELS => c.bar_labels,
         _ => false,
     }
 }
@@ -857,6 +969,16 @@ pub fn toggle_set(c: &mut Config, id: u8, v: bool) {
         T_POWER_SAVER => c.power_saver = v,
         T_CLOCK_DATE => c.clock_date = v,
         T_UPDATE_BUBBLE => c.update_bubble = v,
+        T_BAR_WORKSPACES => c.bar_workspaces = v,
+        T_BAR_MEDIA => c.bar_media = v,
+        T_BAR_LYRICS => c.bar_lyrics = v,
+        T_BAR_CLOCK => c.bar_clock = v,
+        T_BAR_VOLUME => c.bar_volume = v,
+        T_BAR_BRIGHTNESS => c.bar_brightness = v,
+        T_BAR_BATTERY => c.bar_battery = v,
+        T_BAR_NOTIFICATIONS => c.bar_notifications = v,
+        T_BAR_SETTINGS => c.bar_settings = v,
+        T_BAR_LABELS => c.bar_labels = v,
         _ => {}
     }
 }
@@ -879,6 +1001,7 @@ pub fn text_get(c: &Config, id: u8) -> String {
 
 /// Current display label of a `RowKind::Choice` setting.
 const TIMEOUT_CHOICES: [u32; 4] = [2500, 5000, 8000, 12000];
+const BAR_HEIGHT_CHOICES: [f32; 3] = [36.0, 40.0, 44.0];
 
 fn timeout_label(ms: u32) -> String {
     if ms % 1000 == 0 {
@@ -892,6 +1015,7 @@ pub fn choice_get(c: &Config, id: u8) -> String {
     match id {
         C_APPEARANCE => c.appearance.label().to_string(),
         C_NOTIF_TIMEOUT => timeout_label(c.notification_timeout_ms),
+        C_BAR_HEIGHT => format!("{} px", c.bar_height.round() as i32),
         _ => String::new(),
     }
 }
@@ -906,6 +1030,13 @@ pub fn choice_cycle(c: &mut Config, id: u8) {
                 .position(|v| *v == c.notification_timeout_ms)
                 .unwrap_or(0);
             c.notification_timeout_ms = TIMEOUT_CHOICES[(cur + 1) % TIMEOUT_CHOICES.len()];
+        }
+        C_BAR_HEIGHT => {
+            let cur = BAR_HEIGHT_CHOICES
+                .iter()
+                .position(|v| (*v - c.bar_height).abs() < 0.01)
+                .unwrap_or(0);
+            c.bar_height = BAR_HEIGHT_CHOICES[(cur + 1) % BAR_HEIGHT_CHOICES.len()];
         }
         _ => {}
     }
@@ -964,8 +1095,19 @@ fn reset_id(c: &mut Config, id: u8) -> bool {
         T_AGENT_AUTO => c.agent_auto = d.agent_auto,
         T_AGENT_FULL => c.agent_full_access = d.agent_full_access,
         T_POWER_SAVER => c.power_saver = d.power_saver,
+        T_BAR_WORKSPACES => c.bar_workspaces = d.bar_workspaces,
+        T_BAR_MEDIA => c.bar_media = d.bar_media,
+        T_BAR_LYRICS => c.bar_lyrics = d.bar_lyrics,
+        T_BAR_CLOCK => c.bar_clock = d.bar_clock,
+        T_BAR_VOLUME => c.bar_volume = d.bar_volume,
+        T_BAR_BRIGHTNESS => c.bar_brightness = d.bar_brightness,
+        T_BAR_BATTERY => c.bar_battery = d.bar_battery,
+        T_BAR_NOTIFICATIONS => c.bar_notifications = d.bar_notifications,
+        T_BAR_SETTINGS => c.bar_settings = d.bar_settings,
+        T_BAR_LABELS => c.bar_labels = d.bar_labels,
         C_APPEARANCE => c.appearance = d.appearance,
         C_NOTIF_TIMEOUT => c.notification_timeout_ms = d.notification_timeout_ms,
+        C_BAR_HEIGHT => c.bar_height = d.bar_height,
         X_WALLPAPER => c.wallpaper_dir = d.wallpaper_dir,
         X_GIF => c.gif_dir = d.gif_dir,
         X_AGENT_CMD => c.agent_cmd = d.agent_cmd,
