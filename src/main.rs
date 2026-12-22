@@ -1023,6 +1023,12 @@ impl App {
             self.prev_dmg = None;
             if was_bar != now_bar {
                 if was_bar {
+                    if matches!(
+                        self.island.state,
+                        St::BarVolume | St::BarBattery | St::BarNotifs
+                    ) {
+                        self.go_resting();
+                    }
                     self.hide_panel_surface();
                 } else {
                     self.ensure_panel_alloc();
@@ -1312,7 +1318,12 @@ impl App {
             self.vol = v;
             self.muted = m;
             if changed {
-                if matches!(self.island.state, St::Dashboard | St::Settings) {
+                if self.cfg.appearance.is_bar()
+                    || matches!(
+                        self.island.state,
+                        St::Dashboard | St::Settings | St::BarVolume
+                    )
+                {
                     self.redraw();
                 } else {
                     self.show_osd(OsdKind::Volume, v);
@@ -2231,6 +2242,10 @@ impl App {
                         | Act::BarUpdates
                         | Act::AgentBubble
                         | Act::TimerExpand
+                        | Act::BarMute
+                        | Act::Slider(_)
+                        | Act::ClearAll
+                        | Act::Dismiss(_)
                 )
             })
         };
@@ -3359,7 +3374,7 @@ impl App {
         let cur = self.island.state;
         if !self.pill_active() {
             self.nret = match cur {
-                St::Idle | St::Omni | St::Notifications => cur,
+                St::Idle | St::Omni | St::Notifications | St::BarNotifs => cur,
                 _ => self.island.resting(),
             };
         }
@@ -3377,6 +3392,10 @@ impl App {
         } else if self.island.state == St::NotificationExpanded && self.store.latest.is_none() {
             return self.go_nret();
         }
+        if self.island.state == St::BarNotifs {
+            // the compact popover height follows the visible notification count
+            self.island.invalidate_target();
+        }
         self.redraw();
     }
 
@@ -3385,7 +3404,10 @@ impl App {
             Msg::Notify(n) => {
                 self.store.add(n);
                 if self.cfg.dnd || !self.cfg.notification_popups {
-                    if self.island.state == St::Notifications {
+                    if self.island.state == St::BarNotifs {
+                        self.island.invalidate_target();
+                    }
+                    if matches!(self.island.state, St::Notifications | St::BarNotifs) {
                         self.redraw();
                     }
                 } else {
@@ -4541,10 +4563,10 @@ impl App {
                 }
             }
             Some(Act::BarNotif) => {
-                if self.island.state == St::Notifications {
+                if self.island.state == St::BarNotifs {
                     self.go_resting();
                 } else {
-                    self.go(St::Notifications);
+                    self.go(St::BarNotifs);
                 }
             }
             Some(Act::BarSettings) => {
@@ -4555,20 +4577,23 @@ impl App {
                 }
             }
             Some(Act::BarVolume) => {
-                self.island.set_bar_dashboard_anchor(false);
-                if self.island.state == St::Dashboard {
+                if self.island.state == St::BarVolume {
                     self.go_resting();
                 } else {
-                    self.go(St::Dashboard);
+                    self.go(St::BarVolume);
                 }
             }
             Some(Act::BarBattery) => {
-                self.island.set_bar_dashboard_anchor(true);
-                if self.island.state == St::Dashboard {
+                if self.island.state == St::BarBattery {
                     self.go_resting();
                 } else {
-                    self.go(St::Dashboard);
+                    self.go(St::BarBattery);
                 }
+            }
+            Some(Act::BarMute) => {
+                self.muted = !self.muted;
+                sys::toggle_mute();
+                self.redraw();
             }
             Some(Act::BarUpdates) => {
                 if self.dash.update_count > 0 || self.dash.update_running {
@@ -5449,6 +5474,9 @@ impl App {
             }
             Some(Act::ClearAll) => {
                 self.store.clear();
+                if self.island.state == St::BarNotifs {
+                    self.island.invalidate_target();
+                }
                 self.redraw();
             }
             None => {}
@@ -6053,6 +6081,14 @@ impl PointerHandler for App {
                         self.schedule(250, TimerEv::HoverCollapse(self.hgen));
                     }
                 }
+                PointerEventKind::Press { button, .. } if button == BTN_MIDDLE => {
+                    let hit = self.hits.iter().find(|h| h.contains(pos.0, pos.1)).copied();
+                    if hit.map(|h| h.act) == Some(Act::BarVolume) {
+                        self.muted = !self.muted;
+                        sys::toggle_mute();
+                        self.redraw();
+                    }
+                }
                 PointerEventKind::Press { button, .. } if button == BTN_LEFT => {
                     let hit = self.hits.iter().find(|h| h.contains(pos.0, pos.1)).copied();
                     if self.island.state == St::GifPicker
@@ -6090,7 +6126,10 @@ impl PointerHandler for App {
                             }
                         }
                     }
-                    if matches!(self.island.state, St::Dashboard | St::Settings) {
+                    if matches!(
+                        self.island.state,
+                        St::Dashboard | St::Settings | St::BarVolume
+                    ) {
                         if let Some(h) = hit {
                             if let Act::Slider(k) = h.act {
                                 let cur = if k == 0 {
@@ -6223,6 +6262,17 @@ impl PointerHandler for App {
                         self.tray_scroll(i as usize, horizontal.absolute, vertical.absolute);
                         continue;
                     }
+                    if under == Some(Act::BarVolume) || self.island.state == St::BarVolume {
+                        let d = if vertical.discrete != 0 {
+                            vertical.discrete as f32
+                        } else {
+                            vertical.absolute as f32
+                        };
+                        if d != 0.0 {
+                            sys::volume_step(if d > 0.0 { -3 } else { 3 });
+                        }
+                        continue;
+                    }
                     if matches!(self.island.state, St::OmniExpanded | St::MusicExpanded) {
                         let d = if vertical.discrete != 0 {
                             vertical.discrete as f32
@@ -6281,7 +6331,7 @@ impl PointerHandler for App {
                             self.wall.step(if d > 0.0 { 1 } else { -1 }, &tx);
                             self.redraw();
                         }
-                    } else if self.island.state == St::Notifications {
+                    } else if matches!(self.island.state, St::Notifications | St::BarNotifs) {
                         let d = if vertical.discrete != 0 {
                             vertical.discrete as f32 * 40.0
                         } else {

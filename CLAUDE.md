@@ -176,6 +176,14 @@ different shell layout on top of the same content renderers, not just a containe
   track is playing so the 16 ms `TimerEv::Vis` redraw loop keeps the bar pill animating even when
   no island panel is open (`on_mpris` also redraws the bar for non-position changes).
   Hover washes use `cx.hover` (bar acts are allowed in `update_hover`) and active accents.
+- **Custom compact bar popovers**: volume, battery and the notification bell no longer open the
+  island Dashboard / big notification centre in Bar mode. `St::BarVolume` (236x92: speaker/mute
+  button `Act::BarMute`, percentage and `Act::Slider(1)` volume track), `St::BarBattery`
+  (236x108: level, charging/remaining and health/cycles) and `St::BarNotifs` (330 wide, compact
+  newest-first rows with Dismiss/Clear all and wheel scrolling) are drawn in `island.rs` and
+  anchored under their modules. Volume module also accepts wheel (step volume) and middle-click
+  (mute); leaving Bar closes these popovers and restores the resting island state. Dashboard is
+  still reachable via IPC but is not triggered from the bar.
 - **Resting island states live in the bar modules, not in a panel.** `bar_panel_state()` is
   false for Idle, Omni, MusicCompact, Lyrics, Visualizer and TimerCompact; `draw_incoming` /
   `draw_outgoing` skip them in Bar mode, and `render_bar_panel` draws no panel unless

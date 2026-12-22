@@ -69,7 +69,7 @@ fn sliders_icon(pm: &mut Pixmap, cx: f32, cy: f32, c: Color) {
     }
 }
 
-fn battery_icon(pm: &mut Pixmap, cx: f32, cy: f32, pct: u32, charging: bool, th: &Theme) {
+pub(crate) fn battery_icon(pm: &mut Pixmap, cx: f32, cy: f32, pct: u32, charging: bool, th: &Theme) {
     let col = if charging { th.c[2] } else { th.c[15] };
     let (x, y, w, h) = (cx - 9.0, cy - 5.0, 16.0, 10.0);
     stroke_rrect(

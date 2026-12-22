@@ -60,6 +60,10 @@ pub enum St {
     Settings,
     AgentChat,
     Updates,
+    /// Top Bar compact popovers (custom Waybar-style components, not the island Dashboard).
+    BarVolume,
+    BarBattery,
+    BarNotifs,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -105,6 +109,9 @@ impl St {
             St::Settings => "settings",
             St::AgentChat => "agent-chat",
             St::Updates => "updates",
+            St::BarVolume => "bar-volume",
+            St::BarBattery => "bar-battery",
+            St::BarNotifs => "bar-notifs",
         }
     }
 }
@@ -217,6 +224,8 @@ pub enum Act {
     BarBattery,
     /// Top bar: open / close the updates panel.
     BarUpdates,
+    /// Top bar compact popover: mute toggle in the volume popover.
+    BarMute,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -415,8 +424,6 @@ pub struct Island {
     bar_layout: crate::bar_ui::BarLayout,
     /// Top Bar: horizontal anchor for the currently open/held dropdown panel.
     bar_panel_anchor: Option<f32>,
-    /// Top Bar: Dashboard opens under the battery module when it was triggered from there.
-    bar_dash_battery: bool,
     // agent: bubble entrance (300 ms OutQuint), chat transcript scroll, hit rects
     agent_appear: Tween,
     pub agent_scroll: f32,
@@ -440,6 +447,21 @@ pub struct Island {
 
 const OMNI_PAD: f32 = 32.0;
 const GAP: f32 = 12.0;
+/// Top Bar compact popover sizes.
+const BAR_POP_W: f32 = 236.0;
+const BAR_VOLUME_H: f32 = 92.0;
+const BAR_BATTERY_H: f32 = 108.0;
+const BAR_NOTIF_W: f32 = 330.0;
+const BAR_NOTIF_HEADER: f32 = 44.0;
+const BAR_NOTIF_ROW: f32 = 56.0;
+
+fn bar_notif_height(cx: &Ctx) -> f32 {
+    if cx.notifs.is_empty() {
+        132.0
+    } else {
+        BAR_NOTIF_HEADER + cx.notifs.len().min(4) as f32 * BAR_NOTIF_ROW + 8.0
+    }
+}
 /// Matches the QML `Behavior` duration for the island rect and its content.
 const MORPH: f32 = 0.4;
 /// Top Bar dropdown motion: a snappy 220 ms OutCubic drop-in/slide-up (unlike the island's
@@ -478,6 +500,7 @@ fn z_rank(st: St) -> u8 {
         | St::Updates => 10,
         St::AgentChat => 11,
         St::Settings => 12,
+        St::BarVolume | St::BarBattery | St::BarNotifs => 13,
     }
 }
 
@@ -599,7 +622,6 @@ impl Island {
             tray_right: 0.0,
             bar_layout: crate::bar_ui::BarLayout::default(),
             bar_panel_anchor: None,
-            bar_dash_battery: false,
             surf_w: SURF_W as f32,
             surf_h: SURF_H as f32,
             bar_mode: false,
@@ -628,23 +650,14 @@ impl Island {
         crate::appearance::BAR_GAP + self.h.to
     }
 
-    /// Remember whether the Dashboard was opened from the battery module (otherwise it opens
-    /// under the volume module).
-    pub fn set_bar_dashboard_anchor(&mut self, battery: bool) {
-        self.bar_dash_battery = battery;
-    }
-
     fn bar_anchor_for(&self, st: St) -> f32 {
         let l = &self.bar_layout;
         let center = self.surf_w / 2.0;
         match st {
-            St::Dashboard => {
-                if self.bar_dash_battery {
-                    l.battery_x
-                } else {
-                    l.volume_x
-                }
-            }
+            St::Dashboard => l.volume_x,
+            St::BarVolume => l.volume_x,
+            St::BarBattery => l.battery_x,
+            St::BarNotifs => l.notif_x,
             St::OmniCalendar => l.clock_x,
             St::MusicExpanded | St::OmniExpanded | St::Visualizer | St::MusicCompact => l.media_x,
             St::Lyrics => l.lyrics_x,
@@ -732,7 +745,7 @@ impl Island {
             self.cal_year = now.year;
             self.cal_mon = now.mon;
         }
-        if s == St::Notifications {
+        if matches!(s, St::Notifications | St::BarNotifs) {
             self.notif_scroll = 0.0;
             self.notif_scroll_a.jump(0.0);
         }
@@ -1070,6 +1083,9 @@ impl Island {
                 28.0,
             ),
             St::AgentChat => (crate::agent_ui::CHAT_W, crate::agent_ui::CHAT_H, 28.0),
+            St::BarVolume => (BAR_POP_W, BAR_VOLUME_H, 16.0),
+            St::BarBattery => (BAR_POP_W, BAR_BATTERY_H, 16.0),
+            St::BarNotifs => (BAR_NOTIF_W, bar_notif_height(cx), 16.0),
         }
     }
 
@@ -2078,6 +2094,9 @@ impl Island {
             St::Visualizer => self.draw_visualizer_pill(pm, cx, ax, ay, aw, ah, a, hits),
             St::Lyrics => self.draw_lyrics(pm, cx, x, y, w, h, a, hits),
             St::Notifications => self.draw_center(pm, cx, x, y, h, a, hits),
+            St::BarVolume => self.draw_bar_volume(pm, cx, x, y, w, h, a, hits),
+            St::BarBattery => self.draw_bar_battery(pm, cx, x, y, w, h, a),
+            St::BarNotifs => self.draw_bar_notifs(pm, cx, x, y, w, h, a, hits),
             St::AgentChat => {
                 let p = crate::agent_ui::ChatParams {
                     scroll: self.agent_scroll,
@@ -2769,6 +2788,346 @@ impl Island {
             1.0,
             rgba([255, 255, 255], 0.12 * a),
         );
+    }
+
+    /// Top Bar compact volume popover: speaker/mute button, current percentage and a horizontal
+    /// slider. Volume wheel over the volume bar module or this panel changes the level; middle
+    /// click on the module toggles mute.
+    #[allow(clippy::too_many_arguments)]
+    fn draw_bar_volume(
+        &self,
+        pm: &mut Pixmap,
+        cx: &Ctx,
+        ix: f32,
+        iy: f32,
+        iw: f32,
+        ih: f32,
+        a: f32,
+        hits: &mut Vec<Hit>,
+    ) {
+        let th = cx.theme;
+        let pad = 16.0;
+        let v = cx.vol.clamp(0.0, 1.0);
+        let muted = cx.muted;
+        let cy = iy + 26.0;
+        let icon_x = ix + pad + 11.0;
+        if cx.hover == Some(Act::BarMute) {
+            fill_circle(pm, icon_x, cy, 15.0, rgba([255, 255, 255], 0.09 * a));
+        }
+        let ic = if muted { th.c[1] } else { th.c[15] };
+        draw_speaker(pm, icon_x, cy, v, muted, rgba(ic, a));
+        hits.push(Hit {
+            x: ix + pad - 4.0,
+            y: iy + 8.0,
+            w: 32.0,
+            h: 36.0,
+            act: Act::BarMute,
+        });
+        ui::draw(
+            pm,
+            cx.fonts,
+            &ui::TRACK_TITLE,
+            ix + pad + 32.0,
+            cy,
+            th.c[15],
+            a,
+            "Volume",
+        );
+        let txt = if muted {
+            "Muted".to_string()
+        } else {
+            format!("{}%", (v * 100.0).round() as i32)
+        };
+        let tw = ui::width(cx.fonts, &ui::ARTIST, &txt);
+        ui::draw(
+            pm,
+            cx.fonts,
+            &ui::ARTIST,
+            ix + iw - pad - tw,
+            cy,
+            if muted { th.c[1] } else { th.c[8] },
+            a,
+            &txt,
+        );
+        let sx = ix + pad + 2.0;
+        let sw = (iw - 2.0 * (pad + 2.0)).max(20.0);
+        let sy = iy + ih - 28.0;
+        fill_rrect(pm, sx, sy - 4.0, sw, 8.0, 4.0, rgba(th.c[8], 0.35 * a));
+        let fw = sw * v;
+        if fw > 0.0 {
+            fill_rrect(
+                pm,
+                sx,
+                sy - 4.0,
+                fw.max(8.0),
+                8.0,
+                4.0,
+                rgba(if muted { th.c[1] } else { th.c[5] }, a),
+            );
+        }
+        fill_circle(pm, sx + fw, sy, 6.5, rgba([255, 255, 255], a));
+        hits.push(Hit {
+            x: sx - 4.0,
+            y: sy - 14.0,
+            w: sw + 8.0,
+            h: 28.0,
+            act: Act::Slider(1),
+        });
+    }
+
+    /// Top Bar compact battery popover: level, charge state/time and pack health.
+    fn draw_bar_battery(
+        &self,
+        pm: &mut Pixmap,
+        cx: &Ctx,
+        ix: f32,
+        iy: f32,
+        iw: f32,
+        ih: f32,
+        a: f32,
+    ) {
+        let th = cx.theme;
+        let pad = 16.0;
+        let Some(b) = cx.batt else {
+            ui::centered(
+                pm,
+                cx.fonts,
+                &ui::TRACK_TITLE,
+                ix + iw / 2.0,
+                iy + ih / 2.0 - 6.0,
+                th.c[15],
+                a,
+                "No battery",
+            );
+            return;
+        };
+        let cy = iy + 26.0;
+        crate::bar_ui::battery_icon(pm, ix + pad + 10.0, cy, b.pct, b.charging, th);
+        ui::draw(
+            pm,
+            cx.fonts,
+            &ui::TRACK_TITLE,
+            ix + pad + 30.0,
+            cy,
+            th.c[15],
+            a,
+            "Battery",
+        );
+        let pct = format!("{}%", b.pct);
+        let tw = ui::width(cx.fonts, &ui::ARTIST, &pct);
+        let pcol = if b.charging { th.c[2] } else { th.c[15] };
+        ui::draw(
+            pm,
+            cx.fonts,
+            &ui::ARTIST,
+            ix + iw - pad - tw,
+            cy,
+            pcol,
+            a,
+            &pct,
+        );
+        // level track
+        let sx = ix + pad + 2.0;
+        let sw = (iw - 2.0 * (pad + 2.0)).max(20.0);
+        let sy = iy + 52.0;
+        fill_rrect(pm, sx, sy - 3.0, sw, 6.0, 3.0, rgba(th.c[8], 0.35 * a));
+        let fw = sw * (b.pct.min(100) as f32 / 100.0);
+        if fw > 0.0 {
+            fill_rrect(
+                pm,
+                sx,
+                sy - 3.0,
+                fw.max(6.0),
+                6.0,
+                3.0,
+                rgba(if b.charging { th.c[2] } else { th.c[5] }, a),
+            );
+        }
+        let line1 = if b.charging {
+            "Charging".to_string()
+        } else if b.pct >= 100 {
+            "Full".to_string()
+        } else if let Some(mins) = b.mins_left {
+            let h = mins / 60;
+            let m = mins % 60;
+            if h > 0 {
+                format!("~{h}h {m:02}m remaining")
+            } else {
+                format!("~{m}m remaining")
+            }
+        } else {
+            "On battery".to_string()
+        };
+        ui::draw(
+            pm,
+            cx.fonts,
+            &ui::BAR_SUMMARY,
+            ix + pad,
+            iy + 72.0,
+            th.c[15],
+            a,
+            &line1,
+        );
+        let mut line2 = String::new();
+        if b.design_wh > 0.0 && b.full_wh > 0.0 {
+            let health = ((b.full_wh / b.design_wh) * 100.0).round() as i32;
+            line2 = format!("Health {health}%");
+        } else if b.health_pct > 0 {
+            line2 = format!("Health {}%", b.health_pct);
+        }
+        if let Some(cycles) = b.cycles {
+            if !line2.is_empty() {
+                line2.push_str("  ·  ");
+            }
+            line2.push_str(&format!("{cycles} cycles"));
+        }
+        if line2.is_empty() {
+            line2 = "Battery details".to_string();
+        }
+        ui::draw(
+            pm,
+            cx.fonts,
+            &ui::BAR_BODY,
+            ix + pad,
+            iy + 90.0,
+            th.c[8],
+            a,
+            &line2,
+        );
+    }
+
+    /// Top Bar compact notifications list: newest first, up to four visible rows with wheel
+    /// scrolling, per-row dismiss and Clear all in the header.
+    #[allow(clippy::too_many_arguments)]
+    fn draw_bar_notifs(
+        &mut self,
+        pm: &mut Pixmap,
+        cx: &Ctx,
+        ix: f32,
+        iy: f32,
+        iw: f32,
+        ih: f32,
+        a: f32,
+        hits: &mut Vec<Hit>,
+    ) {
+        let th = cx.theme;
+        let n = cx.notifs.len();
+        let view_top = iy + BAR_NOTIF_HEADER;
+        let view_h = (ih - BAR_NOTIF_HEADER - 8.0).max(0.0);
+        let content_h = n as f32 * BAR_NOTIF_ROW;
+        let max_scroll = (content_h - view_h).max(0.0);
+        self.notif_scroll = self.notif_scroll.clamp(0.0, max_scroll);
+        self.notif_scroll_a.set(self.notif_scroll);
+        let scroll = self.notif_scroll_a.value().clamp(0.0, max_scroll);
+
+        if n == 0 {
+            bell(pm, ix + iw / 2.0, iy + BAR_NOTIF_HEADER + 26.0, 2.0, rgba(th.c[8], 0.8 * a));
+            ui::centered(
+                pm,
+                cx.fonts,
+                &ui::TRACK_TITLE,
+                ix + iw / 2.0,
+                iy + BAR_NOTIF_HEADER + 58.0,
+                th.c[15],
+                a,
+                "No notifications",
+            );
+            ui::centered(
+                pm,
+                cx.fonts,
+                &ui::ARTIST,
+                ix + iw / 2.0,
+                iy + BAR_NOTIF_HEADER + 78.0,
+                th.c[8],
+                a,
+                "You're all caught up",
+            );
+        } else {
+            let card_x = ix + 14.0;
+            let card_w = iw - 28.0;
+            for (idx, note) in cx.notifs.iter().rev().enumerate() {
+                let y = view_top - scroll + idx as f32 * BAR_NOTIF_ROW;
+                if y < view_top - 0.5 || y + 50.0 > iy + ih - 6.0 {
+                    continue;
+                }
+                fill_rrect(pm, card_x, y, card_w, 50.0, 12.0, rgba([255, 255, 255], 0.05 * a));
+                let app = if note.app.is_empty() {
+                    "Notification"
+                } else {
+                    note.app.as_str()
+                };
+                let app = ui::elide_to(cx.fonts, &ui::BAR_APP, app, card_w - 48.0);
+                ui::draw(pm, cx.fonts, &ui::BAR_APP, card_x + 12.0, y + 12.0, th.c[8], a, &app);
+                let prim = primary_text(note);
+                let title = ui::elide_to(cx.fonts, &ui::BAR_SUMMARY, prim, card_w - 48.0);
+                ui::draw(
+                    pm,
+                    cx.fonts,
+                    &ui::BAR_SUMMARY,
+                    card_x + 12.0,
+                    y + 27.0,
+                    th.c[15],
+                    a,
+                    &title,
+                );
+                if !note.body.is_empty() && note.body != prim {
+                    let body = ui::elide_to(cx.fonts, &ui::BAR_BODY, &note.body, card_w - 24.0);
+                    ui::draw(
+                        pm,
+                        cx.fonts,
+                        &ui::BAR_BODY,
+                        card_x + 12.0,
+                        y + 41.0,
+                        th.c[8],
+                        a,
+                        &body,
+                    );
+                }
+                // dismiss button
+                let dx = card_x + card_w - 14.0;
+                let dy = y + 14.0;
+                draw_x(pm, dx, dy, 4.0, rgba(th.c[8], 0.9 * a));
+                hits.push(Hit {
+                    x: dx - 13.0,
+                    y: dy - 13.0,
+                    w: 26.0,
+                    h: 26.0,
+                    act: Act::Dismiss(note.id),
+                });
+            }
+        }
+
+        // header cover (alpha follows content)
+        let cover = crate::appearance::surface_bg(cx.cfg.appearance, th.c[0]);
+        fill_rect(pm, ix, iy, iw, BAR_NOTIF_HEADER, rgba(cover, a));
+        let title = if n > 0 {
+            format!("Notifications ({n})")
+        } else {
+            "Notifications".to_string()
+        };
+        ui::draw(
+            pm,
+            cx.fonts,
+            &ui::TRACK_TITLE,
+            ix + 14.0,
+            iy + 22.0,
+            th.c[15],
+            a,
+            &title,
+        );
+        if n > 0 {
+            let label = "Clear";
+            let cw = ui::width(cx.fonts, &ui::ARTIST, label);
+            let x = ix + iw - 14.0 - cw;
+            ui::draw(pm, cx.fonts, &ui::ARTIST, x, iy + 22.0, th.c[8], a, label);
+            hits.push(Hit {
+                x: x - 6.0,
+                y: iy + 8.0,
+                w: cw + 12.0,
+                h: 28.0,
+                act: Act::ClearAll,
+            });
+        }
     }
 
     /// Volume / brightness OSD: the icon, the value and one fill bar, vertically centred in the
@@ -9385,6 +9744,85 @@ mod tests {
             (x + rw / 2.0 - crate::island::SURF_W as f32 / 2.0).abs() < 1.0,
             "classic island must be centred, x={x} w={rw}"
         );
+    }
+
+    #[test]
+    fn top_bar_custom_popovers_replace_the_dashboard_triggers() {
+        let _g = crate::gfx::lock_render();
+        crate::gfx::set_gscale(1.0);
+        let fx = Fx::new(crate::appearance::Appearance::Bar);
+        let w = 1400.0f32;
+        let panel_h = 400.0f32;
+        let mut isl = Island::new();
+        isl.set_surf_size(w, crate::appearance::BAR_H);
+        isl.set_state(St::Idle, &fx.now);
+        let (idle_hits, _, _) = bar_frames(&mut isl, &fx, w, panel_h, 40);
+        let vol_cx = idle_hits
+            .iter()
+            .find(|h| h.act == Act::BarVolume)
+            .map(|h| h.x + h.w / 2.0)
+            .unwrap();
+
+        // Volume opens a compact custom popover (slider + mute), not the Dashboard.
+        isl.set_state(St::BarVolume, &fx.now);
+        let (hits, _, _) = bar_frames(&mut isl, &fx, w, panel_h, 40);
+        assert!(hits.iter().any(|h| h.act == Act::Slider(1)), "volume slider missing");
+        assert!(hits.iter().any(|h| h.act == Act::BarMute), "mute button missing");
+        assert!(!hits.iter().any(|h| h.act == Act::OpenDashboard));
+        let (rx, ry, rw, rh) = isl.bar_panel_rect_for(w);
+        assert_eq!((rw, rh), (BAR_POP_W, BAR_VOLUME_H));
+        assert!((ry - crate::appearance::BAR_GAP).abs() < 0.01);
+        let want_x = (vol_cx - rw / 2.0).clamp(8.0, (w - rw - 8.0).max(8.0));
+        assert!((rx - want_x.round()).abs() < 0.6, "volume popover not anchored under icon");
+
+        // Battery has its own compact details popover.
+        isl.set_state(St::BarBattery, &fx.now);
+        let _ = bar_frames(&mut isl, &fx, w, panel_h, 40);
+        let (_, _, rw, rh) = isl.bar_panel_rect_for(w);
+        assert_eq!((rw, rh), (BAR_POP_W, BAR_BATTERY_H));
+
+        // Notifications list is compact and dismissible instead of the big island panel.
+        isl.set_state(St::BarNotifs, &fx.now);
+        let notes = vec![
+            Notif {
+                id: 1,
+                app: "Chat".into(),
+                summary: "Hello".into(),
+                body: "A message".into(),
+            },
+            Notif {
+                id: 2,
+                app: "Mail".into(),
+                summary: "Update".into(),
+                body: "New mail".into(),
+            },
+        ];
+        let base = fx.ctx();
+        let cx = Ctx {
+            notifs: &notes,
+            ..base
+        };
+        let mut pm = Pixmap::new(w as u32, panel_h as u32).unwrap();
+        let mut hits = Vec::new();
+        for _ in 0..40 {
+            isl.retarget(&cx);
+            isl.step(1.0 / 60.0);
+            pm.data_mut().fill(0);
+            isl.resize_mask(w as u32, panel_h as u32);
+            let mut ph = isl.render_bar_panel(&mut pm, &cx, w, panel_h);
+            let off = crate::appearance::BAR_H;
+            for h in &mut ph {
+                h.y += off;
+            }
+            hits = ph;
+        }
+        let (_, _, rw, rh) = isl.bar_panel_rect_for(w);
+        assert_eq!(rw, BAR_NOTIF_W);
+        assert!(rh < 220.0, "compact notification list too tall: {rh}");
+        assert!(hits.iter().any(|h| h.act == Act::Dismiss(1)));
+        assert!(hits.iter().any(|h| h.act == Act::Dismiss(2)));
+        assert!(hits.iter().any(|h| h.act == Act::ClearAll));
+        assert!(!hits.iter().any(|h| h.act == Act::OpenDashboard));
     }
 
 }

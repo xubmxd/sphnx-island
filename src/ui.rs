@@ -44,6 +44,10 @@ pub const BAR_LABEL: TextStyle = st(13.0, Weight::Medium, 0.0);
 pub const BAR_MEDIA: TextStyle = st(13.0, Weight::Semi, -0.1);
 /// Top bar clock: slightly smaller than the pill clock so date + time fit comfortably.
 pub const BAR_CLOCK: TextStyle = st(15.0, Weight::Bold, -0.2);
+/// Compact Top Bar popover styles.
+pub const BAR_APP: TextStyle = st(10.0, Weight::Bold, 0.4);
+pub const BAR_SUMMARY: TextStyle = st(13.0, Weight::Semi, -0.1);
+pub const BAR_BODY: TextStyle = st(11.5, Weight::Regular, 0.0);
 
 pub fn width(f: &Fonts, s: &TextStyle, text: &str) -> f32 {
     set_tracking(s.tracking);
