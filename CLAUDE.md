@@ -177,8 +177,9 @@ different shell layout on top of the same content renderers, not just a containe
   no island panel is open (`on_mpris` also redraws the bar for non-position changes).
   Hover washes use `cx.hover` (bar acts are allowed in `update_hover`) and active accents.
 - **Custom compact bar popovers**: volume, battery and the notification bell no longer open the
-  island Dashboard / big notification centre in Bar mode. `St::BarVolume` (236x92: speaker/mute
-  button `Act::BarMute`, percentage and `Act::Slider(1)` volume track), `St::BarBattery`
+  island Dashboard / big notification centre in Bar mode. `St::BarVolume` (236x140: speaker/mute
+  button `Act::BarMute`, volume percentage + `Act::Slider(1)` track, then brightness percentage +
+  `Act::Slider(0)` track when `cx.bright >= 0`), `St::BarBattery`
   (236x108: level, charging/remaining and health/cycles) and `St::BarNotifs` (330 wide, compact
   newest-first rows with Dismiss/Clear all and wheel scrolling) are drawn in `island.rs` and
   anchored under their modules. Volume module also accepts wheel (step volume) and middle-click
@@ -198,11 +199,15 @@ different shell layout on top of the same content renderers, not just a containe
   others centre). `bar_panel_rect_for()` clamps the panel to an 8 px screen margin.
 - **Panel motion (Top Bar has its own Waybar-style animation, not the 400 ms island morph)**:
   `BAR_MORPH` = 0.22 s `OutCubic`; content scales 0.94 -> 1.0 (not 0.45) and drops in from under
-  the bar: `render_bar_panel` slides the panel the 6 px `BAR_GAP` down (`ay -= BAR_GAP * (1 -
-  panel_a)`) while fading it in, and closing reverses it upward. A dropdown opens at its final
-  size immediately (`bar_open_done` jumps w/h/r on the resting -> panel transition; no grow-from-
-  pill), panel-to-panel size changes tween over 220 ms `OutCubic`, and closing holds the panel
-  dimensions while it slides/fades out before the panel surface shrinks back to 1 px. Classic and
+  the bar: `BAR_GAP` is 0 and panels are **notch-style attached** tabs (square top corners meeting
+  the bar, rounded 20 px bottom corners via `appearance::notch_path`, hairline sides/bottom only);
+  `render_bar_panel` starts the panel 8 px up behind the bar (`ay -= 8 * (1 - panel_a)`, clipped by
+  the panel surface) while fading it in, and closing reverses it upward. A dropdown opens at its
+  final size immediately (`bar_open_done` jumps w/h/r on the resting -> panel transition; no
+  grow-from-pill), panel-to-panel size changes tween over 220 ms `OutCubic`, and closing holds the
+  panel dimensions while it slides/fades out before the panel surface shrinks back to 1 px. Tray
+  tooltips/menus use `TrayParams::bar_attached` for the same attached notch shape (2 px below the
+  bubble row, flush under the bar). Classic and
   Notch keep the 400 ms OutQuint motion contract untouched (`morph_dur`/`morph_ease` branch);
   leaving Bar clears `bar_panel_anchor`/`bar_open_done` and restores the shared w/h/r tween
   duration/easing, and `bar_panel_rect_for` centres Classic/Notch rects instead of using the Bar

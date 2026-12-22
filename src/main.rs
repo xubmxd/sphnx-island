@@ -5517,7 +5517,12 @@ impl App {
                 self.bright = b;
             } else if (b - self.bright).abs() > 0.01 {
                 self.bright = b;
-                if matches!(self.island.state, St::Dashboard | St::Settings) {
+                if self.cfg.appearance.is_bar()
+                    || matches!(
+                        self.island.state,
+                        St::Dashboard | St::Settings | St::BarVolume
+                    )
+                {
                     self.redraw();
                 } else {
                     self.show_osd(OsdKind::Brightness, b);

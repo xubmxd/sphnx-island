@@ -449,7 +449,7 @@ const OMNI_PAD: f32 = 32.0;
 const GAP: f32 = 12.0;
 /// Top Bar compact popover sizes.
 const BAR_POP_W: f32 = 236.0;
-const BAR_VOLUME_H: f32 = 92.0;
+const BAR_VOLUME_H: f32 = 140.0;
 const BAR_BATTERY_H: f32 = 108.0;
 const BAR_NOTIF_W: f32 = 330.0;
 const BAR_NOTIF_HEADER: f32 = 44.0;
@@ -511,6 +511,25 @@ pub fn bar_panel_state(st: St) -> bool {
         st,
         St::Idle | St::Omni | St::MusicCompact | St::Lyrics | St::Visualizer | St::TimerCompact
     )
+}
+
+/// Open outline for a notch-style attached Top Bar popup: starts at the top-left, runs down the
+/// left side, around the rounded bottom corners and up the right side, leaving the bar-attached
+/// top edge unstroked.
+fn notch_outline_path(x: f32, y: f32, w: f32, h: f32, r: f32) -> Option<Path> {
+    if w <= 0.5 || h <= 0.5 {
+        return None;
+    }
+    let r = r.max(0.0).min(w / 2.0).min(h);
+    let k = 0.552_284_75 * r;
+    let mut pb = PathBuilder::new();
+    pb.move_to(x, y);
+    pb.line_to(x, y + h - r);
+    pb.cubic_to(x, y + h - r + k, x + r - k, y + h, x + r, y + h);
+    pb.line_to(x + w - r, y + h);
+    pb.cubic_to(x + w - r + k, y + h, x + w, y + h - r + k, x + w, y + h - r);
+    pb.line_to(x + w, y);
+    pb.finish()
 }
 
 /// QML uses `transformOrigin: Item.Center`, except omni-expanded which unfolds
@@ -1083,9 +1102,13 @@ impl Island {
                 28.0,
             ),
             St::AgentChat => (crate::agent_ui::CHAT_W, crate::agent_ui::CHAT_H, 28.0),
-            St::BarVolume => (BAR_POP_W, BAR_VOLUME_H, 16.0),
-            St::BarBattery => (BAR_POP_W, BAR_BATTERY_H, 16.0),
-            St::BarNotifs => (BAR_NOTIF_W, bar_notif_height(cx), 16.0),
+            St::BarVolume => (BAR_POP_W, BAR_VOLUME_H, crate::appearance::BAR_PANEL_RADIUS),
+            St::BarBattery => (BAR_POP_W, BAR_BATTERY_H, crate::appearance::BAR_PANEL_RADIUS),
+            St::BarNotifs => (
+                BAR_NOTIF_W,
+                bar_notif_height(cx),
+                crate::appearance::BAR_PANEL_RADIUS,
+            ),
         }
     }
 
@@ -1763,6 +1786,7 @@ impl Island {
                 menu_a: self.tray_menu_a.value(),
                 menu_idx: self.tray_menu_idx,
                 surf_w: self.surf_w,
+                bar_attached: false,
             };
             let out = tray_ui::draw(pm, cx, &p, &mut hits);
             self.tray_bar = out.bar;
@@ -1814,6 +1838,7 @@ impl Island {
                 menu_a: self.tray_menu_a.value(),
                 menu_idx: self.tray_menu_idx,
                 surf_w: self.surf_w,
+                bar_attached: false,
             };
             let out = tray_ui::draw_bubbles(pm, cx, &p, &mut hits);
             self.tray_bar = out.bar;
@@ -1844,24 +1869,25 @@ impl Island {
             (false, true) => self.outgoing_anim().0,
             (false, false) => 0.0,
         };
-        // Waybar-style drop-in: the panel starts flush under the bar (y=0, hidden behind the
-        // strip) and slides the 6 px gap down as it fades in; closing reverses it upward.
-        let slide = crate::appearance::BAR_GAP * (1.0 - panel_a.clamp(0.0, 1.0));
+        // Notch-style attached popup: starts tucked up behind the bar (clipped by the panel
+        // surface top) and slides down into place while fading in; closing reverses it upward.
+        let slide = 8.0 * (1.0 - panel_a.clamp(0.0, 1.0));
         ay -= slide;
 
         if panel_a > 0.002 {
-            if let Some(p) = rrect_path(ax, ay, aw, ah, r) {
+            let shape = crate::appearance::notch_path(ax, ay, aw, ah, r);
+            if let Some(p) = &shape {
                 let mut paint = Paint::default();
                 paint.set_color(rgba(NOTCH_BG, panel_a));
                 paint.anti_alias = true;
-                pm.fill_path(&p, &paint, FillRule::Winding, tf(), None);
+                pm.fill_path(p, &paint, FillRule::Winding, tf(), None);
             }
             let out_first = z_rank(self.prev_state) < z_rank(self.state);
             let phits = self.draw_content_pair(pm, cx, ax, ay, aw, ah, out_first);
             hits.extend(phits);
             self.mask.clear();
-            if let Some(p) = rrect_path(ax, ay, aw, ah, r) {
-                self.mask.fill_path(&p, FillRule::Winding, true, tf());
+            if let Some(p) = &shape {
+                self.mask.fill_path(p, FillRule::Winding, true, tf());
             }
             let gs = gscale();
             apply_mask_rect(
@@ -1879,16 +1905,17 @@ impl Island {
                 (ax + aw) * gs,
                 (ay + ah) * gs,
             );
-            stroke_rrect(
-                pm,
-                ax + 0.5,
-                ay + 0.5,
-                aw - 1.0,
-                ah - 1.0,
-                (r - 0.5).max(0.0),
-                1.0,
-                rgba([255, 255, 255], 0.12 * panel_a),
-            );
+            // Hairline outline on the sides/bottom only (no top line: it is attached to the bar).
+            if let Some(p) = notch_outline_path(ax + 0.5, ay, aw - 1.0, ah, r) {
+                let mut paint = Paint::default();
+                paint.set_color(rgba([255, 255, 255], 0.12 * panel_a));
+                paint.anti_alias = true;
+                let stroke = Stroke {
+                    width: 1.0,
+                    ..Stroke::default()
+                };
+                pm.stroke_path(&p, &paint, &stroke, tf(), None);
+            }
         }
 
         // Tray tooltip/menu: draw with `cy` shifted so their screen coordinates map into this
@@ -1905,6 +1932,7 @@ impl Island {
                 menu_a: self.tray_menu_a.value(),
                 menu_idx: self.tray_menu_idx,
                 surf_w,
+                bar_attached: true,
             };
             let out = tray_ui::draw_popups(pm, cx, &p, &mut hits);
             self.tray_popup_bottom = out.bottom;
@@ -2790,9 +2818,8 @@ impl Island {
         );
     }
 
-    /// Top Bar compact volume popover: speaker/mute button, current percentage and a horizontal
-    /// slider. Volume wheel over the volume bar module or this panel changes the level; middle
-    /// click on the module toggles mute.
+    /// Top Bar compact volume + brightness popover: speaker/mute button, volume percentage and
+    /// horizontal slider, followed by a sun icon and the brightness slider.
     #[allow(clippy::too_many_arguments)]
     fn draw_bar_volume(
         &self,
@@ -2801,7 +2828,7 @@ impl Island {
         ix: f32,
         iy: f32,
         iw: f32,
-        ih: f32,
+        _ih: f32,
         a: f32,
         hits: &mut Vec<Hit>,
     ) {
@@ -2809,13 +2836,18 @@ impl Island {
         let pad = 16.0;
         let v = cx.vol.clamp(0.0, 1.0);
         let muted = cx.muted;
-        let cy = iy + 26.0;
         let icon_x = ix + pad + 11.0;
+        let label_x = ix + pad + 32.0;
+        let sx = ix + pad + 2.0;
+        let sw = (iw - 2.0 * (pad + 2.0)).max(20.0);
+
+        // ---- volume row ----
+        let cy1 = iy + 26.0;
         if cx.hover == Some(Act::BarMute) {
-            fill_circle(pm, icon_x, cy, 15.0, rgba([255, 255, 255], 0.09 * a));
+            fill_circle(pm, icon_x, cy1, 15.0, rgba([255, 255, 255], 0.09 * a));
         }
         let ic = if muted { th.c[1] } else { th.c[15] };
-        draw_speaker(pm, icon_x, cy, v, muted, rgba(ic, a));
+        draw_speaker(pm, icon_x, cy1, v, muted, rgba(ic, a));
         hits.push(Hit {
             x: ix + pad - 4.0,
             y: iy + 8.0,
@@ -2827,8 +2859,8 @@ impl Island {
             pm,
             cx.fonts,
             &ui::TRACK_TITLE,
-            ix + pad + 32.0,
-            cy,
+            label_x,
+            cy1,
             th.c[15],
             a,
             "Volume",
@@ -2844,35 +2876,91 @@ impl Island {
             cx.fonts,
             &ui::ARTIST,
             ix + iw - pad - tw,
-            cy,
+            cy1,
             if muted { th.c[1] } else { th.c[8] },
             a,
             &txt,
         );
-        let sx = ix + pad + 2.0;
-        let sw = (iw - 2.0 * (pad + 2.0)).max(20.0);
-        let sy = iy + ih - 28.0;
-        fill_rrect(pm, sx, sy - 4.0, sw, 8.0, 4.0, rgba(th.c[8], 0.35 * a));
+        let sy1 = iy + 50.0;
+        fill_rrect(pm, sx, sy1 - 4.0, sw, 8.0, 4.0, rgba(th.c[8], 0.35 * a));
         let fw = sw * v;
         if fw > 0.0 {
             fill_rrect(
                 pm,
                 sx,
-                sy - 4.0,
+                sy1 - 4.0,
                 fw.max(8.0),
                 8.0,
                 4.0,
                 rgba(if muted { th.c[1] } else { th.c[5] }, a),
             );
         }
-        fill_circle(pm, sx + fw, sy, 6.5, rgba([255, 255, 255], a));
+        fill_circle(pm, sx + fw, sy1, 6.5, rgba([255, 255, 255], a));
         hits.push(Hit {
             x: sx - 4.0,
-            y: sy - 14.0,
+            y: sy1 - 14.0,
             w: sw + 8.0,
             h: 28.0,
             act: Act::Slider(1),
         });
+
+        // ---- brightness row ----
+        let cy2 = iy + 88.0;
+        let bright = cx.bright;
+        let enabled = bright >= 0.0;
+        let bv = if enabled { bright.clamp(0.0, 1.0) } else { 0.0 };
+        let sun_col = if enabled { th.c[3] } else { th.c[8] };
+        draw_sun(pm, icon_x, cy2, bv, rgba(sun_col, a));
+        ui::draw(
+            pm,
+            cx.fonts,
+            &ui::TRACK_TITLE,
+            label_x,
+            cy2,
+            if enabled { th.c[15] } else { th.c[8] },
+            a,
+            "Brightness",
+        );
+        let btxt = if enabled {
+            format!("{}%", (bv * 100.0).round() as i32)
+        } else {
+            "N/A".to_string()
+        };
+        let btw = ui::width(cx.fonts, &ui::ARTIST, &btxt);
+        ui::draw(
+            pm,
+            cx.fonts,
+            &ui::ARTIST,
+            ix + iw - pad - btw,
+            cy2,
+            th.c[8],
+            a,
+            &btxt,
+        );
+        let sy2 = iy + 112.0;
+        fill_rrect(pm, sx, sy2 - 4.0, sw, 8.0, 4.0, rgba(th.c[8], 0.35 * a));
+        if enabled {
+            let bfw = sw * bv;
+            if bfw > 0.0 {
+                fill_rrect(
+                    pm,
+                    sx,
+                    sy2 - 4.0,
+                    bfw.max(8.0),
+                    8.0,
+                    4.0,
+                    rgba(th.c[3], a),
+                );
+            }
+            fill_circle(pm, sx + bfw, sy2, 6.5, rgba([255, 255, 255], a));
+            hits.push(Hit {
+                x: sx - 4.0,
+                y: sy2 - 14.0,
+                w: sw + 8.0,
+                h: 28.0,
+                act: Act::Slider(0),
+            });
+        }
     }
 
     /// Top Bar compact battery popover: level, charge state/time and pack health.
@@ -9554,6 +9642,17 @@ mod tests {
         assert_eq!(px(&bar_pm, 700, 9)[3], 255);
         assert_eq!(px(&pm, (rx + 4.0) as u32, (ry + rh / 2.0) as u32)[3], 255);
         assert_eq!(px(&pm, (rx - 4.0).max(1.0) as u32, (ry + rh / 2.0) as u32)[3], 0);
+        // Notch-type attached popup: square top corners meeting the bar, rounded bottom corners.
+        assert_eq!(
+            px(&pm, rx as u32, ry as u32)[3],
+            255,
+            "top corner should be square/attached"
+        );
+        assert_eq!(
+            px(&pm, rx as u32, (ry + rh - 1.0) as u32)[3],
+            0,
+            "bottom corner should be rounded"
+        );
         // Notifications anchor under the bell icon, not the screen centre.
         isl.set_state(St::Notifications, &fx.now);
         let (nhits, _, _) = bar_frames(&mut isl, &fx, w, panel_h, 40);
@@ -9767,6 +9866,7 @@ mod tests {
         isl.set_state(St::BarVolume, &fx.now);
         let (hits, _, _) = bar_frames(&mut isl, &fx, w, panel_h, 40);
         assert!(hits.iter().any(|h| h.act == Act::Slider(1)), "volume slider missing");
+        assert!(hits.iter().any(|h| h.act == Act::Slider(0)), "brightness slider missing");
         assert!(hits.iter().any(|h| h.act == Act::BarMute), "mute button missing");
         assert!(!hits.iter().any(|h| h.act == Act::OpenDashboard));
         let (rx, ry, rw, rh) = isl.bar_panel_rect_for(w);

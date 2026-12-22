@@ -21,6 +21,8 @@ pub struct TrayParams<'a> {
     pub menu_idx: Option<usize>,
     /// logical width of the layer surface (menu clamp)
     pub surf_w: f32,
+    /// Top Bar: popups attach flush under the bar as notch-style tabs (square top, rounded bottom)
+    pub bar_attached: bool,
 }
 
 #[derive(Default)]
@@ -154,6 +156,55 @@ pub fn draw_bubbles(pm: &mut Pixmap, cx: &Ctx, p: &TrayParams, hits: &mut Vec<Hi
     out
 }
 
+/// Shape of a tray popup: rounded card in Classic/Notch, or a top-attached notch tab (square top,
+/// rounded bottom corners) in the Top Bar.
+fn popup_path(x: f32, y: f32, w: f32, h: f32, r: f32, attached: bool) -> Option<Path> {
+    if attached {
+        crate::appearance::notch_path(x, y, w, h, r)
+    } else {
+        rrect_path(x, y, w, h, r)
+    }
+}
+
+fn popup_stroke(
+    pm: &mut Pixmap,
+    x: f32,
+    y: f32,
+    w: f32,
+    h: f32,
+    r: f32,
+    attached: bool,
+    color: Color,
+) {
+    if !attached {
+        stroke_rrect(pm, x, y, w, h, r, 1.0, color);
+        return;
+    }
+    // attached: hairline on sides/bottom only, no line along the bar edge
+    if w <= 0.5 || h <= 0.5 {
+        return;
+    }
+    let r = r.max(0.0).min(w / 2.0).min(h);
+    let k = 0.552_284_75 * r;
+    let mut pb = PathBuilder::new();
+    pb.move_to(x, y);
+    pb.line_to(x, y + h - r);
+    pb.cubic_to(x, y + h - r + k, x + r - k, y + h, x + r, y + h);
+    pb.line_to(x + w - r, y + h);
+    pb.cubic_to(x + w - r + k, y + h, x + w, y + h - r + k, x + w, y + h - r);
+    pb.line_to(x + w, y);
+    if let Some(p) = pb.finish() {
+        let mut paint = Paint::default();
+        paint.set_color(color);
+        paint.anti_alias = true;
+        let stroke = Stroke {
+            width: 1.0,
+            ..Stroke::default()
+        };
+        pm.stroke_path(&p, &paint, &stroke, tf(), None);
+    }
+}
+
 /// Tooltip and menu only, in the coordinate space of `TrayParams` (the Top Bar passes a
 /// vertically translated `cy` so popups render on the separate panel surface).
 pub fn draw_popups(pm: &mut Pixmap, cx: &Ctx, p: &TrayParams, hits: &mut Vec<Hit>) -> TrayOut {
@@ -165,6 +216,7 @@ pub fn draw_popups(pm: &mut Pixmap, cx: &Ctx, p: &TrayParams, hits: &mut Vec<Hit
         return out;
     }
     let by = p.cy - BUBBLE / 2.0;
+    let gap = if p.bar_attached { 2.0 } else { 6.0 };
 
     // ---- tooltip (below the hovered bubble, 200 ms fade) ----
     if p.tip_a > 0.01 && p.tip_idx < n && p.menu_idx.is_none() {
@@ -192,18 +244,24 @@ pub fn draw_popups(pm: &mut Pixmap, cx: &Ctx, p: &TrayParams, hits: &mut Vec<Hit
                 h += 2.0;
             }
             let bx = bubble_x(p, p.tip_idx) + BUBBLE / 2.0 - w / 2.0;
-            let ty = by + BUBBLE + 6.0;
+            let ty = by + BUBBLE + gap;
             let a = p.tip_a.clamp(0.0, 1.0);
             let bg = crate::appearance::surface_bg(cx.cfg.appearance, th.c[0]);
-            fill_rrect(pm, bx, ty, w, h, 8.0, rgba(bg, a));
-            stroke_rrect(
+            let tr = if p.bar_attached { 10.0 } else { 8.0 };
+            if let Some(path) = popup_path(bx, ty, w, h, tr, p.bar_attached) {
+                let mut paint = Paint::default();
+                paint.set_color(rgba(bg, a));
+                paint.anti_alias = true;
+                pm.fill_path(&path, &paint, FillRule::Winding, tf(), None);
+            }
+            popup_stroke(
                 pm,
                 bx + 0.5,
-                ty + 0.5,
+                ty + if p.bar_attached { 0.0 } else { 0.5 },
                 w - 1.0,
                 h - 1.0,
-                8.0,
-                1.0,
+                tr,
+                p.bar_attached,
                 rgba([255, 255, 255], 0.12 * a),
             );
             let mut y = ty + 6.0;
@@ -294,15 +352,21 @@ fn draw_menu(
     // entrance / exit: fade + settle from 0.95, origin top (180 ms OutQuint)
     set_local_transform(0.95 + 0.05 * t, mx + MENU_W / 2.0, my, 0.0);
     let bg = crate::appearance::surface_bg(cx.cfg.appearance, th.c[0]);
-    fill_rrect(pm, mx, my, MENU_W, h, 12.0, rgba(bg, t));
-    stroke_rrect(
+    let mr = 12.0;
+    if let Some(path) = popup_path(mx, my, MENU_W, h, mr, p.bar_attached) {
+        let mut paint = Paint::default();
+        paint.set_color(rgba(bg, t));
+        paint.anti_alias = true;
+        pm.fill_path(&path, &paint, FillRule::Winding, tf(), None);
+    }
+    popup_stroke(
         pm,
         mx + 0.5,
-        my + 0.5,
+        my + if p.bar_attached { 0.0 } else { 0.5 },
         MENU_W - 1.0,
         h - 1.0,
-        12.0,
-        1.0,
+        mr,
+        p.bar_attached,
         rgba([255, 255, 255], 0.12 * t),
     );
 

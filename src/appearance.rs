@@ -132,10 +132,11 @@ pub const CURVED_NOTCH_FLARE_X: f32 = 26.0;
 pub const CURVED_NOTCH_FLARE_Y: f32 = 46.0;
 /// Persistent top bar height (logical px), also the layer's exclusive zone in `Appearance::Bar`.
 pub const BAR_H: f32 = 36.0;
-/// Gap between the top bar's bottom edge and an open dropdown panel.
-pub const BAR_GAP: f32 = 6.0;
-/// Corner radius of a dropdown panel in the top bar layout.
-pub const BAR_PANEL_RADIUS: f32 = 16.0;
+/// Gap between the top bar's bottom edge and an open dropdown panel: 0 so Top Bar popups are
+/// attached to the bar as a notch-style tab (square top corners, rounded bottom corners).
+pub const BAR_GAP: f32 = 0.0;
+/// Bottom-corner radius of an attached notch-style dropdown panel in the top bar layout.
+pub const BAR_PANEL_RADIUS: f32 = 20.0;
 /// Opaque near-black panel colour. Classic and both Notch presets share this exact black so the
 /// island does not visibly change shade when switching appearance presets.
 pub const NOTCH_BG: [u8; 3] = [6, 6, 8];
