@@ -212,15 +212,15 @@ different shell layout on top of the same content renderers, not just a containe
   opening `BAR_MORPH` = 0.24 s `OutCubic`, closing `BAR_CLOSE` = 0.18 s `OutCubic`
   (`morph_dur()` uses the faster close when `bar_closing`); content scales 0.94 -> 1.0 (not 0.45).
   `BAR_GAP` is 0 and panels are **curved-notch attached** tabs — the join with the bar flares
-  outward through concave shoulders (`appearance::bar_popup_path`, 20 px rounded bottom corners,
-  `bar_popup_outline_path` for a hairline along shoulders/sides/bottom only). Top Bar popups use
+  outward through concave shoulders (`appearance::bar_popup_path`, 20 px rounded bottom corners; no outline/hairline). Top Bar popups use
   their own softer shoulder geometry (`bar_shoulder`: `BAR_FLARE_X` 34 / `BAR_FLARE_Y` 56, capped
   by panel size) with **quintic Bezier shoulders** (zero curvature at both ends, so the curve eases
   out of the bar edge and into the straight side) instead of the Curved Notch preset's single
   cubic. The flare reaches past the panel rect, so the mask/`clear_outside_rect` box, input region,
   horizontal anchor clamp (`8 + bar_shoulder fx`) and panel damage band all grow by
-  `bar_shoulder().0`. The bar itself has no bottom hairline (`bar_ui` paints only the near-black
-  strip) so the popup joins seamlessly. `render_bar_panel` **unfolds the notch downward from the
+  `bar_shoulder().0`. Neither the bar nor attached popups draw a hairline (`bar_ui` paints only
+  the near-black strip and `render_bar_panel`/tray popups skip the outline), so the popup joins
+  seamlessly with no light border. `render_bar_panel` **unfolds the notch downward from the
   bar edge and collapses it back up**: the panel shape and its clip mask use height
   `ah * presence`, while the content is drawn at full size underneath and revealed by the mask.
   Opening fades/scales the content in (`0.94 -> 1`) with the shape's fade. Closing keeps the shape

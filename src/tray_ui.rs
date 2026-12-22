@@ -180,17 +180,8 @@ fn popup_stroke(
         stroke_rrect(pm, x, y, w, h, r, 1.0, color);
         return;
     }
-    // attached: hairline along curved shoulders/sides/bottom, no line along the bar edge
-    if let Some(p) = crate::appearance::bar_popup_outline_path(x, y, w, h, r) {
-        let mut paint = Paint::default();
-        paint.set_color(color);
-        paint.anti_alias = true;
-        let stroke = Stroke {
-            width: 1.0,
-            ..Stroke::default()
-        };
-        pm.stroke_path(&p, &paint, &stroke, tf(), None);
-    }
+    // attached notch popups have no outline; only floating Classic/Notch cards get a hairline
+    let _ = (color, r);
 }
 
 /// Tooltip and menu only, in the coordinate space of `TrayParams` (the Top Bar passes a

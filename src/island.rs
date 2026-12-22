@@ -1945,23 +1945,6 @@ impl Island {
                 (ax + aw + flare) * gs,
                 (ay + ah) * gs,
             );
-            // Hairline outline on the curved shoulders/sides/bottom only (no line along the bar).
-            if let Some(p) = crate::appearance::bar_popup_outline_path(
-                ax + 0.5,
-                ay,
-                aw - 1.0,
-                reveal_h,
-                r,
-            ) {
-                let mut paint = Paint::default();
-                paint.set_color(rgba([255, 255, 255], 0.12 * bg_a));
-                paint.anti_alias = true;
-                let stroke = Stroke {
-                    width: 1.0,
-                    ..Stroke::default()
-                };
-                pm.stroke_path(&p, &paint, &stroke, tf(), None);
-            }
         }
 
         // Tray tooltip/menu: draw with `cy` shifted so their screen coordinates map into this
