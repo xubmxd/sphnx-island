@@ -428,6 +428,8 @@ pub struct Island {
     bar_panel_anchor: Option<f32>,
     /// Top Bar: volume+brightness popover was opened from the brightness module.
     bar_controls_brightness: bool,
+    /// Top Bar: current transition is a panel closing back into the bar.
+    bar_closing: bool,
     // agent: bubble entrance (300 ms OutQuint), chat transcript scroll, hit rects
     agent_appear: Tween,
     pub agent_scroll: f32,
@@ -470,7 +472,9 @@ fn bar_notif_height(cx: &Ctx) -> f32 {
 const MORPH: f32 = 0.4;
 /// Top Bar dropdown motion: a snappy 220 ms OutCubic drop-in/slide-up (unlike the island's
 /// 400 ms OutQuint morph), with content scaling from 0.94 instead of 0.45.
-const BAR_MORPH: f32 = 0.22;
+const BAR_MORPH: f32 = 0.24;
+/// Closing popup collapse: faster than opening so dismissal feels crisp.
+const BAR_CLOSE: f32 = 0.18;
 
 /// Content scale when a state is inactive (QML: 0.45, omni-expanded 0.92).
 fn base_scale(st: St) -> f32 {
@@ -627,6 +631,7 @@ impl Island {
             bar_layout: crate::bar_ui::BarLayout::default(),
             bar_panel_anchor: None,
             bar_controls_brightness: false,
+            bar_closing: false,
             surf_w: SURF_W as f32,
             surf_h: SURF_H as f32,
             bar_mode: false,
@@ -781,6 +786,11 @@ impl Island {
         // sides from their current opacity/scale instead of popping.
         let (a_in, s_in) = self.content_anim();
         let (a_out, s_out) = self.outgoing_anim();
+        if self.bar_mode {
+            self.bar_closing = bar_panel_state(self.state) && !bar_panel_state(s);
+        } else {
+            self.bar_closing = false;
+        }
         let active = self.trans < self.morph_dur() && self.prev_state != self.state;
         let returning = active && s == self.prev_state;
         self.out_a0 = a_in;
@@ -1005,7 +1015,11 @@ impl Island {
     /// dropdowns use the quicker Waybar-style drop animation.
     fn morph_dur(&self) -> f32 {
         if self.bar_mode {
-            BAR_MORPH
+            if self.bar_closing {
+                BAR_CLOSE
+            } else {
+                BAR_MORPH
+            }
         } else {
             MORPH
         }
@@ -1875,7 +1889,7 @@ impl Island {
     ) -> Vec<Hit> {
         use crate::appearance::{BAR_PANEL_RADIUS, NOTCH_BG};
         let mut hits = Vec::new();
-        let (ax, mut ay, aw, ah) = self.bar_panel_rect_for(surf_w);
+        let (ax, ay, aw, ah) = self.bar_panel_rect_for(surf_w);
         let r = self.r.value().min(BAR_PANEL_RADIUS);
 
         let cur_panel = bar_panel_state(self.state);
@@ -1886,17 +1900,17 @@ impl Island {
             (false, true) => self.outgoing_anim().0,
             (false, false) => 0.0,
         };
-        // Notch-style attached popup: starts tucked up behind the bar (clipped by the panel
-        // surface top) and slides down into place while fading in; closing reverses it upward.
-        let slide = 8.0 * (1.0 - panel_a.clamp(0.0, 1.0));
-        ay -= slide;
-
-        if panel_a > 0.002 {
-            let shape = crate::appearance::bar_popup_path(ax, ay, aw, ah, r);
+        // Notch unfold/collapse: the attached tab grows downward from the bar edge to reveal
+        // the content (and collapses back up into the bar on close); content keeps its own
+        // 0.94 -> 1.0 fade/scale so the two motions read together instead of sliding a block.
+        let presence = panel_a.clamp(0.0, 1.0);
+        let reveal_h = ah * presence;
+        if presence > 0.002 && reveal_h > 0.5 {
+            let shape = crate::appearance::bar_popup_path(ax, ay, aw, reveal_h, r);
             let flare = crate::appearance::bar_shoulder(aw, ah).0;
             if let Some(p) = &shape {
                 let mut paint = Paint::default();
-                paint.set_color(rgba(NOTCH_BG, panel_a));
+                paint.set_color(rgba(NOTCH_BG, presence));
                 paint.anti_alias = true;
                 pm.fill_path(p, &paint, FillRule::Winding, tf(), None);
             }
@@ -1928,11 +1942,11 @@ impl Island {
                 ax + 0.5,
                 ay,
                 aw - 1.0,
-                ah,
+                reveal_h,
                 r,
             ) {
                 let mut paint = Paint::default();
-                paint.set_color(rgba([255, 255, 255], 0.12 * panel_a));
+                paint.set_color(rgba([255, 255, 255], 0.12 * presence));
                 paint.anti_alias = true;
                 let stroke = Stroke {
                     width: 1.0,
@@ -9797,22 +9811,24 @@ mod tests {
         let early = isl.content_anim().0;
         assert!(early > 0.0 && early < 0.5, "panel should still be fading in: {early}");
         // Bar motion is much quicker than the 400 ms island morph: settled well before 0.4 s.
-        for _ in 0..15 {
+        for _ in 0..16 {
             isl.step(1.0 / 60.0);
         }
         assert!(!isl.animating(), "bar drop-in should finish within ~250 ms");
         assert!(isl.bar_panel_visible());
 
-        // Closing holds the panel geometry while it slides/fades up instead of collapsing into a
-        // small pill.
+        // Closing holds the panel geometry while it collapses/fades up instead of shrinking into
+        // a small pill, and finishes faster than the opening.
         isl.set_state(St::Idle, &fx.now);
+        assert!(isl.bar_closing);
+        assert!(isl.morph_dur() < BAR_MORPH);
         let cx = fx.ctx();
         isl.retarget(&cx);
         assert!((isl.h.to - target_h).abs() < 0.01, "closing must hold panel size");
-        for _ in 0..16 {
+        for _ in 0..14 {
             isl.step(1.0 / 60.0);
         }
-        assert!(!isl.bar_panel_visible(), "bar panel should be gone after ~220 ms");
+        assert!(!isl.bar_panel_visible(), "bar panel should be gone after ~180 ms");
     }
 
     #[test]
@@ -10071,6 +10087,71 @@ mod tests {
         assert!(hits.iter().all(|h| (h.h - 44.0).abs() < 1e-4));
         // The taller background fills the configured height.
         assert_eq!(px(&pm, 10, 43)[3], 255);
+    }
+
+    #[test]
+    fn top_bar_popup_unfolds_downward_and_collapses_upward() {
+        let _g = crate::gfx::lock_render();
+        crate::gfx::set_gscale(1.0);
+        let fx = Fx::new(crate::appearance::Appearance::Bar);
+        let w = 1400.0f32;
+        let panel_h = 400.0f32;
+        let mut isl = Island::new();
+        isl.set_surf_size(w, crate::appearance::BAR_H);
+        isl.set_state(St::Idle, &fx.now);
+        let _ = bar_frames(&mut isl, &fx, w, panel_h, 40);
+        isl.set_state(St::Dashboard, &fx.now);
+        let cx = fx.ctx();
+        isl.retarget(&cx);
+        isl.step(1.0 / 60.0);
+        let (rx, ry, rw, rh) = isl.bar_panel_rect_for(w);
+        let mut pm = Pixmap::new(w as u32, panel_h as u32).unwrap();
+        isl.resize_mask(w as u32, panel_h as u32);
+        pm.data_mut().fill(0);
+        let _ = isl.render_bar_panel(&mut pm, &cx, w, panel_h);
+        let presence = isl.content_anim().0.clamp(0.0, 1.0);
+        let reveal_bottom = ry + rh * presence;
+        assert!(presence > 0.05 && presence < 0.9, "mid-unfold presence={presence}");
+        // The top of the notch is already visible while the lower panel is still clipped away.
+        assert!(
+            px(&pm, (rx + rw / 2.0) as u32, (ry + 2.0) as u32)[3] > 0,
+            "top of unfolding notch should be visible"
+        );
+        assert_eq!(
+            px(&pm, (rx + rw / 2.0) as u32, (ry + rh - 2.0) as u32)[3],
+            0,
+            "bottom should still be clipped during unfold"
+        );
+        assert!(reveal_bottom < ry + rh);
+        // Settle: full panel visible.
+        for _ in 0..20 {
+            isl.step(1.0 / 60.0);
+        }
+        pm.data_mut().fill(0);
+        let _ = isl.render_bar_panel(&mut pm, &cx, w, panel_h);
+        assert_eq!(
+            px(&pm, (rx + rw / 2.0) as u32, (ry + rh - 2.0) as u32)[3],
+            255,
+            "settled panel should reach its bottom"
+        );
+        // Close: after a couple of frames the panel has started collapsing upward (bottom gone).
+        isl.set_state(St::Idle, &fx.now);
+        let cx = fx.ctx();
+        isl.retarget(&cx);
+        for _ in 0..4 {
+            isl.step(1.0 / 60.0);
+        }
+        pm.data_mut().fill(0);
+        let _ = isl.render_bar_panel(&mut pm, &cx, w, panel_h);
+        assert_eq!(
+            px(&pm, (rx + rw / 2.0) as u32, (ry + rh - 2.0) as u32)[3],
+            0,
+            "closing panel bottom should clip away"
+        );
+        assert!(
+            px(&pm, (rx + rw / 2.0) as u32, (ry + 2.0) as u32)[3] > 0,
+            "top should still be visible early in the collapse"
+        );
     }
 
 }
