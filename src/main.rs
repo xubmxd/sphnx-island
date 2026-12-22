@@ -2238,6 +2238,7 @@ impl App {
                         | Act::BarNotif
                         | Act::BarSettings
                         | Act::BarVolume
+                        | Act::BarBrightness
                         | Act::BarBattery
                         | Act::BarUpdates
                         | Act::AgentBubble
@@ -3889,7 +3890,7 @@ impl App {
         if let Ok(region) = Region::new(&self.compositor) {
             if self.island.bar_panel_visible() {
                 let (x, y, w, h) = self.island.bar_panel_rect_for(self.panel_w);
-                let flank = appearance::shoulder(w, h).0;
+                let flank = appearance::bar_shoulder(w, h).0;
                 region.add(
                     (x - flank).floor() as i32,
                     y.floor() as i32,
@@ -3898,7 +3899,7 @@ impl App {
                 );
             }
             if let Some((x, y, w, h)) = self.island.tray_menu_rect {
-                let flank = appearance::shoulder(w, h).0;
+                let flank = appearance::bar_shoulder(w, h).0;
                 region.add(
                     (x - flank).floor() as i32,
                     y.floor() as i32,
@@ -3948,7 +3949,7 @@ impl App {
                         let sw_log = self.panel_w;
                         let (mut x0, mut x1) = if self.island.bar_panel_visible() {
                             let (rx, _, rw, rh) = self.island.bar_panel_rect_for(self.panel_w);
-                            let flank = appearance::shoulder(rw, rh).0;
+                            let flank = appearance::bar_shoulder(rw, rh).0;
                             (rx - flank, rx + rw + flank)
                         } else {
                             (sw_log / 2.0, sw_log / 2.0)
@@ -4580,7 +4581,20 @@ impl App {
                 }
             }
             Some(Act::BarVolume) => {
-                if self.island.state == St::BarVolume {
+                let already = self.island.state == St::BarVolume
+                    && !self.island.bar_controls_from_brightness();
+                self.island.set_bar_controls_source(false);
+                if already {
+                    self.go_resting();
+                } else {
+                    self.go(St::BarVolume);
+                }
+            }
+            Some(Act::BarBrightness) => {
+                let already = self.island.state == St::BarVolume
+                    && self.island.bar_controls_from_brightness();
+                self.island.set_bar_controls_source(true);
+                if already {
                     self.go_resting();
                 } else {
                     self.go(St::BarVolume);
@@ -6278,6 +6292,24 @@ impl PointerHandler for App {
                         };
                         if d != 0.0 {
                             sys::volume_step(if d > 0.0 { -3 } else { 3 });
+                        }
+                        continue;
+                    }
+                    if under == Some(Act::BarBrightness) {
+                        let d = if vertical.discrete != 0 {
+                            vertical.discrete as f32
+                        } else {
+                            vertical.absolute as f32
+                        };
+                        if d != 0.0 && self.bright >= 0.0 {
+                            let v = (self.bright + if d > 0.0 { -0.05 } else { 0.05 })
+                                .clamp(0.01, 1.0);
+                            self.bright = v;
+                            sys::run_detached(&format!(
+                                "brightnessctl set {}%",
+                                (v * 100.0).round().max(1.0) as i32
+                            ));
+                            self.redraw();
                         }
                         continue;
                     }

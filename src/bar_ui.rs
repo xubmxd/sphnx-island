@@ -23,6 +23,7 @@ pub struct BarLayout {
     pub media_x: f32,
     pub lyrics_x: f32,
     pub volume_x: f32,
+    pub brightness_x: f32,
     pub battery_x: f32,
     pub notif_x: f32,
     pub settings_x: f32,
@@ -139,6 +140,7 @@ pub fn draw_bar(
     cx: &Ctx,
     surf_w: f32,
     state: St,
+    controls_from_brightness: bool,
     hits: &mut Vec<Hit>,
 ) -> BarLayout {
     let th = cx.theme;
@@ -150,6 +152,7 @@ pub fn draw_bar(
         media_x: center,
         lyrics_x: center,
         volume_x: center,
+        brightness_x: center,
         battery_x: center,
         notif_x: center,
         settings_x: center,
@@ -359,7 +362,7 @@ pub fn draw_bar(
     {
         let w = 30.0;
         rx -= w;
-        let active = state == St::Notifications;
+        let active = state == St::BarNotifs;
         let hovered = cx.hover == Some(Act::BarNotif);
         module_bg(pm, rx, w, cy, active, hovered, th);
         bell(
@@ -404,7 +407,7 @@ pub fn draw_bar(
         let tw = ui::width(cx.fonts, &ui::BAR_LABEL, &pct);
         let w = 6.0 + 20.0 + 5.0 + tw + 6.0;
         rx -= w;
-        let active = state == St::Dashboard;
+        let active = state == St::BarBattery;
         let hovered = cx.hover == Some(Act::BarBattery);
         module_bg(pm, rx, w, cy, active, hovered, th);
         battery_icon(pm, rx + 6.0 + 10.0, cy, b.pct, b.charging, th);
@@ -436,7 +439,7 @@ pub fn draw_bar(
         let tw = ui::width(cx.fonts, &ui::BAR_LABEL, &pct);
         let w = 6.0 + 20.0 + 5.0 + tw + 6.0;
         rx -= w;
-        let active = state == St::Dashboard;
+        let active = state == St::BarVolume && !controls_from_brightness;
         let hovered = cx.hover == Some(Act::BarVolume);
         module_bg(pm, rx, w, cy, active, hovered, th);
         let col = fg(active, th);
@@ -465,6 +468,52 @@ pub fn draw_bar(
             w,
             h: BAR_H,
             act: Act::BarVolume,
+        });
+        rx -= 2.0;
+    }
+
+    // brightness
+    {
+        let bright = cx.bright;
+        let enabled = bright >= 0.0;
+        let bv = if enabled { bright.clamp(0.0, 1.0) } else { 0.0 };
+        let pct = if enabled {
+            format!("{}%", (bv * 100.0).round() as i32)
+        } else {
+            "—".to_string()
+        };
+        let tw = ui::width(cx.fonts, &ui::BAR_LABEL, &pct);
+        let w = 6.0 + 20.0 + 5.0 + tw + 6.0;
+        rx -= w;
+        let active = state == St::BarVolume && controls_from_brightness;
+        let hovered = cx.hover == Some(Act::BarBrightness);
+        module_bg(pm, rx, w, cy, active, hovered, th);
+        let col = if enabled { fg(active, th) } else { th.c[8] };
+        let sun_col = if active {
+            th.c[5]
+        } else if enabled {
+            th.c[3]
+        } else {
+            th.c[8]
+        };
+        crate::island::draw_sun(pm, rx + 6.0 + 10.0, cy, bv, rgba(sun_col, 1.0));
+        ui::draw(
+            pm,
+            cx.fonts,
+            &ui::BAR_LABEL,
+            rx + 6.0 + 20.0 + 5.0,
+            cy,
+            col,
+            1.0,
+            &pct,
+        );
+        layout.brightness_x = rx + w / 2.0;
+        hits.push(Hit {
+            x: rx,
+            y: 0.0,
+            w,
+            h: BAR_H,
+            act: Act::BarBrightness,
         });
         rx -= 2.0;
     }

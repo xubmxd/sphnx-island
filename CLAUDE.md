@@ -145,7 +145,7 @@ different shell layout on top of the same content renderers, not just a containe
   it and hosts every dropdown panel plus tray tooltips/menus. A single full-width surface that
   grew/shrunk with panels made Hyprland's layer animation flex the whole top bar on every open
   (`animation = layers`); the bar strip must keep its geometry constant. Panel local y=0 is the
-  screen's y=BAR_H (`rect()` returns the panel's local rect starting at `BAR_GAP` = 6).
+  screen's y=BAR_H (`rect()` returns the panel's local rect starting at `BAR_GAP` = 0).
 - **Panel surface lifecycle**: at startup it is committed as a 1 px transparent strip and stays
   mapped. `draw_inner_bar` grows it on demand (`panel_layer.set_size(0, ceil(need))` +
   `panel_configured = false`, wait for configure) for a dropdown (`bar_panel_target_bottom()` +
@@ -163,8 +163,10 @@ different shell layout on top of the same content renderers, not just a containe
 - `src/bar_ui.rs` draws the bar: left = workspace pills (active accent pill, click
   `Act::BarWorkspace(id)` -> `hypr::switch_workspace`) + divider + media pill (art, elided
   title, 5-bar visualizer; `Act::BarMedia`); centre = date/time clock (`Act::BarCalendar`);
-  right = settings sliders (`BarSettings`), bell + unread badge (`BarNotif`), battery + volume
-  with labels (`BarBattery` / `BarVolume` -> dashboard toggle), active timer
+  right = settings sliders (`BarSettings`), bell + unread badge (`BarNotif`), battery (`BarBattery`
+  -> compact battery popover), volume + brightness (sun icon + %, `BarVolume` / `BarBrightness` ->
+  compact volume+brightness popover anchored under whichever module opened it; wheel adjusts
+  volume/brightness), active timer
   (`TimerExpand`), agent status ring (`AgentBubble`), updates arrow (`BarUpdates`), then the
   tray bubbles via `tray_ui::draw_bubbles` (its `TrayParams::surf_w` clamps the menu;
   `draw_popups` renders tooltip/menu on the panel surface with a vertically translated `cy`).
@@ -200,11 +202,14 @@ different shell layout on top of the same content renderers, not just a containe
 - **Panel motion (Top Bar has its own Waybar-style animation, not the 400 ms island morph)**:
   `BAR_MORPH` = 0.22 s `OutCubic`; content scales 0.94 -> 1.0 (not 0.45) and drops in from under
   the bar: `BAR_GAP` is 0 and panels are **curved-notch attached** tabs — the join with the bar
-  flares outward through the same concave shoulders as the Curved Notch preset
-  (`appearance::curved_notch_path`, 20 px rounded bottom corners, `curved_notch_outline_path` for
-  a hairline along shoulders/sides/bottom only). The flare reaches past the panel rect, so the
-  mask/`clear_outside_rect` box, input region, horizontal anchor clamp (`8 + shoulder fx`) and
-  panel damage band all grow by `shoulder().0`. The bar itself has no bottom hairline (`bar_ui`
+  flares outward through concave shoulders (`appearance::bar_popup_path`, 20 px rounded bottom
+  corners, `bar_popup_outline_path` for a hairline along shoulders/sides/bottom only). Top Bar
+  popups use their own softer shoulder geometry (`bar_shoulder`: `BAR_FLARE_X` 34 /
+  `BAR_FLARE_Y` 56, capped by panel size) with **quintic Bezier shoulders** (zero curvature at
+  both ends, so the curve eases out of the bar edge and into the straight side) instead of the
+  Curved Notch preset's single cubic. The flare reaches past the panel rect, so the
+  mask/`clear_outside_rect` box, input region, horizontal anchor clamp (`8 + bar_shoulder fx`)
+  and panel damage band all grow by `bar_shoulder().0`. The bar itself has no bottom hairline (`bar_ui`
   paints only the near-black strip) so the popup joins seamlessly. `render_bar_panel` starts the
   panel 8 px up behind the bar (`ay -= 8 * (1 - panel_a)`, clipped by the panel surface) while
   fading it in, and closing reverses it upward. A dropdown opens at its final size immediately

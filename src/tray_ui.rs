@@ -160,7 +160,7 @@ pub fn draw_bubbles(pm: &mut Pixmap, cx: &Ctx, p: &TrayParams, hits: &mut Vec<Hi
 /// rounded bottom corners) in the Top Bar.
 fn popup_path(x: f32, y: f32, w: f32, h: f32, r: f32, attached: bool) -> Option<Path> {
     if attached {
-        crate::appearance::curved_notch_path(x, y, w, h, r)
+        crate::appearance::bar_popup_path(x, y, w, h, r)
     } else {
         rrect_path(x, y, w, h, r)
     }
@@ -181,7 +181,7 @@ fn popup_stroke(
         return;
     }
     // attached: hairline along curved shoulders/sides/bottom, no line along the bar edge
-    if let Some(p) = crate::appearance::curved_notch_outline_path(x, y, w, h, r) {
+    if let Some(p) = crate::appearance::bar_popup_outline_path(x, y, w, h, r) {
         let mut paint = Paint::default();
         paint.set_color(color);
         paint.anti_alias = true;
@@ -233,7 +233,7 @@ pub fn draw_popups(pm: &mut Pixmap, cx: &Ctx, p: &TrayParams, hits: &mut Vec<Hit
             }
             let mut bx = bubble_x(p, p.tip_idx) + BUBBLE / 2.0 - w / 2.0;
             if p.bar_attached {
-                let fx = crate::appearance::shoulder(w, h).0;
+                let fx = crate::appearance::bar_shoulder(w, h).0;
                 let room = ((p.surf_w - w) / 2.0).max(0.0);
                 let margin = (8.0 + fx).min(room).max(0.0);
                 bx = bx.clamp(margin, (p.surf_w - w - margin).max(margin));
@@ -341,7 +341,7 @@ fn draw_menu(
     let h = col_h + 16.0;
     let bcx = bubble_x(p, mi) + BUBBLE / 2.0;
     let margin = if p.bar_attached {
-        let fx = crate::appearance::shoulder(MENU_W, col_h + 16.0).0;
+        let fx = crate::appearance::bar_shoulder(MENU_W, col_h + 16.0).0;
         let room = ((p.surf_w - MENU_W) / 2.0).max(0.0);
         (8.0 + fx).min(room).max(0.0)
     } else {

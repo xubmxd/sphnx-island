@@ -226,6 +226,8 @@ pub enum Act {
     BarUpdates,
     /// Top bar compact popover: mute toggle in the volume popover.
     BarMute,
+    /// Top bar: brightness module (opens the volume + brightness popover under it).
+    BarBrightness,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -424,6 +426,8 @@ pub struct Island {
     bar_layout: crate::bar_ui::BarLayout,
     /// Top Bar: horizontal anchor for the currently open/held dropdown panel.
     bar_panel_anchor: Option<f32>,
+    /// Top Bar: volume+brightness popover was opened from the brightness module.
+    bar_controls_brightness: bool,
     // agent: bubble entrance (300 ms OutQuint), chat transcript scroll, hit rects
     agent_appear: Tween,
     pub agent_scroll: f32,
@@ -622,6 +626,7 @@ impl Island {
             tray_right: 0.0,
             bar_layout: crate::bar_ui::BarLayout::default(),
             bar_panel_anchor: None,
+            bar_controls_brightness: false,
             surf_w: SURF_W as f32,
             surf_h: SURF_H as f32,
             bar_mode: false,
@@ -650,12 +655,26 @@ impl Island {
         crate::appearance::BAR_GAP + self.h.to
     }
 
+    pub fn set_bar_controls_source(&mut self, brightness: bool) {
+        self.bar_controls_brightness = brightness;
+    }
+
+    pub fn bar_controls_from_brightness(&self) -> bool {
+        self.bar_controls_brightness
+    }
+
     fn bar_anchor_for(&self, st: St) -> f32 {
         let l = &self.bar_layout;
         let center = self.surf_w / 2.0;
         match st {
             St::Dashboard => l.volume_x,
-            St::BarVolume => l.volume_x,
+            St::BarVolume => {
+                if self.bar_controls_brightness {
+                    l.brightness_x
+                } else {
+                    l.volume_x
+                }
+            }
             St::BarBattery => l.battery_x,
             St::BarNotifs => l.notif_x,
             St::OmniCalendar => l.clock_x,
@@ -1593,7 +1612,7 @@ impl Island {
         let w = self.w.value();
         let (x, y) = if self.bar_mode {
             let hcur = self.h.value();
-            let fx = crate::appearance::shoulder(w, hcur).0;
+            let fx = crate::appearance::bar_shoulder(w, hcur).0;
             let room = ((surf_w - w) / 2.0).max(0.0);
             let margin = (8.0 + fx).min(room).max(0.0);
             let x = match self.bar_panel_anchor {
@@ -1796,7 +1815,14 @@ impl Island {
     pub fn render_bar_strip(&mut self, pm: &mut Pixmap, cx: &Ctx) -> Vec<Hit> {
         use crate::appearance::BAR_H;
         let mut hits = Vec::new();
-        let layout = crate::bar_ui::draw_bar(pm, cx, self.surf_w, self.state, &mut hits);
+        let layout = crate::bar_ui::draw_bar(
+            pm,
+            cx,
+            self.surf_w,
+            self.state,
+            self.bar_controls_brightness,
+            &mut hits,
+        );
         self.bar_layout = layout;
         self.tray_right = layout.tray_right;
         self.tray_bar = None;
@@ -1860,8 +1886,8 @@ impl Island {
         ay -= slide;
 
         if panel_a > 0.002 {
-            let shape = crate::appearance::curved_notch_path(ax, ay, aw, ah, r);
-            let flare = crate::appearance::shoulder(aw, ah).0;
+            let shape = crate::appearance::bar_popup_path(ax, ay, aw, ah, r);
+            let flare = crate::appearance::bar_shoulder(aw, ah).0;
             if let Some(p) = &shape {
                 let mut paint = Paint::default();
                 paint.set_color(rgba(NOTCH_BG, panel_a));
@@ -1892,7 +1918,7 @@ impl Island {
                 (ay + ah) * gs,
             );
             // Hairline outline on the curved shoulders/sides/bottom only (no line along the bar).
-            if let Some(p) = crate::appearance::curved_notch_outline_path(
+            if let Some(p) = crate::appearance::bar_popup_outline_path(
                 ax + 0.5,
                 ay,
                 aw - 1.0,
@@ -7914,7 +7940,7 @@ pub(crate) fn draw_speaker(pm: &mut Pixmap, cx: f32, cy: f32, level: f32, muted:
     }
 }
 
-fn draw_sun(pm: &mut Pixmap, cx: f32, cy: f32, level: f32, c: Color) {
+pub(crate) fn draw_sun(pm: &mut Pixmap, cx: f32, cy: f32, level: f32, c: Color) {
     fill_circle(pm, cx, cy, 3.8, c);
     let (r0, r1) = if level < 0.5 { (6.0, 8.0) } else { (6.0, 9.5) };
     for i in 0..8 {
@@ -9621,7 +9647,7 @@ mod tests {
         let (hits, bar_pm, pm) = bar_frames(&mut isl, &fx, w, panel_h, 40);
         let (rx, ry, rw, rh) = isl.bar_panel_rect_for(w);
         assert!((ry - crate::appearance::BAR_GAP).abs() < 0.01);
-        let sh_fx = crate::appearance::shoulder(rw, rh).0;
+        let sh_fx = crate::appearance::bar_shoulder(rw, rh).0;
         let room = ((w - rw) / 2.0).max(0.0);
         let margin = (8.0 + sh_fx).min(room).max(0.0);
         let want_x = (vol_cx - rw / 2.0).clamp(margin, (w - rw - margin).max(margin));
@@ -9669,7 +9695,7 @@ mod tests {
             .map(|h| h.x + h.w / 2.0)
             .expect("bell hit");
         let (nrx, _, nrw, nrh) = isl.bar_panel_rect_for(w);
-        let n_sh_fx = crate::appearance::shoulder(nrw, nrh).0;
+        let n_sh_fx = crate::appearance::bar_shoulder(nrw, nrh).0;
         let nroom = ((w - nrw) / 2.0).max(0.0);
         let nmargin = (8.0 + n_sh_fx).min(nroom).max(0.0);
         let want_nx =
@@ -9727,6 +9753,7 @@ mod tests {
         }
         for want in [
             Act::BarBattery,
+            Act::BarBrightness,
             Act::BarVolume,
             Act::BarUpdates,
             Act::TimerExpand,
@@ -9883,11 +9910,30 @@ mod tests {
         let (rx, ry, rw, rh) = isl.bar_panel_rect_for(w);
         assert_eq!((rw, rh), (BAR_POP_W, BAR_VOLUME_H));
         assert!((ry - crate::appearance::BAR_GAP).abs() < 0.01);
-        let sh_fx = crate::appearance::shoulder(rw, rh).0;
+        let sh_fx = crate::appearance::bar_shoulder(rw, rh).0;
         let room = ((w - rw) / 2.0).max(0.0);
         let margin = (8.0 + sh_fx).min(room).max(0.0);
         let want_x = (vol_cx - rw / 2.0).clamp(margin, (w - rw - margin).max(margin));
         assert!((rx - want_x.round()).abs() < 0.6, "volume popover not anchored under icon");
+        // Opening the same popover from the brightness module anchors it under the sun icon.
+        let bright_cx = idle_hits
+            .iter()
+            .find(|h| h.act == Act::BarBrightness)
+            .map(|h| h.x + h.w / 2.0)
+            .unwrap();
+        isl.set_bar_controls_source(true);
+        let (hits, _, _) = bar_frames(&mut isl, &fx, w, panel_h, 40);
+        assert!(hits.iter().any(|h| h.act == Act::Slider(0)));
+        let (brx, _, brw, brh) = isl.bar_panel_rect_for(w);
+        let bfx = crate::appearance::bar_shoulder(brw, brh).0;
+        let broom = ((w - brw) / 2.0).max(0.0);
+        let bmargin = (8.0 + bfx).min(broom).max(0.0);
+        let bwant = (bright_cx - brw / 2.0).clamp(bmargin, (w - brw - bmargin).max(bmargin));
+        assert!(
+            (brx - bwant.round()).abs() < 0.6,
+            "brightness popover should anchor under the sun module"
+        );
+        isl.set_bar_controls_source(false);
 
         // Battery has its own compact details popover.
         isl.set_state(St::BarBattery, &fx.now);

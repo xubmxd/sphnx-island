@@ -432,29 +432,122 @@ pub fn curved_notch_path(x: f32, y: f32, w: f32, h: f32, r: f32) -> Option<Path>
     pb.finish()
 }
 
-/// Open outline matching `curved_notch_path` without its top edge: the curved shoulders, straight
-/// sides and rounded bottom corners. Used for attached Top Bar popups (no border line along the
-/// bar join, but a hairline along the curved flare).
-pub fn curved_notch_outline_path(x: f32, y: f32, w: f32, h: f32, r: f32) -> Option<Path> {
+/// Smooth shoulder sizes for attached Top Bar popups: wider and taller than the Curved Notch
+/// preset so the join flows into the bar instead of reading as a tight hook.
+pub const BAR_FLARE_X: f32 = 34.0;
+pub const BAR_FLARE_Y: f32 = 56.0;
+
+pub fn bar_shoulder(w: f32, h: f32) -> (f32, f32) {
+    let fy = BAR_FLARE_Y.min(h * 0.5).max(0.0);
+    let fx = BAR_FLARE_X.min(w * 0.17).min(fy * 0.7).max(0.0);
+    (fx, fy)
+}
+
+/// Evaluate a quintic Bezier shoulder (zero curvature at both ends, so it eases out of the
+/// straight bar edge and into the vertical side) and append it to `pb`.
+fn quintic_shoulder(pb: &mut PathBuilder, p: [(f32, f32); 6]) {
+    const STEPS: usize = 28;
+    for i in 1..=STEPS {
+        let t = i as f32 / STEPS as f32;
+        let u = 1.0 - t;
+        let b0 = u * u * u * u * u;
+        let b1 = 5.0 * u * u * u * u * t;
+        let b2 = 10.0 * u * u * u * t * t;
+        let b3 = 10.0 * u * u * t * t * t;
+        let b4 = 5.0 * u * t * t * t * t;
+        let b5 = t * t * t * t * t;
+        let x = p[0].0 * b0 + p[1].0 * b1 + p[2].0 * b2 + p[3].0 * b3 + p[4].0 * b4 + p[5].0 * b5;
+        let y = p[0].1 * b0 + p[1].1 * b1 + p[2].1 * b2 + p[3].1 * b3 + p[4].1 * b4 + p[5].1 * b5;
+        pb.line_to(x, y);
+    }
+}
+
+/// Top Bar attached popup shape: curved-notch join with quintic shoulders, straight sides and
+/// rounded bottom corners.
+pub fn bar_popup_path(x: f32, y: f32, w: f32, h: f32, r: f32) -> Option<Path> {
     if w <= 0.5 || h <= 0.5 {
         return None;
     }
     let radius = r.max(0.0).min(w / 2.0).min(h / 2.0);
-    let (fx, fy) = shoulder(w, h);
+    let (fx, fy) = bar_shoulder(w, h);
     let fx = fx.min(w / 2.0);
     let fy = fy.min(h - radius).max(0.0);
     let k = 0.552_284_75;
     let (l, rr) = (x, x + w);
     let mut pb = PathBuilder::new();
     pb.move_to(l - fx, y);
-    // left concave shoulder, down into the straight side
+    pb.line_to(rr + fx, y);
+    // right shoulder: top edge tip -> vertical side
+    quintic_shoulder(
+        &mut pb,
+        [
+            (rr + fx, y),
+            (rr + 0.70 * fx, y),
+            (rr + 0.38 * fx, y),
+            (rr, y + 0.38 * fy),
+            (rr, y + 0.70 * fy),
+            (rr, y + fy),
+        ],
+    );
+    pb.line_to(rr, y + h - radius);
     pb.cubic_to(
-        l - fx + k * fx,
-        y,
+        rr,
+        y + h - radius + k * radius,
+        rr - radius + k * radius,
+        y + h,
+        rr - radius,
+        y + h,
+    );
+    pb.line_to(l + radius, y + h);
+    pb.cubic_to(
+        l + radius - k * radius,
+        y + h,
         l,
-        y + fy - k * fy,
+        y + h - radius + k * radius,
         l,
-        y + fy,
+        y + h - radius,
+    );
+    pb.line_to(l, y + fy);
+    // left shoulder: vertical side -> top edge tip
+    quintic_shoulder(
+        &mut pb,
+        [
+            (l, y + fy),
+            (l, y + 0.70 * fy),
+            (l, y + 0.38 * fy),
+            (l - 0.38 * fx, y),
+            (l - 0.70 * fx, y),
+            (l - fx, y),
+        ],
+    );
+    pb.close();
+    pb.finish()
+}
+
+/// Open outline of `bar_popup_path` without the bar-attached top edge.
+pub fn bar_popup_outline_path(x: f32, y: f32, w: f32, h: f32, r: f32) -> Option<Path> {
+    if w <= 0.5 || h <= 0.5 {
+        return None;
+    }
+    let radius = r.max(0.0).min(w / 2.0).min(h / 2.0);
+    let (fx, fy) = bar_shoulder(w, h);
+    let fx = fx.min(w / 2.0);
+    let fy = fy.min(h - radius).max(0.0);
+    let k = 0.552_284_75;
+    let (l, rr) = (x, x + w);
+    let mut pb = PathBuilder::new();
+    pb.move_to(l - fx, y);
+    // left shoulder: tip -> vertical side
+    quintic_shoulder(
+        &mut pb,
+        [
+            (l - fx, y),
+            (l - 0.70 * fx, y),
+            (l - 0.38 * fx, y),
+            (l, y + 0.38 * fy),
+            (l, y + 0.70 * fy),
+            (l, y + fy),
+        ],
     );
     pb.line_to(l, y + h - radius);
     pb.cubic_to(
@@ -475,14 +568,17 @@ pub fn curved_notch_outline_path(x: f32, y: f32, w: f32, h: f32, r: f32) -> Opti
         y + h - radius,
     );
     pb.line_to(rr, y + fy);
-    // right concave shoulder, back up to the bar edge
-    pb.cubic_to(
-        rr,
-        y + fy - k * fy,
-        rr + fx - k * fx,
-        y,
-        rr + fx,
-        y,
+    // right shoulder: vertical side -> tip
+    quintic_shoulder(
+        &mut pb,
+        [
+            (rr, y + fy),
+            (rr, y + 0.70 * fy),
+            (rr, y + 0.38 * fy),
+            (rr + 0.38 * fx, y),
+            (rr + 0.70 * fx, y),
+            (rr + fx, y),
+        ],
     );
     pb.finish()
 }
