@@ -24,6 +24,7 @@ mod mpris;
 mod net;
 mod notes;
 mod notif;
+mod start_ui;
 mod sys;
 mod theme;
 mod themes;
@@ -301,6 +302,8 @@ enum TimerEv {
     /// an optimistic seek target expires and the polled position takes over again
     SeekHold(u64),
     UpdatePoll(u64),
+    /// the outgoing appearance finished retracting into the top edge: swap to the pending one
+    PresetSwap(u64),
 }
 
 /// Copy premultiplied RGBA (tiny-skia) into a wl_shm Argb8888 (little endian: B G R A) buffer.
@@ -387,6 +390,13 @@ struct App {
     app_vol_pending: Option<(u32, f32)>,
     cfg: config::Config,
     cfg_mtime: Option<std::time::SystemTime>,
+    /// A Top Bar <-> Classic/Notch appearance change waits for the outgoing appearance to
+    /// retract into the top edge before the layer geometry swaps (config::get() already holds
+    /// the target; `cfg` keeps the old appearance until the swap).
+    preset_swap_pending: bool,
+    /// True while the pending swap is being applied in `apply_config`.
+    preset_swapping: bool,
+    preset_swap_gen: u64,
     net_tx: smithay_client_toolkit::reexports::calloop::channel::Sender<NetMsg>,
     audio_tx: smithay_client_toolkit::reexports::calloop::channel::Sender<AudioMsg>,
     theme_tx: smithay_client_toolkit::reexports::calloop::channel::Sender<ThemeMsg>,
@@ -504,7 +514,10 @@ fn configure_layer(layer: &LayerSurface, preset: appearance::Appearance, bar_h: 
         layer.set_anchor(Anchor::TOP);
         layer.set_size(SURF_W, SURF_H);
     }
-    layer.set_margin(preset.top_margin(), 0, 0, 0);
+    // Margin stays 0 for every preset: Classic's 5 px float is part of the island rect
+    // (`Appearance::top_offset`), so Classic/Notch/Curved Notch share one layer geometry and a
+    // preset switch never reconfigures or moves the layer surface.
+    layer.set_margin(0, 0, 0, 0);
     layer.set_exclusive_zone(preset.exclusive_zone());
 }
 
@@ -559,7 +572,11 @@ impl App {
         let prev = self.island.state;
         if prev != s {
             if s == St::AppLauncher {
-                self.launcher.open(&self.dash.icon_theme);
+                if self.cfg.appearance.is_bar() {
+                    self.launcher.open_bar(&self.dash.icon_theme);
+                } else {
+                    self.launcher.open(&self.dash.icon_theme);
+                }
             }
             if prev == St::AppLauncher {
                 self.launcher.close();
@@ -1012,12 +1029,53 @@ impl App {
     fn apply_config(&mut self) {
         let c = config::get();
         let appearance_changed = self.cfg.appearance != c.appearance;
+        let crosses_bar = self.cfg.appearance.is_bar() != c.appearance.is_bar();
+        // A Classic/Notch <-> Top Bar change first retracts the outgoing appearance into the top
+        // edge on the current surface; the actual swap runs from `TimerEv::PresetSwap`. While
+        // pending, repeated config applies either keep the target or cancel it (reverted / moved
+        // back to the current side), and the retract is aborted in the latter case.
+        if self.preset_swap_pending && !self.preset_swapping {
+            if crosses_bar {
+                return;
+            }
+            self.preset_swap_pending = false;
+            self.preset_swap_gen += 1;
+            self.island.cancel_preset_exit();
+        }
+        if appearance_changed && crosses_bar && self.configured && !self.preset_swapping {
+            self.preset_swap_pending = true;
+            self.preset_swap_gen += 1;
+            let gen = self.preset_swap_gen;
+            self.island.start_preset_exit();
+            // Check after the retract duration; `PresetSwap` retries if the tween frame has not
+            // landed yet (see the handler: the old surface must be fully blank before the
+            // geometry swap or the compositor stretches its last buffer into the new layer).
+            self.schedule(
+                (crate::island::PRESET_EXIT * 1000.0) as u64,
+                TimerEv::PresetSwap(gen),
+            );
+            self.redraw();
+            return;
+        }
         let bar_height_changed = (self.cfg.bar_height - c.bar_height).abs() > 0.01;
         let was_bar = self.cfg.appearance.is_bar();
         let saver_changed = self.cfg.power_saver != c.power_saver;
         let bubble_before = self.cfg.update_bubble;
         self.cfg = c.clone();
         let now_bar = c.appearance.is_bar();
+        // Drive the appearance transition: Classic / Notch / Curved Notch share one layer
+        // geometry and morph their shell in place; a switch into or out of the Top Bar swaps the
+        // surface geometry and plays the reveal on the incoming surface instead.
+        if !self.configured {
+            self.island.set_appearance_look(c.appearance, false);
+        } else if appearance_changed {
+            if was_bar == now_bar {
+                self.island.set_appearance_look(c.appearance, true);
+            } else {
+                self.island.set_appearance_look(c.appearance, false);
+                self.island.start_preset_reveal();
+            }
+        }
         if appearance_changed || bar_height_changed {
             // the cached destination carries the previous preset's dimensions/radius
             self.island.invalidate_target();
@@ -1026,7 +1084,7 @@ impl App {
                 if was_bar {
                     if matches!(
                         self.island.state,
-                        St::BarVolume | St::BarBattery | St::BarNotifs
+                        St::BarVolume | St::BarBattery | St::BarNotifs | St::AppLauncher
                     ) {
                         self.go_resting();
                     }
@@ -1042,22 +1100,27 @@ impl App {
                 self.layer.commit();
                 self.apply_kb_focus();
             }
-            if self.configured && (appearance_changed || now_bar) {
-                // Layer geometry: fixed centred buffer for Classic/Notch; full-width adjustable
-                // strip for the Top Bar. Height changes while in Bar also reconfigure the bar
-                // surface and move the panel surface's top margin.
-                configure_layer(&self.layer, c.appearance, c.bar_height);
-                self.layer.commit();
-                if now_bar || was_bar {
-                    self.panel_layer
-                        .set_margin(c.bar_height.clamp(28.0, 56.0).ceil() as i32, 0, 0, 0);
-                    self.panel_layer.commit();
-                }
-                if was_bar != now_bar || bar_height_changed {
+            if self.configured {
+                if appearance_changed && was_bar == now_bar {
+                    // Same layer geometry (Classic / Notch / Curved Notch): morph in place
+                    // without reconfiguring or moving the layer surface.
+                    self.redraw();
+                } else if appearance_changed || bar_height_changed {
+                    // Layer geometry: fixed centred buffer for Classic/Notch; full-width
+                    // adjustable strip for the Top Bar. Height changes while in Bar also
+                    // reconfigure the bar surface and move the panel surface's top margin.
+                    configure_layer(&self.layer, c.appearance, c.bar_height);
+                    self.layer.commit();
+                    if now_bar || was_bar {
+                        self.panel_layer
+                            .set_margin(c.bar_height.clamp(28.0, 56.0).ceil() as i32, 0, 0, 0);
+                        self.panel_layer.commit();
+                    }
                     self.configured = false;
                     self.frame_pending = false;
-                } else {
-                    self.redraw();
+                    // The incoming surface must start its reveal from the first frame, not with
+                    // a dt that spans the reconfiguration gap (which jumped the unfold ahead).
+                    self.last_frame = None;
                 }
             }
         }
@@ -1142,6 +1205,19 @@ impl App {
         self.redraw();
     }
 
+    /// Switch the appearance preset on the fly (IPC `setAppearance` / `nextAppearance`), persist
+    /// it to the config like the Settings row does, and apply it live. Returns the preset slug.
+    fn set_appearance_ipc(&mut self, preset: appearance::Appearance) -> String {
+        if self.cfg.appearance != preset {
+            let mut c = config::get();
+            c.appearance = preset;
+            config::save(&c);
+            self.cfg_mtime = config::mtime();
+            self.apply_config();
+        }
+        preset.slug().to_string()
+    }
+
     /// Apply / restore the user-space power saver bundle: lower screen brightness and turn off
     /// Hyprland animations + blur. The previous values are restored when the mode is turned off.
     fn set_power_saver(&mut self, on: bool) {
@@ -1199,7 +1275,10 @@ impl App {
     }
 
     fn show_osd(&mut self, kind: OsdKind, value: f32) {
-        if self.start.elapsed() < Duration::from_millis(1000) || self.hover {
+        // The Top Bar strip spans the full width, so merely resting the pointer on it must not
+        // suppress the OSD (Classic/Notch keep the hover guard to avoid interrupting the island).
+        let hover_blocks = self.hover && !self.cfg.appearance.is_bar();
+        if self.start.elapsed() < Duration::from_millis(1000) || hover_blocks {
             return;
         }
         if !matches!(
@@ -1324,12 +1403,10 @@ impl App {
             self.vol = v;
             self.muted = m;
             if changed {
-                if self.cfg.appearance.is_bar()
-                    || matches!(
-                        self.island.state,
-                        St::Dashboard | St::Settings | St::BarVolume
-                    )
-                {
+                if matches!(
+                    self.island.state,
+                    St::Dashboard | St::Settings | St::BarVolume
+                ) {
                     self.redraw();
                 } else {
                     self.show_osd(OsdKind::Volume, v);
@@ -2237,7 +2314,9 @@ impl App {
             under.filter(|a| {
                 matches!(
                     a,
-                    Act::BarWorkspace(_)
+                    Act::BarStart
+                        | Act::AppPick(_)
+                        | Act::BarWorkspace(_)
                         | Act::BarMedia
                         | Act::BarLyrics
                         | Act::BarCalendar
@@ -2744,6 +2823,7 @@ impl App {
             St::AppLauncher => {
                 let ctrl = self.mods.ctrl;
                 let shift = self.mods.shift;
+                let grid = self.cfg.appearance.is_bar();
                 match ev.keysym {
                     Keysym::Escape => {
                         if !self.launcher.query.is_empty() {
@@ -2757,14 +2837,54 @@ impl App {
                             return self.go_resting();
                         }
                     }
-                    Keysym::Down | Keysym::Tab => self.launcher.step(1),
-                    Keysym::Up | Keysym::ISO_Left_Tab => self.launcher.step(-1),
+                    Keysym::Down => {
+                        if grid {
+                            self.launcher.grid_move(0, 1);
+                        } else {
+                            self.launcher.step(1);
+                        }
+                    }
+                    Keysym::Up => {
+                        if grid {
+                            self.launcher.grid_move(0, -1);
+                        } else {
+                            self.launcher.step(-1);
+                        }
+                    }
+                    Keysym::Tab => {
+                        if grid {
+                            self.launcher.grid_move(1, 0);
+                        } else {
+                            self.launcher.step(1);
+                        }
+                    }
+                    Keysym::ISO_Left_Tab => {
+                        if grid {
+                            self.launcher.grid_move(-1, 0);
+                        } else {
+                            self.launcher.step(-1);
+                        }
+                    }
+                    Keysym::Page_Down if grid => self.launcher.grid_page(1),
+                    Keysym::Page_Up if grid => self.launcher.grid_page(-1),
                     Keysym::f if ctrl => {
                         let c = self.launcher.cur;
                         self.launcher.toggle_fav_at(c);
                     }
-                    Keysym::Left if self.launcher.query.is_empty() => self.launcher.step(-1),
-                    Keysym::Right if self.launcher.query.is_empty() => self.launcher.step(1),
+                    Keysym::Left if self.launcher.query.is_empty() => {
+                        if grid {
+                            self.launcher.grid_move(-1, 0);
+                        } else {
+                            self.launcher.step(-1);
+                        }
+                    }
+                    Keysym::Right if self.launcher.query.is_empty() => {
+                        if grid {
+                            self.launcher.grid_move(1, 0);
+                        } else {
+                            self.launcher.step(1);
+                        }
+                    }
                     _ => {
                         if self
                             .launcher
@@ -3052,6 +3172,32 @@ impl App {
             TimerEv::SeekHold(g) => {
                 if g == self.seek_gen && self.seek_hold.take().is_some() {
                     self.redraw();
+                }
+            }
+            TimerEv::PresetSwap(g) => {
+                if g == self.preset_swap_gen && self.preset_swap_pending {
+                    if !self.island.preset_exit_done() {
+                        // Never reconfigure while any of the outgoing look is still painted:
+                        // the compositor keeps showing the old buffer at the new layer geometry
+                        // until the first new commit, so swapping early flashed the retracting
+                        // surface stretched across the bar (most visible from the notch presets,
+                        // which attach at y=0). Retry until the retract has presented its fully
+                        // transparent frame.
+                        self.schedule(16, TimerEv::PresetSwap(g));
+                        return;
+                    }
+                    self.preset_swap_pending = false;
+                    let target = config::get();
+                    if target.appearance.is_bar() != self.cfg.appearance.is_bar() {
+                        // Still crossing the bar boundary: apply the swap now (this starts the
+                        // incoming reveal on the new surface).
+                        self.preset_swapping = true;
+                        self.apply_config();
+                        self.preset_swapping = false;
+                    } else {
+                        self.island.cancel_preset_exit();
+                        self.apply_config();
+                    }
                 }
             }
             TimerEv::UpdatePoll(g) => {
@@ -3463,7 +3609,7 @@ impl App {
     /// the island itself, and the tray tooltip / menu, which hang below it. (Classic / Notch.)
     fn full_frame_rows(&self) -> u32 {
         let preset = self.cfg.appearance;
-        let (_, _, _, h) =
+        let (_, ry, _, h) =
             appearance::to_screen_rect(preset, self.island.rect(), self.surf_w);
         let (_, _, _, tray_bottom) =
             appearance::to_screen_rect(preset, self.island.tray_bottom_rect(), self.surf_w);
@@ -3475,7 +3621,7 @@ impl App {
                 bh
             })
             .unwrap_or(0.0);
-        ((h.ceil() as u32) + 3)
+        ((ry + h).ceil() as u32 + 3)
             .max(tray_bottom.ceil() as u32 + 3)
             .max(bubble_bottom.ceil() as u32 + 3)
             .min(self.surf_h.ceil() as u32)
@@ -3491,7 +3637,7 @@ impl App {
         let sw = self.surf_w;
         let (rx, _, rw, rh) = self.island.rect();
         // a Curved Notch flares outside its rect at the top edge, so the damage band must cover it
-        let flare = appearance::flare(preset, rw, rh) * sc;
+        let flare = self.island.appearance_flare(rw, rh) * sc;
         let (ix, _, iw, _) = appearance::to_screen_rect(preset, (rx, 0.0, rw, rh), sw);
         let (mut x0, mut x1) = (ix - flare, ix + iw + flare);
         if let Some(r) = self.island.timer_bubble {
@@ -3612,7 +3758,7 @@ impl App {
         let preset = self.cfg.appearance;
         let rect = self.island.rect();
         // the Curved Notch shoulders are part of the panel, so they take clicks too
-        let flare = appearance::flare(preset, rect.2, rect.3) * appearance::scale(preset);
+        let flare = self.island.appearance_flare(rect.2, rect.3) * appearance::scale(preset);
         let (x, y, w, h) = appearance::to_screen_rect(preset, rect, sw);
         if let Ok(region) = Region::new(&self.compositor) {
             let x0 = (x - flare).max(0.0);
@@ -3897,12 +4043,29 @@ impl App {
             if self.island.bar_panel_visible() {
                 let (x, y, w, h) = self.island.bar_panel_rect_for(self.panel_w);
                 let flank = appearance::bar_shoulder(w, h).0;
-                region.add(
-                    (x - flank).floor() as i32,
-                    y.floor() as i32,
-                    (w + 2.0 * flank).ceil() as i32 + 1,
-                    h.ceil() as i32 + 1,
-                );
+                if self.island.bar_panel_left_flush() {
+                    region.add(
+                        0,
+                        y.floor() as i32,
+                        (x + w + flank).ceil() as i32 + 1,
+                        h.ceil() as i32 + 1,
+                    );
+                } else if self.island.bar_panel_right_flush() {
+                    let x0 = (x - flank).max(0.0);
+                    region.add(
+                        x0.floor() as i32,
+                        y.floor() as i32,
+                        (self.panel_w - x0).ceil() as i32 + 1,
+                        h.ceil() as i32 + 1,
+                    );
+                } else {
+                    region.add(
+                        (x - flank).floor() as i32,
+                        y.floor() as i32,
+                        (w + 2.0 * flank).ceil() as i32 + 1,
+                        h.ceil() as i32 + 1,
+                    );
+                }
             }
             if let Some((x, y, w, h)) = self.island.tray_menu_rect {
                 let flank = appearance::bar_shoulder(w, h).0;
@@ -3956,7 +4119,13 @@ impl App {
                         let (mut x0, mut x1) = if self.island.bar_panel_visible() {
                             let (rx, _, rw, rh) = self.island.bar_panel_rect_for(self.panel_w);
                             let flank = appearance::bar_shoulder(rw, rh).0;
-                            (rx - flank, rx + rw + flank)
+                            if self.island.bar_panel_left_flush() {
+                                (0.0, rx + rw + flank)
+                            } else if self.island.bar_panel_right_flush() {
+                                ((rx - flank).max(0.0), sw_log)
+                            } else {
+                                (rx - flank, rx + rw + flank)
+                            }
                         } else {
                             (sw_log / 2.0, sw_log / 2.0)
                         };
@@ -4553,6 +4722,13 @@ impl App {
             self.apply_kb_focus();
         }
         match act {
+            Some(Act::BarStart) => {
+                if self.island.state == St::AppLauncher {
+                    self.go_resting();
+                } else {
+                    self.go(St::AppLauncher);
+                }
+            }
             Some(Act::BarWorkspace(id)) => {
                 crate::hypr::switch_workspace(id);
             }
@@ -5540,12 +5716,10 @@ impl App {
                 self.bright = b;
             } else if (b - self.bright).abs() > 0.01 {
                 self.bright = b;
-                if self.cfg.appearance.is_bar()
-                    || matches!(
-                        self.island.state,
-                        St::Dashboard | St::Settings | St::BarVolume
-                    )
-                {
+                if matches!(
+                    self.island.state,
+                    St::Dashboard | St::Settings | St::BarVolume
+                ) {
                     self.redraw();
                 } else {
                     self.show_osd(OsdKind::Brightness, b);
@@ -5603,6 +5777,22 @@ impl App {
     fn ipc(&mut self, cmd: &str) -> String {
         let now = self.now;
         match cmd.trim() {
+            "appearance" | "getAppearance" => return self.cfg.appearance.slug().into(),
+            "nextAppearance" | "cycleAppearance" => {
+                let next = self.cfg.appearance.next();
+                return self.set_appearance_ipc(next);
+            }
+            other if other.starts_with("setAppearance") => {
+                let arg = other.strip_prefix("setAppearance").unwrap_or("").trim();
+                match appearance::Appearance::from_name(arg) {
+                    Some(preset) => return self.set_appearance_ipc(preset),
+                    None => {
+                        return format!(
+                            "unknown appearance '{arg}' (use: classic, notch, curved-notch, bar)"
+                        )
+                    }
+                }
+            }
             "nextIsland" => {
                 self.island.cycle(1, &now);
                 self.redraw();
@@ -6352,7 +6542,11 @@ impl PointerHandler for App {
                             vertical.absolute as f32
                         };
                         if d != 0.0 {
-                            self.launcher.step(if d > 0.0 { 1 } else { -1 });
+                            if self.cfg.appearance.is_bar() {
+                                self.launcher.grid_page(if d > 0.0 { 1 } else { -1 });
+                            } else {
+                                self.launcher.step(if d > 0.0 { 1 } else { -1 });
+                            }
                             self.redraw();
                         }
                     } else if self.island.state == St::GifPicker {
@@ -6742,6 +6936,9 @@ fn main() {
         app_vol_pending: None,
         cfg,
         cfg_mtime: config::mtime(),
+        preset_swap_pending: false,
+        preset_swapping: false,
+        preset_swap_gen: 0,
         net_tx: ntx2,
         audio_tx: aud_tx,
         theme_tx: thtx,

@@ -43,18 +43,6 @@ pub fn in_cubic(t: f32) -> f32 {
     t * t * t
 }
 
-/// Symmetric ease in/out (slow start, fast middle, soft finish) used for Top Bar popup
-/// collapse so it does not lose most of its height in the first frame.
-pub fn in_out_cubic(t: f32) -> f32 {
-    let t = t.clamp(0.0, 1.0);
-    if t < 0.5 {
-        4.0 * t * t * t
-    } else {
-        let u = -2.0 * t + 2.0;
-        1.0 - u * u * u / 2.0
-    }
-}
-
 /// Qt `Easing.OutBack` with `overshoot: 0.45` (calendar note card reveal).
 pub fn out_back_045(t: f32) -> f32 {
     let s = 0.45;
@@ -179,11 +167,13 @@ mod tests {
         assert!(t.done());
     }
     #[test]
-    fn in_out_cubic_eases_both_ends() {
-        assert!((in_out_cubic(0.0) - 0.0).abs() < 1e-6);
-        assert!((in_out_cubic(0.5) - 0.5).abs() < 1e-6);
-        assert!((in_out_cubic(1.0) - 1.0).abs() < 1e-6);
-        assert!(in_out_cubic(0.1) < 0.01 && in_out_cubic(0.9) > 0.99);
+    fn out_quad_moves_on_the_first_frame_and_lands_softly() {
+        // Top Bar collapse curve: ~16% of the way after one 60 Hz frame (a dead start reads as
+        // lag) while the last 25% of the duration only covers ~6% of the distance (no whip).
+        assert!(out_quad(0.0) == 0.0 && out_quad(1.0) == 1.0);
+        assert!(out_quad(1.0 / 12.0) > 0.1 && out_quad(1.0 / 12.0) < 0.3);
+        assert!(1.0 - out_quad(0.75) < 0.1);
+        assert!(out_quad(0.5) < 0.8);
     }
 
 }

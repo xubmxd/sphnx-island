@@ -144,9 +144,16 @@ pub fn eval_lua(code: String) {
     run(vec!["repl".into(), code]);
 }
 
+/// Lua expression that focuses workspace `id` (Hyprland 0.57 Lua dispatch API).
+fn workspace_focus_lua(id: i32) -> String {
+    format!("hl.dispatch(hl.dsp.focus({{ workspace = {id} }}))")
+}
+
 /// Switch to a workspace (Top Bar workspace pill click).
+/// Hyprland 0.57 dispatches through its Lua API; the old `hyprctl dispatch workspace N`
+/// shorthand fails to parse (`hl.dispatch(workspace N)` is invalid Lua).
 pub fn switch_workspace(id: i32) {
-    run(vec!["dispatch".into(), "workspace".into(), id.to_string()]);
+    eval_lua(workspace_focus_lua(id));
 }
 
 pub fn set_gaps(px: i32) {
@@ -304,7 +311,15 @@ impl Hypr {
 
 #[cfg(test)]
 mod tests {
-    use super::{parse_float_option, parse_option};
+    use super::{parse_float_option, parse_option, workspace_focus_lua};
+
+    #[test]
+    fn workspace_switch_uses_the_lua_focus_dispatcher() {
+        assert_eq!(
+            workspace_focus_lua(3),
+            "hl.dispatch(hl.dsp.focus({ workspace = 3 }))"
+        );
+    }
 
     #[test]
     fn parses_hyprland_getoption_outputs() {

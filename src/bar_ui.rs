@@ -19,6 +19,7 @@ use tiny_skia::*;
 #[derive(Clone, Copy, Debug, Default)]
 pub struct BarLayout {
     pub tray_right: f32,
+    pub start_x: f32,
     pub clock_x: f32,
     pub media_x: f32,
     pub lyrics_x: f32,
@@ -63,6 +64,17 @@ fn fg(active: bool, th: &Theme) -> [u8; 3] {
         th.c[5]
     } else {
         th.c[15]
+    }
+}
+
+/// Start menu glyph: four small rounded squares (a compact Windows-like grid).
+fn start_icon(pm: &mut Pixmap, cx: f32, cy: f32, c: Color) {
+    let s = 6.0;
+    let g = 3.0;
+    let x0 = cx - (s * 2.0 + g) / 2.0;
+    let y0 = cy - (s * 2.0 + g) / 2.0;
+    for (dx, dy) in [(0.0, 0.0), (s + g, 0.0), (0.0, s + g), (s + g, s + g)] {
+        fill_rrect(pm, x0 + dx, y0 + dy, s, s, 1.7, c);
     }
 }
 
@@ -167,6 +179,7 @@ pub fn draw_bar(
     let labels = cx.cfg.bar_labels;
     let mut layout = BarLayout {
         tray_right: center,
+        start_x: center,
         clock_x: center,
         media_x: center,
         lyrics_x: center,
@@ -199,8 +212,36 @@ pub fn draw_bar(
     // Persistent strip background (no bottom hairline: attached notch popups blend into the bar).
     fill_rrect(pm, 0.0, 0.0, surf_w, bar_h, 0.0, rgba(NOTCH_BG, 1.0));
 
-    // ---------------- left: workspaces + media ----------------
+    // ---------------- left: start menu + workspaces + media ----------------
     let mut x = PAD_X;
+    if cx.cfg.bar_start {
+        let bw = 28.0;
+        let active = state == St::AppLauncher;
+        let hovered = cx.hover == Some(Act::BarStart);
+        module_bg(pm, x, bw, cy, active, hovered, th);
+        start_icon(
+            pm,
+            x + bw / 2.0,
+            cy,
+            rgba(fg(active, th), 1.0),
+        );
+        layout.start_x = x + bw / 2.0;
+        hits.push(Hit {
+            x,
+            y: 0.0,
+            w: bw,
+            h: bar_h,
+            act: Act::BarStart,
+        });
+        x += bw + 6.0;
+        // separator only when something follows it in the left cluster
+        let has_ws = cx.cfg.bar_workspaces && !cx.ws_ids.is_empty();
+        let has_media = cx.cfg.bar_media;
+        if has_ws || has_media {
+            fill_rrect(pm, x, cy - 7.0, 1.0, 14.0, 0.5, rgba([255, 255, 255], 0.10));
+            x += 9.0;
+        }
+    }
     if cx.cfg.bar_workspaces {
         let mut rects: Vec<(i32, f32, f32)> = Vec::with_capacity(cx.ws_ids.len());
         for id in cx.ws_ids.iter().copied() {

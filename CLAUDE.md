@@ -94,7 +94,50 @@ edge (`transformOrigin: Item.Top`).
 
 `src/appearance.rs` owns presentation only; `island.rs` still lays every state out in *logical*,
 unscaled pixels with Classic's own numbers. The config key is `appearance` (`"classic"` default,
-`"notch"`, `"curved-notch"`; the draft name `"capsule"` still loads and is written back as `"notch"`).
+`"notch"`, `"curved-notch"`, `"bar"`; the draft name `"capsule"` still loads and is written back as
+`"notch"`). IPC: `island-shell ipc appearance` prints the current slug, `nextAppearance` cycles,
+`setAppearance <slug|label>` sets one (also accepts `capsule`, `top bar`); both persist to the
+config and apply live through the same path as the Settings row.
+
+### Appearance switching motion
+
+Switching appearance is animated in `Island` (driven from `App::apply_config`), and the switch
+must be interruptible (cycling fast resumes from the current blend).
+
+- **Classic <-> Notch <-> Curved Notch morphs in place** (400 ms `OutQuint`, `PRESET_MORPH`):
+  the three presets share one layer geometry (anchors TOP, size `SURF_W x SURF_H`, margin 0),
+  so `apply_config` does **not** reconfigure the layer for these switches.
+  Classic's 5 px float is `Appearance::top_offset()` added to the island rect (`bar_panel_rect_for`
+  non-bar branch), never a layer margin; its exclusive zone is `NOTCH_ZONE + top_offset` (45 px)
+  so application windows still clear the pill's bottom edge. `Island::set_appearance_look` blends `(classic, curved)`
+  weights (`appearance::look_weights`) from the current look to the new preset; `preset_look()`
+  drives `appearance::morph_clip_path` / `draw_morph_surface` — one cubic top-corner family
+  (signed offset `ex`: Classic rounded inward, Curved Notch flared outward; `ey` drop; animated
+  bottom radius `r`) whose pure weights reproduce the old Classic/Notch/Curved shapes exactly.
+  The Classic border alpha is scaled by the classic weight, `state_content_rect` eases the PAD
+  inset by the same weight, the top-corner flare (`appearance_flare`) feeds the mask/clear/damage/
+  input boxes, the Classic-transparent calendar panel fades in with `notch_panel = 1 - classic`,
+  and the timer bubble blends between its Classic and notch positions. `w/h/r` keep tweening to
+  the new preset's metrics with the same 400 ms `OutQuint`, so rect and shell morph together.
+- **Entering / leaving Top Bar** swaps the layer geometry in two phases so the outgoing look never
+  pops out: `apply_config` first starts `preset_exit` (`PRESET_EXIT` = 0.16 s `OutQuad`) and
+  stores the change as pending (`preset_swap_pending`); the current surface retracts upward into
+  the top edge with the shared wipe/feather (`render`, `render_bar_strip`, `render_bar_panel`),
+  and `TimerEv::PresetSwap` then runs the actual config swap. `preset_swapping` lets that call
+  through the pending guard; the new surface starts `preset_in` (`PRESET_REVEAL` = 0.26 s
+  `OutCubic`) and unfolds downward from the same top edge (top rows first, 10-16 px soft leading
+  edge; `reveal_rows_from_top`). Repeated config applies while pending either keep the target or
+  cancel it (reverted / back to the current side) and abort the retract. Both tweens are part of
+  `animating()` (and `preset_in/exit` feed `morphing()`), so the redraw loop drives them.
+  `TimerEv::PresetSwap` retries every 16 ms until `island.preset_exit_done()` before swapping:
+  reconfiguring while any of the old look is still painted makes the compositor show the last
+  old buffer stretched into the new layer geometry (a flash most visible coming from the notch
+  presets, which attach at y=0); the geometry swap also clears `last_frame` so the incoming
+  reveal starts at t=0 instead of skipping the reconfiguration gap.
+- `retarget()` auto-snaps the look to `cx.cfg.appearance` whenever `preset_t` is done, which keeps
+  direct `Island` users/tests in sync; the App starts the morph before the next retarget.
+- IPC `nextAppearance` / `setAppearance` and the Settings appearance row all go through
+  `apply_config`, so they get the same animation.
 
 - **The Notch is one projection, not a second layout.** `appearance::scale()` is applied by
   `gfx::set_scene_scale(scale, SURF_W/2, 0)` around the whole island `render()`, so the panel, its
@@ -163,7 +206,9 @@ different shell layout on top of the same content renderers, not just a containe
   tray menu rect (empty at idle); bar input region is the full strip. Keyboard focus
   (`apply_kb_focus`) switches to `panel_layer` in bar mode.
 - `src/bar_ui.rs` draws the bar: left = workspace pills (active accent pill, click
-  `Act::BarWorkspace(id)` -> `hypr::switch_workspace`) + divider + media pill (art, elided
+  `Act::BarWorkspace(id)` -> `hypr::switch_workspace`, which must use the Hyprland 0.57 Lua
+  dispatcher `hl.dispatch(hl.dsp.focus({ workspace = N }))`; `hyprctl dispatch workspace N`
+  fails to parse in Lua) + divider + media pill (art, elided
   title, 5-bar visualizer; `Act::BarMedia`); centre = date/time clock (`Act::BarCalendar`);
   right = settings sliders (`BarSettings`), bell + unread badge (`BarNotif`), battery (`BarBattery`
   -> compact battery popover), volume + brightness (sun icon + %, `BarVolume` / `BarBrightness` ->
@@ -192,9 +237,31 @@ different shell layout on top of the same content renderers, not just a containe
   cross-fade); a newly created workspace pops in from 0.65 scale because it has no previous pill
   rect. This replaces the Classic `WorkspaceOsd` in Bar mode.
   Hover washes use `cx.hover` (bar acts are allowed in `update_hover`) and active accents.
+- **Start menu (Bar app launcher)**: a left-side four-square start button
+  (`cfg.bar_start`, `Act::BarStart`) toggles `St::AppLauncher`; `App::go` calls
+  `Launcher::open_bar` in Bar mode (loads the full app list once, favorites pinned first) and
+  the ordinary `open` otherwise. `src/start_ui.rs` draws the Top Bar version inside the attached
+  dropdown as a Windows-style 560x464 panel **docked completely flush to the screen's left edge**
+  (`bar_panel_left_flush`; square bottom-left, straight left side, no left shoulder/curve, while
+  the right side keeps the curved bar join + rounded bottom-right corner via
+  `appearance::bar_popup_path_left_flush`, also used while it collapses): search
+  field (reuses `Launcher`'s `LineEdit`/clipboard/selection), "All apps" header + count,
+  pageable 4x3 grid (12 tiles; `GRID_COLS`/`GRID_ROWS`/`GRID_VISIBLE` in `apps.rs`, 48 px icons
+  loaded lazily for the visible page only, bounded 64-entry icon cache, missing-icon letter
+  tiles, favorite dot, hover/selected washes and `Act::AppPick(idx)`), and a footer with
+  keyboard hints + page indicator. Keyboard uses `grid_move` (arrows/Tab), `grid_page`
+  (PageUp/PageDown/wheel), Enter launches, Ctrl+F pins, Esc clears search then closes; clicks
+  launch, right-click pins. Classic/Notch keep the original horizontal carousel
+  (`draw_launcher`). `Act::AppPick` is in the Top Bar hover whitelist so tiles get hover washes.
 - `gfx::bell()` is one smooth bell silhouette (dome + rim + clapper) shared by the bar bell,
   notification cards/toasts and both empty states, instead of the old rounded-rect blob; the empty
   states use a smaller 2.4/1.8 scale.
+- **Settings is docked flush to the right screen edge** (`bar_panel_right_flush`): mirror of the
+  Start menu's left-flush docking — `appearance::bar_popup_path_right_flush` keeps a straight
+  right side and square bottom-right corner (no right shoulder/bottom curve) while the left side
+  keeps the curved shoulder join and rounded bottom-left corner. `bar_panel_rect_for` puts it at
+  `surf_w - w`, and the panel surface input region / damage band extend from `x - flank` to the
+  right edge (`main.rs` `bar_panel_right_flush()` branches).
 - **Custom compact bar popovers**: volume, battery and the notification bell no longer open the
   island Dashboard / big notification centre in Bar mode. `St::BarVolume` (236x140: speaker/mute
   button `Act::BarMute`, volume percentage + `Act::Slider(1)` track, then brightness percentage +
@@ -204,6 +271,10 @@ different shell layout on top of the same content renderers, not just a containe
   anchored under their modules. Volume module also accepts wheel (step volume) and middle-click
   (mute); leaving Bar closes these popovers and restores the resting island state. Dashboard is
   still reachable via IPC but is not triggered from the bar.
+- The volume/brightness OSD works in Bar mode too (`show_osd` allows the resting states, and
+  the `self.hover` guard is skipped for Bar because the full-width strip is almost always under
+  the pointer). `poll_volume` and the brightness tick must not short-circuit Bar mode to a plain
+  redraw, or the OSD never appears.
 - **Resting island states live in the bar modules, not in a panel.** `bar_panel_state()` is
   false for Idle, Omni, MusicCompact, Lyrics, Visualizer and TimerCompact; `draw_incoming` /
   `draw_outgoing` skip them in Bar mode, and `render_bar_panel` draws no panel unless
@@ -217,10 +288,21 @@ different shell layout on top of the same content renderers, not just a containe
   the clock, player/lyrics under the media/lyrics pill, timer/agent/updates under their modules;
   others centre). `bar_panel_rect_for()` clamps the panel to an 8 px screen margin.
 - **Panel motion (Top Bar has its own Waybar-style animation, not the 400 ms island morph)**:
-  opening `BAR_MORPH` = 0.24 s `OutCubic`, closing `BAR_CLOSE` = 0.20 s `in_out_cubic`
-  (`morph_dur()` uses the faster close when `bar_closing`, `morph_ease` switches to symmetric
-  in/out easing so the collapse does not drop most of its height in the first frame); content
-  scales 0.94 -> 1.0 (not 0.45).
+  opening `BAR_MORPH` = 0.24 s `OutCubic`, closing `BAR_CLOSE` = 0.20 s `OutQuad`
+  (`morph_dur()` uses the faster close when `bar_closing`). Collapse guidance in full:
+  `bar-popup-motion.md`. The collapse content dissolves and settles toward the bar join
+  (alpha = shell remaining height, scale 1.0 -> 0.965, top-origin pivot) instead of clipping
+  opaque rows; the shell background stays opaque; the opened bar module stays highlighted until
+  the shell is gone; a mid-collapse re-open resumes from the drawn alpha/scale. Content scales
+  0.94 -> 1.0 on open, top-origin (bar join) for panel states, never 0.45.
+  **Panel-to-panel switches** (`bar_switching`) use
+  `BAR_SWITCH` = 0.30 s `OutQuint`: `bar_anchor_x` updates under the new module over that time
+  (rather than the rect jumping sideways), `w`/`h`/`r` morph concurrently with the same curve,
+  and the two contents slide on a shared axis (`bar_switch_slide`: outgoing drifts 12 px opposite
+  the travel while fading/scaling back, incoming enters 18 px from the travel direction and
+  settles; direction = sign(new anchor - current anchor), 0 for same-module size changes).
+  Never jump `bar_panel_anchor` on a panel-to-panel change; only the resting -> open drop-in
+  snaps to the module.
   `BAR_GAP` is 0 and panels are **curved-notch attached** tabs — the join with the bar flares
   outward through concave shoulders (`appearance::bar_popup_path`, 20 px rounded bottom corners; no outline/hairline). Top Bar popups use
   their own softer shoulder geometry (`bar_shoulder`: `BAR_FLARE_X` 34 / `BAR_FLARE_Y` 56, capped
@@ -233,10 +315,15 @@ different shell layout on top of the same content renderers, not just a containe
   seamlessly with no light border. `render_bar_panel` **unfolds the notch downward from the
   bar edge and collapses it back up**: the panel shape and its clip mask use height
   `ah * presence`, while the content is drawn at full size underneath and revealed by the mask.
-  Opening fades/scales the content in (`0.94 -> 1`) with the shape's fade. Closing keeps the shape
-  and outgoing content fully opaque at scale 1.0 (`draw_outgoing` overrides the bar-closing
-  alpha/scale), so the notch visibly retracts upward into the bar instead of fading out;
-  `bar_panel_visible()` ends at `BAR_CLOSE`. A dropdown opens at its final size immediately (`bar_open_done` jumps w/h/r on
+  Opening fades/scales the content in (`0.94 -> 1`). Closing keeps the shell background opaque
+  (`bg_a = 1.0`) while the content alpha follows the remaining shell height and its scale settles
+  to 0.965 (`outgoing_anim` bar-closing branch, top-origin pivot), so the notch visibly retracts
+  upward into the bar and nothing is sliced at full opacity; `bar_panel_visible()` ends at
+  `BAR_CLOSE`. While the shell is partially unfolded (`reveal_h < ah`), `draw_edge_feather` paints
+  a 20 px gradient of `NOTCH_BG` along the moving bottom edge so text dissolves instead of being
+  cut. The bar module's active highlight stays on through the closing transition
+  (`render_bar_strip` passes `prev_state` while the panel is still retracting).
+  A dropdown opens at its final size immediately (`bar_open_done` jumps w/h/r on
   the resting -> panel transition; no grow-from-pill), panel-to-panel size changes tween over
   240 ms `OutCubic`, and closing holds the panel dimensions while it collapses before the panel
   surface commits a transparent frame and shrinks back to 1 px. Tray tooltips/menus use
@@ -247,7 +334,8 @@ different shell layout on top of the same content renderers, not just a containe
   duration/easing, and `bar_panel_rect_for` centres Classic/Notch rects instead of using the Bar
   module anchor.
   `content_origin_y` is added to the content rect's `y` (top-origin panels still scale from their
-  top edge).
+  top edge). In Bar mode a panel state instead pivots its content scale at the bar join (`ay`),
+  in both `draw_incoming` and `draw_outgoing`.
 - **Render order in Bar mode** (`draw_inner_bar`): `render_bar_strip` draws the fixed bar + tray
   bubbles; `render_bar_panel` draws the dropdown background (alpha-faded by the content
   cross-fade), content, mask clip to the rounded panel, `clear_outside_rect`, then tray popups.
@@ -657,6 +745,16 @@ The client cannot turn it off by itself: creating an `ext_background_effect_v1` 
 surface and never setting a blur region (Hyprland's `CLayerSurface::shouldBlur()` returns
 `!m_blurRegion.empty()` for such a surface, i.e. false) was tried and measured - no change on
 0.57.2, so it was removed rather than left in as dead code. The layer rule is the lever.
+
+**The same layer rule must also set `no_anim = true`** (alongside `blur = false`). Hyprland
+animates layer surface geometry changes through the animation variables (`layersIn` inherits
+the global `enabled 1 / speed 8` config on 0.57.2, regardless of an `animation = layers, ...`
+rule), so the Classic/Notch -> Top Bar swap (1100x680 centered surface -> full-width bar strip)
+got compositor-interpolated in size for ~0.8 s: the bar first grew to the old 680 px box and then
+shrank back ("expands lower than it should and then gets back up"). This client animates its own
+transitions, so layer animations for `custom-island` must stay off; verified in Hyprland
+0.57.2's `AnimationManager::handleUpdate`, which warps animated layer variables to their goal
+when the matched layer rule has `no_anim = true`.
 
 - Live A/B on the same IPC sequence (dashboard/music/calendar/notifications/launcher open+close,
   warm-up pass first): whole-surface mask `draw avg=7.6-8.6 ms`, bbox mask + clear

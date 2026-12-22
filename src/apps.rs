@@ -202,6 +202,10 @@ pub(crate) fn load_icon(icon: &str, theme: &str) -> Option<Pixmap> {
 // ---------------- launcher state ----------------
 
 pub const MAX_VISIBLE: usize = 7;
+/// Top Bar start menu: 4-column grid, 3 rows per page.
+pub const GRID_COLS: usize = 4;
+pub const GRID_ROWS: usize = 3;
+pub const GRID_VISIBLE: usize = GRID_COLS * GRID_ROWS;
 
 /// Icon load request for the background worker thread.
 pub struct IconReq {
@@ -230,6 +234,8 @@ pub struct Launcher {
     gen: u64,
     pending: std::collections::HashSet<String>,
     icon_req: Option<std::sync::mpsc::Sender<IconReq>>,
+    /// Top Bar start menu keeps the full app list while open (not only when searching).
+    always_full: bool,
 }
 
 impl Launcher {
@@ -247,6 +253,7 @@ impl Launcher {
             gen: 0,
             pending: std::collections::HashSet::new(),
             icon_req: None,
+            always_full: false,
         }
     }
 
@@ -265,6 +272,23 @@ impl Launcher {
         self.favs = load_favs();
         self.all = scan(Some(&self.favs));
         self.full = false;
+        self.always_full = false;
+        self.rebuild();
+    }
+
+    /// Top Bar start menu: show the full app grid (favorites pinned first), like the
+    /// Windows Start menu, while still allowing search to filter it.
+    pub fn open_bar(&mut self, theme: &str) {
+        self.query.clear();
+        self.edit.reset();
+        self.theme = theme.to_string();
+        self.gen = self.gen.wrapping_add(1);
+        self.icons = HashMap::new();
+        self.pending.clear();
+        self.favs = load_favs();
+        self.all = scan(None);
+        self.full = true;
+        self.always_full = true;
         self.rebuild();
     }
 
@@ -277,6 +301,7 @@ impl Launcher {
         self.icons = HashMap::new();
         self.pending.clear();
         self.full = false;
+        self.always_full = false;
         self.cur = 0;
     }
 
@@ -286,7 +311,12 @@ impl Launcher {
 
     pub fn rebuild(&mut self) {
         let q = self.query.trim().to_lowercase();
-        if q.is_empty() && self.full {
+        if self.always_full {
+            if !self.full {
+                self.all = scan(None);
+                self.full = true;
+            }
+        } else if q.is_empty() && self.full {
             self.all = scan(Some(&self.favs));
             self.full = false;
         } else if !q.is_empty() && !self.full {
@@ -385,9 +415,62 @@ impl Launcher {
         }
     }
 
+    /// Grid navigation for the Top Bar start menu: move selection by one cell.
+    pub fn grid_move(&mut self, dx: i32, dy: i32) {
+        let n = self.results.len();
+        if n == 0 {
+            return;
+        }
+        let cur = self.cur.min(n - 1);
+        let row = cur / GRID_COLS;
+        let col = cur % GRID_COLS;
+        let rows = (n + GRID_COLS - 1) / GRID_COLS;
+        let nr = (row as i32 + dy).clamp(0, rows as i32 - 1) as usize;
+        let nc = (col as i32 + dx).clamp(0, GRID_COLS as i32 - 1) as usize;
+        self.cur = (nr * GRID_COLS + nc).min(n - 1);
+    }
+
+    /// Page the grid by whole rows (wheel / PageUp / PageDown).
+    pub fn grid_page(&mut self, dir: i32) {
+        let n = self.results.len();
+        if n == 0 {
+            return;
+        }
+        let cur = self.cur.min(n - 1);
+        let pages = (n + GRID_VISIBLE - 1) / GRID_VISIBLE;
+        let page = (cur / GRID_VISIBLE) as i32;
+        let np = (page + dir).clamp(0, pages as i32 - 1) as usize;
+        let col = cur % GRID_COLS;
+        self.cur = (np * GRID_VISIBLE + col).min(n - 1);
+    }
+
+    pub fn grid_start(&self) -> usize {
+        if self.results.is_empty() {
+            0
+        } else {
+            (self.cur.min(self.results.len() - 1) / GRID_VISIBLE) * GRID_VISIBLE
+        }
+    }
+
+    pub fn grid_page_index(&self) -> usize {
+        if self.always_full {
+            self.grid_start() / GRID_VISIBLE
+        } else {
+            0
+        }
+    }
+
+    pub fn grid_pages(&self) -> usize {
+        ((self.results.len() + GRID_VISIBLE - 1) / GRID_VISIBLE).max(1)
+    }
+
     pub fn ensure_icons(&mut self) {
-        let first = self.first_visible();
-        let end = (first + MAX_VISIBLE).min(self.results.len());
+        let (first, count) = if self.always_full {
+            (self.grid_start(), GRID_VISIBLE)
+        } else {
+            (self.first_visible(), MAX_VISIBLE)
+        };
+        let end = (first + count).min(self.results.len());
         for i in first..end {
             let icon = self.results[i].icon.clone();
             if icon.is_empty() || self.icons.contains_key(&icon) || !self.pending.insert(icon.clone()) {
@@ -409,6 +492,17 @@ impl Launcher {
             return;
         }
         self.pending.remove(&msg.icon);
+        // Keep the transient icon cache bounded while paging through the start menu.
+        if self.icons.len() >= 64 && !self.icons.contains_key(&msg.icon) {
+            if let Some(k) = self
+                .icons
+                .keys()
+                .find(|k| !self.pending.contains(*k))
+                .cloned()
+            {
+                self.icons.remove(&k);
+            }
+        }
         self.icons.insert(msg.icon, msg.pixmap);
     }
 
@@ -426,3 +520,65 @@ impl Launcher {
     }
 }
 
+
+#[cfg(test)]
+impl Launcher {
+    pub(crate) fn debug_set_results(&mut self, apps: Vec<AppEntry>) {
+        self.results = apps;
+        self.cur = 0;
+        self.always_full = true;
+        self.full = true;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn app(name: &str) -> AppEntry {
+        AppEntry {
+            name: name.into(),
+            exec: name.into(),
+            icon: String::new(),
+            terminal: false,
+        }
+    }
+
+    #[test]
+    fn grid_navigation_and_paging_cover_the_start_menu() {
+        let mut l = Launcher::new();
+        let apps: Vec<AppEntry> = (0..30).map(|i| app(&format!("App {i}"))).collect();
+        l.debug_set_results(apps);
+        // 4 columns: right/left move by one, down/up by a row.
+        l.grid_move(1, 0);
+        assert_eq!(l.cur, 1);
+        l.grid_move(0, 1);
+        assert_eq!(l.cur, 5);
+        l.grid_move(-1, 0);
+        assert_eq!(l.cur, 4);
+        l.grid_move(0, -1);
+        assert_eq!(l.cur, 0);
+        // Down through the third row jumps to the next 12-app page.
+        l.cur = 8;
+        assert_eq!(l.grid_start(), 0);
+        l.grid_move(0, 1);
+        assert_eq!(l.cur, 12);
+        assert_eq!(l.grid_start(), 12);
+        assert_eq!(l.grid_pages(), 3);
+        l.grid_page(1);
+        assert_eq!(l.cur, 24);
+        assert_eq!(l.grid_start(), 24);
+        l.grid_page(1);
+        assert_eq!(l.cur, 24);
+        l.grid_page(-1);
+        assert_eq!(l.cur, 12);
+        // Clamps to the last item when the final row is short.
+        l.cur = 28;
+        l.grid_move(1, 0);
+        assert_eq!(l.cur, 29);
+        l.grid_move(1, 0);
+        assert_eq!(l.cur, 29);
+        l.grid_move(0, 1);
+        assert_eq!(l.cur, 29);
+    }
+}

@@ -57,6 +57,34 @@ impl Appearance {
         Self::ALL.iter().position(|a| *a == self).unwrap_or(0)
     }
 
+    /// Config / IPC name of the preset (matches the serialized config value).
+    pub fn slug(self) -> &'static str {
+        match self {
+            Appearance::Classic => "classic",
+            Appearance::Notch => "notch",
+            Appearance::CurvedNotch => "curved-notch",
+            Appearance::Bar => "bar",
+        }
+    }
+
+    /// Parse a preset from its slug, label or alias (case/space/underscore insensitive), for the
+    /// IPC `setAppearance` command and keybinds. `capsule` is Notch's draft name.
+    pub fn from_name(s: &str) -> Option<Self> {
+        let norm: String = s
+            .trim()
+            .to_ascii_lowercase()
+            .chars()
+            .filter(|c| !c.is_whitespace() && *c != '_')
+            .collect();
+        match norm.as_str() {
+            "classic" => Some(Appearance::Classic),
+            "notch" | "capsule" => Some(Appearance::Notch),
+            "curved-notch" | "curvednotch" | "curved" => Some(Appearance::CurvedNotch),
+            "bar" | "topbar" | "top-bar" => Some(Appearance::Bar),
+            _ => None,
+        }
+    }
+
     pub fn next(self) -> Self {
         Self::ALL[(self.index() + 1) % Self::ALL.len()]
     }
@@ -84,17 +112,21 @@ impl Appearance {
         } else if self.is_notch() {
             NOTCH_ZONE.ceil() as i32
         } else {
-            40
+            // Classic floats `top_offset` below the top edge inside its margin-less layer
+            // surface, so the reserved zone has to include that offset; otherwise application
+            // windows start under the pill's bottom edge and appear to touch/overlap it.
+            (NOTCH_ZONE + self.top_offset()).ceil() as i32
         }
     }
 
-    /// Top layer margin: the notch and the top bar sit flush on the screen edge, Classic floats
-    /// 5 px below it.
-    pub fn top_margin(self) -> i32 {
+    /// Vertical offset of the island inside the layer surface: Classic floats 5 px below the
+    /// top edge, the notch and bar attach flush. Drawn as part of the island rect (not a layer
+    /// margin) so switching presets never reconfigures or moves the layer surface.
+    pub fn top_offset(self) -> f32 {
         if self.top_attached() {
-            0
+            0.0
         } else {
-            5
+            5.0
         }
     }
 }
@@ -256,6 +288,7 @@ pub fn shoulder(w: f32, h: f32) -> (f32, f32) {
 /// Horizontal extension of the drawn panel beyond its rect at the top edge. Classic and Notch are
 /// zero; the Curved Notch flares out by `shoulder().0` on each side, so the mask and the damage
 /// box have to grow by that much.
+#[allow(dead_code)]
 pub fn flare(preset: Appearance, w: f32, h: f32) -> f32 {
     match preset {
         Appearance::CurvedNotch => shoulder(w, h).0,
@@ -306,6 +339,7 @@ pub fn metrics(preset: Appearance, w: f32, h: f32, r: f32, own_surface: bool) ->
 /// Content rect inside the animating panel rect. Classic is `anchors.fill`. Notch insets states
 /// with their own padded surface by `PAD_X` horizontally and `PAD_Y` vertically; row states use
 /// the full panel rect even when their row is taller than the resting notch.
+#[allow(dead_code)]
 pub fn content_rect(
     preset: Appearance,
     ax: f32,
@@ -367,6 +401,7 @@ pub fn style(preset: Appearance, _base: [u8; 3]) -> SurfaceStyle {
 }
 
 /// Notch shape: square top edge (it is attached to the screen edge), rounded bottom corners.
+#[allow(dead_code)]
 pub fn notch_path(x: f32, y: f32, w: f32, h: f32, r: f32) -> Option<Path> {
     if w <= 0.5 || h <= 0.5 {
         return None;
@@ -388,6 +423,7 @@ pub fn notch_path(x: f32, y: f32, w: f32, h: f32, r: f32) -> Option<Path> {
 /// through a concave shoulder fillet, straight sides below the shoulder and rounded bottom
 /// corners. The shoulder reaches `shoulder().0` past the panel rect on each side, which is why
 /// `flare()` exists: the shape is wider than its rect at the very top.
+#[allow(dead_code)]
 pub fn curved_notch_path(x: f32, y: f32, w: f32, h: f32, r: f32) -> Option<Path> {
     if w <= 0.5 || h <= 0.5 {
         return None;
@@ -524,7 +560,226 @@ pub fn bar_popup_path(x: f32, y: f32, w: f32, h: f32, r: f32) -> Option<Path> {
     pb.finish()
 }
 
+/// Left-docked Top Bar popup (the Start menu): the panel touches the screen's left edge with a
+/// straight left side and square bottom-left corner (no shoulder/curve there), while keeping the
+/// curved shoulder join + rounded bottom corner on the right so it blends into the bar.
+pub fn bar_popup_path_left_flush(x: f32, y: f32, w: f32, h: f32, r: f32) -> Option<Path> {
+    if w <= 0.5 || h <= 0.5 {
+        return None;
+    }
+    let radius = r.max(0.0).min(w / 2.0).min(h / 2.0);
+    let (fx, fy) = bar_shoulder(w, h);
+    let fx = fx.min(w / 2.0);
+    let fy = fy.min(h - radius).max(0.0);
+    let k = 0.552_284_75;
+    let (l, rr) = (x, x + w);
+    let mut pb = PathBuilder::new();
+    pb.move_to(l, y);
+    pb.line_to(rr + fx, y);
+    // right shoulder: attached to the bar -> vertical side
+    quintic_shoulder(
+        &mut pb,
+        [
+            (rr + fx, y),
+            (rr + 0.70 * fx, y),
+            (rr + 0.38 * fx, y),
+            (rr, y + 0.38 * fy),
+            (rr, y + 0.70 * fy),
+            (rr, y + fy),
+        ],
+    );
+    pb.line_to(rr, y + h - radius);
+    pb.cubic_to(
+        rr,
+        y + h - radius + k * radius,
+        rr - radius + k * radius,
+        y + h,
+        rr - radius,
+        y + h,
+    );
+    // bottom edge all the way to the flush left edge, then straight up
+    pb.line_to(l, y + h);
+    pb.close();
+    pb.finish()
+}
+
+/// Right-docked Top Bar popup (Settings): mirror of `bar_popup_path_left_flush` — the panel
+/// touches the screen's right edge with a straight right side and square bottom-right corner
+/// (no shoulder/curve there), while keeping the curved shoulder join + rounded bottom corner on
+/// the left so it blends into the bar.
+pub fn bar_popup_path_right_flush(x: f32, y: f32, w: f32, h: f32, r: f32) -> Option<Path> {
+    if w <= 0.5 || h <= 0.5 {
+        return None;
+    }
+    let radius = r.max(0.0).min(w / 2.0).min(h / 2.0);
+    let (fx, fy) = bar_shoulder(w, h);
+    let fx = fx.min(w / 2.0);
+    let fy = fy.min(h - radius).max(0.0);
+    let k = 0.552_284_75;
+    let (l, rr) = (x, x + w);
+    let mut pb = PathBuilder::new();
+    pb.move_to(l - fx, y);
+    // top edge all the way to the flush right edge
+    pb.line_to(rr, y);
+    // straight right side down to the square bottom-right corner
+    pb.line_to(rr, y + h);
+    // bottom edge, then the rounded bottom-left corner
+    pb.line_to(l + radius, y + h);
+    pb.cubic_to(
+        l + radius - k * radius,
+        y + h,
+        l,
+        y + h - radius + k * radius,
+        l,
+        y + h - radius,
+    );
+    pb.line_to(l, y + fy);
+    // left shoulder: vertical side -> top edge tip
+    quintic_shoulder(
+        &mut pb,
+        [
+            (l, y + fy),
+            (l, y + 0.70 * fy),
+            (l, y + 0.38 * fy),
+            (l - 0.38 * fx, y),
+            (l - 0.70 * fx, y),
+            (l - fx, y),
+        ],
+    );
+    pb.close();
+    pb.finish()
+}
+
+/// Blend weights `(classic, curved)` of the three non-bar presets for the appearance-switch
+/// morph: `classic` is the floating rounded pill, `curved` the outward shoulder flare, and
+/// Notch is `(0, 0)`. Bar has its own surface geometry and never uses this blend.
+pub fn look_weights(preset: Appearance) -> (f32, f32) {
+    match preset {
+        Appearance::Classic => (1.0, 0.0),
+        Appearance::Notch => (0.0, 0.0),
+        Appearance::CurvedNotch => (0.0, 1.0),
+        Appearance::Bar => (1.0, 0.0),
+    }
+}
+
+/// One continuous shape family for Classic / Notch / Curved Notch. The top corners are a single
+/// cubic parameterised by a signed horizontal offset `ex` (positive rounds inward like Classic,
+/// negative flares outward like the Curved Notch shoulder) and vertical drop `ey`; the bottom
+/// corners use the animated panel radius `r`. The pure weights reproduce `rrect_path`,
+/// `notch_path` and `curved_notch_path` exactly, so a preset switch can morph between them
+/// frame by frame without swapping paths.
+pub fn morph_clip_path(
+    x: f32,
+    y: f32,
+    w: f32,
+    h: f32,
+    r: f32,
+    classic: f32,
+    curved: f32,
+) -> Option<Path> {
+    if w <= 0.5 || h <= 0.5 {
+        return None;
+    }
+    let classic = classic.clamp(0.0, 1.0);
+    let curved = curved.clamp(0.0, 1.0);
+    let rb = r.max(0.0).min(w / 2.0).min(h / 2.0);
+    let (fx_full, fy_full) = shoulder(w, h);
+    let fx = fx_full.min(w / 2.0);
+    let fy = fy_full.min((h - rb).max(0.0));
+    let ex = classic * rb - curved * fx;
+    let ey = (classic * rb + curved * fy).min((h - rb).max(0.0));
+    let k = 0.552_284_75;
+    let (l, rr) = (x, x + w);
+    let top = y;
+    let mut pb = PathBuilder::new();
+    pb.move_to(l + ex, top);
+    pb.line_to(rr - ex, top);
+    if ex.abs() > 1e-4 || ey > 1e-4 {
+        pb.cubic_to(
+            rr - ex * (1.0 - k),
+            top,
+            rr,
+            top + ey * (1.0 - k),
+            rr,
+            top + ey,
+        );
+    }
+    pb.line_to(rr, top + h - rb);
+    pb.cubic_to(
+        rr,
+        top + h - rb + k * rb,
+        rr - rb + k * rb,
+        top + h,
+        rr - rb,
+        top + h,
+    );
+    pb.line_to(l + rb, top + h);
+    pb.cubic_to(
+        l + rb - k * rb,
+        top + h,
+        l,
+        top + h - rb + k * rb,
+        l,
+        top + h - rb,
+    );
+    pb.line_to(l, top + ey);
+    if ex.abs() > 1e-4 || ey > 1e-4 {
+        pb.cubic_to(
+            l,
+            top + ey * (1.0 - k),
+            l + ex * (1.0 - k),
+            top,
+            l + ex,
+            top,
+        );
+    }
+    pb.close();
+    pb.finish()
+}
+
+/// Draw the shell for a blended preset look (see `look_weights` / `morph_clip_path`). `alpha`
+/// scales the whole surface (used for the Classic-transparent calendar fading its panel in).
+pub fn draw_morph_surface(
+    pm: &mut Pixmap,
+    x: f32,
+    y: f32,
+    w: f32,
+    h: f32,
+    r: f32,
+    classic: f32,
+    curved: f32,
+    base: [u8; 3],
+    alpha: f32,
+) {
+    if alpha <= 0.002 {
+        return;
+    }
+    let st = style(Appearance::Classic, base);
+    if let Some(p) = morph_clip_path(x, y, w, h, r, classic, curved) {
+        let mut paint = Paint::default();
+        paint.set_color(rgba(st.bg, st.bg_alpha * alpha));
+        paint.anti_alias = true;
+        pm.fill_path(&p, &paint, FillRule::Winding, tf(), None);
+    }
+    let border_a = st.border_alpha * classic.clamp(0.0, 1.0) * alpha;
+    if border_a > 0.004 {
+        if let Some(p) =
+            morph_clip_path(x + 0.5, y + 0.5, w - 1.0, h - 1.0, r, classic, curved)
+        {
+            let mut paint = Paint::default();
+            paint.set_color(rgba([255, 255, 255], border_a));
+            paint.anti_alias = true;
+            let stroke = Stroke {
+                width: st.border_width,
+                ..Stroke::default()
+            };
+            pm.stroke_path(&p, &paint, &stroke, tf(), None);
+        }
+    }
+}
+
 /// Clip/mask path for the current preset.
+#[allow(dead_code)]
 pub fn clip_path(preset: Appearance, x: f32, y: f32, w: f32, h: f32, r: f32) -> Option<Path> {
     match preset {
         Appearance::Classic => rrect_path(x, y, w, h, r),
@@ -535,6 +790,7 @@ pub fn clip_path(preset: Appearance, x: f32, y: f32, w: f32, h: f32, r: f32) -> 
 }
 
 /// Draw the island's container background and border for the active preset.
+#[allow(dead_code)]
 pub fn draw_surface(
     preset: Appearance,
     pm: &mut Pixmap,
@@ -568,6 +824,7 @@ pub fn draw_surface(
     }
 }
 
+#[allow(dead_code)]
 fn stroke_rrect(pm: &mut Pixmap, x: f32, y: f32, w: f32, h: f32, r: f32, lw: f32, color: Color) {
     if let Some(p) = rrect_path(x, y, w, h, r) {
         let mut paint = Paint::default();
@@ -856,9 +1113,11 @@ mod tests {
         // The top bar reserves exactly its own height; the notch reserves the resting pill.
         assert_eq!(Appearance::Bar.exclusive_zone(), 36);
         assert_eq!(Appearance::Notch.exclusive_zone(), 40);
-        assert_eq!(Appearance::Classic.exclusive_zone(), 40);
-        assert_eq!(Appearance::Bar.top_margin(), 0);
-        assert_eq!(Appearance::Classic.top_margin(), 5);
+        assert_eq!(Appearance::Classic.exclusive_zone(), 45);
+        assert_eq!(Appearance::Bar.top_offset(), 0.0);
+        assert_eq!(Appearance::Classic.top_offset(), 5.0);
+        assert_eq!(Appearance::Notch.top_offset(), 0.0);
+        assert_eq!(Appearance::CurvedNotch.top_offset(), 0.0);
         let c: Appearance = serde_json::from_str("\"notch\"").unwrap();
         assert_eq!(c, Appearance::Notch);
         assert_eq!(
@@ -900,4 +1159,54 @@ mod tests {
         assert_eq!(bar, Appearance::Bar);
     }
 
+    #[test]
+    fn the_morph_shape_matches_each_pure_preset() {
+        let base = [32, 33, 40];
+        let (x, y, w, h, r) = (30.0, 4.0, 170.0, 120.0, 24.0);
+        for (preset, classic, curved) in [
+            (Appearance::Classic, 1.0f32, 0.0f32),
+            (Appearance::Notch, 0.0, 0.0),
+            (Appearance::CurvedNotch, 0.0, 1.0),
+        ] {
+            let mut a = Pixmap::new(240, 180).unwrap();
+            let mut b = Pixmap::new(240, 180).unwrap();
+            draw_surface(preset, &mut a, x, y, w, h, r, base);
+            draw_morph_surface(&mut b, x, y, w, h, r, classic, curved, base, 1.0);
+            let mut diff = 0usize;
+            for (pa, pb) in a.data().chunks_exact(4).zip(b.data().chunks_exact(4)) {
+                if pa != pb {
+                    diff += 1;
+                }
+            }
+            assert_eq!(diff, 0, "{preset:?}: morph shape differs in {diff} px");
+        }
+        // A mid Classic -> Curved blend is a distinct intermediate shape.
+        let mut mid = Pixmap::new(240, 180).unwrap();
+        let mut classic = Pixmap::new(240, 180).unwrap();
+        draw_morph_surface(&mut mid, x, y, w, h, r, 0.5, 0.5, base, 1.0);
+        draw_surface(Appearance::Classic, &mut classic, x, y, w, h, r, base);
+        assert_ne!(mid.data(), classic.data());
+    }
+
+    #[test]
+    fn look_weights_cover_the_three_non_bar_presets() {
+        assert_eq!(look_weights(Appearance::Classic), (1.0, 0.0));
+        assert_eq!(look_weights(Appearance::Notch), (0.0, 0.0));
+        assert_eq!(look_weights(Appearance::CurvedNotch), (0.0, 1.0));
+    }
+
+    #[test]
+    fn names_round_trip() {
+        for a in Appearance::ALL {
+            assert_eq!(Appearance::from_name(a.slug()), Some(a));
+            assert_eq!(Appearance::from_name(a.label()), Some(a));
+        }
+        assert_eq!(
+            Appearance::from_name(" Curved Notch "),
+            Some(Appearance::CurvedNotch)
+        );
+        assert_eq!(Appearance::from_name("top bar"), Some(Appearance::Bar));
+        assert_eq!(Appearance::from_name("capsule"), Some(Appearance::Notch));
+        assert_eq!(Appearance::from_name("nope"), None);
+    }
 }

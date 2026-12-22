@@ -56,6 +56,7 @@ pub struct Config {
     pub pywal: bool,
     /// Top Bar geometry and module visibility (Appearance::Bar only)
     pub bar_height: f32,
+    pub bar_start: bool,
     pub bar_workspaces: bool,
     pub bar_media: bool,
     pub bar_lyrics: bool,
@@ -101,6 +102,7 @@ impl Default for Config {
             appearance: Appearance::Classic,
             pywal: true,
             bar_height: 36.0,
+            bar_start: true,
             bar_workspaces: true,
             bar_media: true,
             bar_lyrics: true,
@@ -237,7 +239,8 @@ pub const T_BAR_BATTERY: u8 = 24;
 pub const T_BAR_NOTIFICATIONS: u8 = 25;
 pub const T_BAR_SETTINGS: u8 = 26;
 pub const T_BAR_LABELS: u8 = 27;
-pub const TOGGLES: usize = 28;
+pub const T_BAR_START: u8 = 28;
+pub const TOGGLES: usize = 29;
 /// Live system toggle for NTP (not persisted).
 pub const T_NTP: u8 = 97;
 pub const X_WALLPAPER: u8 = 60;
@@ -447,6 +450,12 @@ pub const CATEGORIES: [Category; 12] = [
                 "Top Bar height",
                 C_BAR_HEIGHT,
                 "36 (normal), 40 or 44 px tall",
+            ),
+            rh(
+                RowKind::Toggle,
+                "Top Bar: start menu",
+                T_BAR_START,
+                "Start button and app launcher on the left",
             ),
             rh(
                 RowKind::Toggle,
@@ -945,6 +954,7 @@ pub fn toggle_value(c: &Config, id: u8) -> bool {
         T_BAR_NOTIFICATIONS => c.bar_notifications,
         T_BAR_SETTINGS => c.bar_settings,
         T_BAR_LABELS => c.bar_labels,
+        T_BAR_START => c.bar_start,
         _ => false,
     }
 }
@@ -979,6 +989,7 @@ pub fn toggle_set(c: &mut Config, id: u8, v: bool) {
         T_BAR_NOTIFICATIONS => c.bar_notifications = v,
         T_BAR_SETTINGS => c.bar_settings = v,
         T_BAR_LABELS => c.bar_labels = v,
+        T_BAR_START => c.bar_start = v,
         _ => {}
     }
 }
@@ -1105,6 +1116,7 @@ fn reset_id(c: &mut Config, id: u8) -> bool {
         T_BAR_NOTIFICATIONS => c.bar_notifications = d.bar_notifications,
         T_BAR_SETTINGS => c.bar_settings = d.bar_settings,
         T_BAR_LABELS => c.bar_labels = d.bar_labels,
+        T_BAR_START => c.bar_start = d.bar_start,
         C_APPEARANCE => c.appearance = d.appearance,
         C_NOTIF_TIMEOUT => c.notification_timeout_ms = d.notification_timeout_ms,
         C_BAR_HEIGHT => c.bar_height = d.bar_height,
