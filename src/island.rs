@@ -10271,16 +10271,53 @@ mod tests {
     }
 
     #[test]
-    fn top_bar_persistent_workspaces_fill_pills_and_keep_the_clock_clear() {
+    fn top_bar_persistent_workspaces_fill_pills_and_keep_the_clock_centred() {
         let _g = crate::gfx::lock_render();
         crate::gfx::set_gscale(1.0);
         let mut fx = Fx::new(crate::appearance::Appearance::Bar);
-        fx.cfg.bar_ws_persistent = true;
-        fx.cfg.bar_ws_count = 10;
+        fx.lyrics.has = true;
+        fx.lyrics.line = "A fairly long current lyric line".into();
         let w = 1400.0f32;
         let mut isl = Island::new();
         isl.set_surf_size(w, crate::appearance::BAR_H);
         isl.set_state(St::Idle, &fx.now);
+
+        // Three real workspaces (<= 5): the media pill and lyrics stay together on the left
+        // after the workspace pills, before the centred clock.
+        let (hits, _, _) = bar_frames(&mut isl, &fx, w, 300.0, 40);
+        let clock = hits
+            .iter()
+            .find(|h| h.act == Act::BarCalendar)
+            .expect("bar clock hit")
+            .clone();
+        assert!(
+            (clock.x + clock.w / 2.0 - w / 2.0).abs() < 1.0,
+            "clock stays centred: {:?}",
+            clock
+        );
+        let media = hits
+            .iter()
+            .find(|h| h.act == Act::BarMedia)
+            .expect("media pill hit")
+            .clone();
+        let lyrics = hits
+            .iter()
+            .find(|h| h.act == Act::BarLyrics)
+            .expect("lyrics pill hit")
+            .clone();
+        assert!(media.x + media.w <= lyrics.x + 0.01, "lyrics follows media");
+        assert!(
+            lyrics.x + lyrics.w <= clock.x + 0.01,
+            "media+lyrics stay left of the clock: lyr right={} clock x={}",
+            lyrics.x + lyrics.w,
+            clock.x
+        );
+
+        // Ten persistent workspaces: pills fill 1..=10 without overlapping, the clock stays
+        // centred and the lyric pill moves to the free span right of the clock while the media
+        // pill keeps the left span.
+        fx.cfg.bar_ws_persistent = true;
+        fx.cfg.bar_ws_count = 10;
         let (hits, _, _) = bar_frames(&mut isl, &fx, w, 300.0, 40);
         let mut ws: Vec<&Hit> = (1..=10)
             .map(|id| {
@@ -10296,20 +10333,42 @@ mod tests {
                 "persistent workspace pills must not overlap"
             );
         }
-        // Clock sits on the left after the workspace pills and never collides with them.
         let clock = hits
             .iter()
             .find(|h| h.act == Act::BarCalendar)
-            .expect("bar clock hit");
+            .expect("bar clock hit")
+            .clone();
+        assert!(
+            (clock.x + clock.w / 2.0 - w / 2.0).abs() < 1.0,
+            "clock stays centred with ten workspaces"
+        );
+        let media = hits
+            .iter()
+            .find(|h| h.act == Act::BarMedia)
+            .expect("media pill hit")
+            .clone();
+        let lyrics = hits
+            .iter()
+            .find(|h| h.act == Act::BarLyrics)
+            .expect("lyrics pill hit")
+            .clone();
         let last = ws.last().unwrap();
         assert!(
-            clock.x >= last.x + last.w,
-            "clock must clear the workspace pills: clock x={} last right={}",
-            clock.x,
-            last.x + last.w
+            last.x + last.w <= media.x + 0.01,
+            "workspace pills clear the media pill"
         );
-        assert!(clock.x < w * 0.5, "clock moved to the left cluster: {}", clock.x);
-        // Toggling persistence off drops the synthetic pills (Fx has only workspace 1).
+        assert!(
+            media.x + media.w <= clock.x + 0.01,
+            "media pill stays left of the clock"
+        );
+        assert!(
+            lyrics.x >= clock.x + clock.w - 0.01,
+            "lyrics moves right of the clock with >5 workspaces: lyr x={} clock right={}",
+            lyrics.x,
+            clock.x + clock.w
+        );
+        assert!(lyrics.x + lyrics.w <= w, "lyrics pill stays on screen");
+        // Toggling persistence off drops the synthetic pills (Fx has only workspaces 1..3).
         fx.cfg.bar_ws_persistent = false;
         let (hits, _, _) = bar_frames(&mut isl, &fx, w, 300.0, 4);
         assert!(!hits.iter().any(|h| h.act == Act::BarWorkspace(10)));

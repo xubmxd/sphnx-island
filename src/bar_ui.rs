@@ -1,9 +1,11 @@
 //! Waybar-inspired persistent top bar (Appearance::Bar).
 //!
-//! One full-width strip anchored to the top edge: start button + workspaces + clock on the left,
-//! the media/lyrics group centred in the free span, tray + system status modules on the right.
-//! Expanded island states open as a dropdown panel below the bar (`island::Island::render_bar`),
-//! keeping the 400 ms OutQuint panel/content motion contract; the bar itself is static.
+//! One full-width strip anchored to the top edge: start button + workspaces + media/lyrics and
+//! the date/time clock in the centre on the left, tray + system status modules on the right.
+//! With more than five workspace pills the lyric pill moves to the free span right of the clock
+//! so both the media pill and the lyrics keep room. Expanded island states open as a dropdown
+//! panel below the bar (`island::Island::render_bar`), keeping the 400 ms OutQuint panel/content
+//! motion contract; the bar itself is static.
 
 use crate::appearance::NOTCH_BG;
 use crate::gfx::*;
@@ -493,7 +495,7 @@ pub fn draw_bar(
 
     layout.tray_right = rx - 4.0;
 
-    // ---------------- left: start menu + workspaces + clock ----------------
+    // ---------------- left: start menu + workspaces ----------------
     // Persistent workspaces toggle: the bar always shows 1..N pills (union with any real
     // workspaces from Hyprland) so the fixed set can be clicked even before Hyprland creates one.
     let mut ws_ids: Vec<i32> = if cx.cfg.bar_workspaces {
@@ -527,9 +529,8 @@ pub fn draw_bar(
             act: Act::BarStart,
         });
         x += bw + 6.0;
-        // separator only when something follows it in the left cluster
-        let has_ws = cx.cfg.bar_workspaces && !ws_ids.is_empty();
-        if has_ws || cx.cfg.bar_clock {
+        // separator if anything follows on the left (workspaces)
+        if cx.cfg.bar_workspaces && !ws_ids.is_empty() {
             fill_rrect(pm, x, cy - 7.0, 1.0, 14.0, 0.5, rgba([255, 255, 255], 0.10));
             x += 9.0;
         }
@@ -609,51 +610,56 @@ pub fn draw_bar(
                 act: Act::BarWorkspace(*id),
             });
         }
-        if !ws_ids.is_empty() && cx.cfg.bar_clock {
+        if !ws_ids.is_empty() {
             x += 3.0;
             fill_rrect(pm, x, cy - 7.0, 1.0, 14.0, 0.5, rgba([255, 255, 255], 0.10));
             x += 9.0;
         }
     }
-    // The date/time clock now lives on the left, after the workspaces, so up to ten workspace
-    // pills never collide with a centre-anchored clock.
+
+    // ---------------- centre: clock ----------------
+    let clock_pw = cw + 22.0;
+    let clock_x = surf_w / 2.0 - clock_pw / 2.0;
+    let clock_left = if cx.cfg.bar_clock {
+        clock_x - 12.0
+    } else {
+        (surf_w - 280.0).max(surf_w / 2.0)
+    };
+    let clock_right = clock_x + clock_pw;
     if cx.cfg.bar_clock {
-        let pw = cw + 22.0;
-        let px = x;
         let active = state == St::OmniCalendar;
         let hovered = cx.hover == Some(Act::BarCalendar);
-        module_bg(pm, px, pw, cy, active, hovered, th);
+        module_bg(pm, clock_x, clock_pw, cy, active, hovered, th);
         ui::centered(
             pm,
             cx.fonts,
             &ui::BAR_CLOCK,
-            px + pw / 2.0,
+            surf_w / 2.0,
             cy,
             fg(active, th),
             1.0,
             &clock,
         );
-        layout.clock_x = px + pw / 2.0;
+        layout.clock_x = center;
         hits.push(Hit {
-            x: px,
+            x: clock_x,
             y: 0.0,
-            w: pw,
+            w: clock_pw,
             h: bar_h,
             act: Act::BarCalendar,
         });
-        x += pw;
     }
 
-    // ---------------- centre: media + lyrics in the free span ----------------
-    // The media pill (with its visualizer) and the synced lyric pill share the space between
-    // the left cluster and the right cluster (+ tray bubbles), centred as one group and elided
-    // to whatever room is left. Moving the clock left keeps this region stable even with ten
-    // workspace pills on the left.
+    // ---------------- media pill + lyrics ----------------
+    // Normal layout: the media pill sits after the workspace pills on the left, the lyric pill
+    // follows it; both elide into the room left of the centre clock. With more than five
+    // workspace pills the left span gets cramped, so the lyric pill moves to the free span on
+    // the right of the clock (between the clock and the right status cluster / tray) while the
+    // media pill keeps the left span. The clock itself never moves.
     let tray_n = cx.tray.items.len();
     let tray_w = if tray_n == 0 { 0.0 } else { tray_n as f32 * 40.0 };
-    let left_edge = x + 8.0;
-    let right_edge = layout.tray_right - tray_w - 8.0;
-    let avail = (right_edge - left_edge).max(0.0);
+    let right_bound = layout.tray_right - tray_w - 8.0;
+    let split_media_lyrics = cx.cfg.bar_workspaces && ws_ids.len() > 5;
 
     let (lyr_y, lyr_a, prev_raw) = lyrics_anim;
     let media_on = cx.cfg.bar_media && cx.music.is_some();
@@ -674,9 +680,9 @@ pub fn draw_bar(
         } else {
             m.title.clone()
         };
-        let mut max_title = (avail - media_overhead).clamp(24.0, 150.0);
-        if lyrics_on {
-            // Prioritise the lyric line over a very long track title.
+        let mut max_title = (clock_left - x - media_overhead).clamp(24.0, 150.0);
+        if lyrics_on && !split_media_lyrics {
+            // Top Bar prioritises the current lyric line over a very long track title.
             max_title = max_title.min(110.0);
         }
         title_text = ui::elide_to(cx.fonts, &ui::BAR_MEDIA, &title, max_title);
@@ -687,6 +693,7 @@ pub fn draw_bar(
     let mut lyric_text = String::new();
     let mut lyric_prev_text = String::new();
     let mut lyrics_w = 0.0;
+    let mut lx = x + media_w + gap;
     if lyrics_on {
         let raw = if !cx.lyrics.line.trim().is_empty() {
             cx.lyrics.line.trim().to_string()
@@ -695,12 +702,13 @@ pub fn draw_bar(
         } else {
             "Lyrics".to_string()
         };
-        let max_line = (avail
-            - media_w
-            - if media_w > 0.0 { gap } else { 0.0 }
-            - lyr_overhead
-            - 4.0)
-            .clamp(30.0, 520.0);
+        let max_line = if split_media_lyrics {
+            let span_l = clock_right + 10.0;
+            (right_bound - span_l - 4.0 - lyr_overhead).clamp(30.0, 520.0)
+        } else {
+            let lx0 = x + media_w + gap;
+            (clock_left - lx0 - lyr_overhead - 8.0).clamp(30.0, 520.0)
+        };
         lyric_text = ui::elide_to(cx.fonts, &ui::BAR_MEDIA, &raw, max_line);
         lyric_prev_text = if prev_raw.trim().is_empty() {
             String::new()
@@ -710,25 +718,20 @@ pub fn draw_bar(
         let tw = ui::width(cx.fonts, &ui::BAR_MEDIA, &lyric_text)
             .max(ui::width(cx.fonts, &ui::BAR_MEDIA, &lyric_prev_text));
         lyrics_w = lyr_overhead + tw;
+        if split_media_lyrics {
+            let span_l = clock_right + 10.0;
+            lx = span_l + ((right_bound - span_l - lyrics_w) / 2.0).max(0.0);
+        }
     }
 
-    let group_gap = if media_w > 0.0 && lyrics_w > 0.0 {
-        gap
-    } else {
-        0.0
-    };
-    let group_w = media_w + group_gap + lyrics_w;
-    let gx = left_edge + if avail > group_w { (avail - group_w) / 2.0 } else { 0.0 };
-
-    let mut media_drawn = false;
     if media_w > 0.0 {
         let m = cx.music.unwrap();
         let tw = ui::width(cx.fonts, &ui::BAR_MEDIA, &title_text);
         let active = matches!(state, St::MusicExpanded | St::OmniExpanded);
         let hovered = cx.hover == Some(Act::BarMedia);
-        module_bg(pm, gx, media_w, cy, active, hovered, th);
-        crate::island::draw_art(pm, cx.art, gx + 6.0, cy - 9.0, 18.0, 5.0, 1.0, th.c[8]);
-        let tx = gx + 6.0 + 18.0 + 7.0;
+        module_bg(pm, x, media_w, cy, active, hovered, th);
+        crate::island::draw_art(pm, cx.art, x + 6.0, cy - 9.0, 18.0, 5.0, 1.0, th.c[8]);
+        let tx = x + 6.0 + 18.0 + 7.0;
         ui::draw(
             pm,
             cx.fonts,
@@ -753,18 +756,16 @@ pub fn draw_bar(
             16.0,
         );
         hits.push(Hit {
-            x: gx,
+            x,
             y: 0.0,
             w: media_w,
             h: bar_h,
             act: Act::BarMedia,
         });
-        layout.media_x = gx + media_w / 2.0;
+        layout.media_x = x + media_w / 2.0;
         layout.lyrics_x = layout.media_x;
-        media_drawn = true;
     }
     if lyrics_w > 0.0 {
-        let lx = if media_drawn { gx + media_w + gap } else { gx };
         let active = matches!(state, St::MusicExpanded | St::OmniExpanded);
         let hovered = cx.hover == Some(Act::BarLyrics);
         module_bg(pm, lx, lyrics_w, cy, active, hovered, th);
