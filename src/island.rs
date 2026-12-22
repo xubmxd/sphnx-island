@@ -467,7 +467,7 @@ const BAR_NOTIF_ROW: f32 = 56.0;
 
 fn bar_notif_height(cx: &Ctx) -> f32 {
     if cx.notifs.is_empty() {
-        132.0
+        146.0
     } else {
         BAR_NOTIF_HEADER + cx.notifs.len().min(4) as f32 * BAR_NOTIF_ROW + 8.0
     }
@@ -478,7 +478,7 @@ const MORPH: f32 = 0.4;
 /// 400 ms OutQuint morph), with content scaling from 0.94 instead of 0.45.
 const BAR_MORPH: f32 = 0.24;
 /// Closing popup collapse: faster than opening so dismissal feels crisp.
-const BAR_CLOSE: f32 = 0.18;
+const BAR_CLOSE: f32 = 0.20;
 
 /// Content scale when a state is inactive (QML: 0.45, omni-expanded 0.92).
 fn base_scale(st: St) -> f32 {
@@ -1035,7 +1035,12 @@ impl Island {
 
     fn morph_ease(&self, t: f32) -> f32 {
         if self.bar_mode {
-            out_cubic(t)
+            if self.bar_closing {
+                // symmetric collapse curve: no sudden drop in the first frames
+                crate::motion::in_out_cubic(t)
+            } else {
+                out_cubic(t)
+            }
         } else {
             out_quint(t)
         }
@@ -7476,7 +7481,7 @@ fn list_height(cx: &Ctx) -> f32 {
 
 fn center_total(cx: &Ctx) -> f32 {
     if cx.notifs.is_empty() {
-        180.0
+        196.0
     } else {
         HEADER_H + list_height(cx) + 16.0
     }

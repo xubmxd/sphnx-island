@@ -66,13 +66,22 @@ fn fg(active: bool, th: &Theme) -> [u8; 3] {
     }
 }
 
-/// Settings sliders icon (three lines with knobs).
-fn sliders_icon(pm: &mut Pixmap, cx: f32, cy: f32, c: Color) {
-    for (i, k) in [-4.0f32, 0.0, 4.0].iter().enumerate() {
-        let y = cy + k;
-        line(pm, cx - 6.0, y, cx + 6.0, y, 1.5, c);
-        let kx = cx + [-2.5f32, 2.0, -1.0][i];
-        fill_circle(pm, kx, y, 2.1, c);
+/// Settings gear icon: ring with a hub and eight rounded teeth.
+fn gear_icon(pm: &mut Pixmap, cx: f32, cy: f32, c: Color) {
+    let r = 7.6;
+    crate::island::arc_stroke(pm, cx, cy, r * 0.58, 0.0, 360.0, r * 0.42, c);
+    for i in 0..8 {
+        let a = i as f32 * std::f32::consts::PI / 4.0;
+        let (sn, cs) = a.sin_cos();
+        line(
+            pm,
+            cx + cs * r * 0.68,
+            cy + sn * r * 0.68,
+            cx + cs * r * 1.06,
+            cy + sn * r * 1.06,
+            r * 0.36,
+            c,
+        );
     }
 }
 
@@ -451,7 +460,7 @@ pub fn draw_bar(
         let active = state == St::Settings;
         let hovered = cx.hover == Some(Act::BarSettings);
         module_bg(pm, rx, w, cy, active, hovered, th);
-        sliders_icon(pm, rx + w / 2.0, cy, rgba(fg(active, th), 1.0));
+        gear_icon(pm, rx + w / 2.0, cy, rgba(fg(active, th), 1.0));
         layout.settings_x = rx + w / 2.0;
         hits.push(Hit {
             x: rx,

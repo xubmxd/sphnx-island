@@ -217,8 +217,10 @@ different shell layout on top of the same content renderers, not just a containe
   the clock, player/lyrics under the media/lyrics pill, timer/agent/updates under their modules;
   others centre). `bar_panel_rect_for()` clamps the panel to an 8 px screen margin.
 - **Panel motion (Top Bar has its own Waybar-style animation, not the 400 ms island morph)**:
-  opening `BAR_MORPH` = 0.24 s `OutCubic`, closing `BAR_CLOSE` = 0.18 s `OutCubic`
-  (`morph_dur()` uses the faster close when `bar_closing`); content scales 0.94 -> 1.0 (not 0.45).
+  opening `BAR_MORPH` = 0.24 s `OutCubic`, closing `BAR_CLOSE` = 0.20 s `in_out_cubic`
+  (`morph_dur()` uses the faster close when `bar_closing`, `morph_ease` switches to symmetric
+  in/out easing so the collapse does not drop most of its height in the first frame); content
+  scales 0.94 -> 1.0 (not 0.45).
   `BAR_GAP` is 0 and panels are **curved-notch attached** tabs — the join with the bar flares
   outward through concave shoulders (`appearance::bar_popup_path`, 20 px rounded bottom corners; no outline/hairline). Top Bar popups use
   their own softer shoulder geometry (`bar_shoulder`: `BAR_FLARE_X` 34 / `BAR_FLARE_Y` 56, capped
