@@ -404,7 +404,7 @@ pub const CATEGORIES: [Category; 12] = [
         icon: CatIcon::Appearance,
         desc: "Choose the look of the island and its colors.",
         rows: &[
-            rh(RowKind::Choice, "Appearance", C_APPEARANCE, "Classic, Notch or Curved Notch"),
+            rh(RowKind::Choice, "Appearance", C_APPEARANCE, "Classic, Notch, Curved Notch or Top Bar"),
             rh(RowKind::Toggle, "Pywal colors", T_PYWAL, "Follow the pywal wallpaper palette"),
         ],
     },
@@ -1088,9 +1088,12 @@ mod tests {
         choice_cycle(&mut c, C_APPEARANCE);
         assert_eq!(c.appearance, Appearance::CurvedNotch);
         assert_eq!(choice_get(&c, C_APPEARANCE), "Curved Notch");
+        choice_cycle(&mut c, C_APPEARANCE);
+        assert_eq!(c.appearance, Appearance::Bar);
+        assert_eq!(choice_get(&c, C_APPEARANCE), "Top Bar");
         let json = serde_json::to_string(&c).unwrap();
         let back: Config = serde_json::from_str(&json).unwrap();
-        assert_eq!(back.appearance, Appearance::CurvedNotch);
+        assert_eq!(back.appearance, Appearance::Bar);
         choice_cycle(&mut c, C_APPEARANCE);
         assert_eq!(c.appearance, Appearance::Classic);
     }

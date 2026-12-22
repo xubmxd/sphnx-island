@@ -1,0 +1,565 @@
+//! Waybar-inspired persistent top bar (Appearance::Bar).
+//!
+//! One full-width strip anchored to the top edge: workspaces + media on the left, the clock in
+//! the centre, tray + system status modules on the right. Expanded island states open as a
+//! centred dropdown panel below the bar (`island::Island::render_bar`), keeping the 400 ms
+//! OutQuint panel/content motion contract; the bar itself is static.
+
+use crate::appearance::{BAR_H, NOTCH_BG};
+use crate::gfx::*;
+use crate::island::{Act, Ctx, Hit, St};
+use crate::theme::Theme;
+use crate::timeinfo::WEEKDAYS_SHORT;
+use crate::timer::fmt as fmt_clock;
+use crate::ui::{self, TextStyle};
+use tiny_skia::*;
+
+/// Where the tray bubble group ends (left edge of the right-hand status modules) and the
+/// horizontal centre of each module, used to anchor dropdown panels under their button.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct BarLayout {
+    pub tray_right: f32,
+    pub clock_x: f32,
+    pub media_x: f32,
+    pub lyrics_x: f32,
+    pub volume_x: f32,
+    pub battery_x: f32,
+    pub notif_x: f32,
+    pub settings_x: f32,
+    pub timer_x: f32,
+    pub agent_x: f32,
+    pub updates_x: f32,
+}
+
+const PAD_X: f32 = 10.0;
+const WS_TEXT: TextStyle = TextStyle {
+    size: 12.0,
+    weight: Weight::Semi,
+    tracking: 0.0,
+};
+const BADGE_TEXT: TextStyle = TextStyle {
+    size: 9.5,
+    weight: Weight::Bold,
+    tracking: 0.0,
+};
+
+fn module_bg(pm: &mut Pixmap, x: f32, w: f32, cy: f32, active: bool, hovered: bool, th: &Theme) {
+    if active {
+        fill_rrect(pm, x, cy - 12.0, w, 24.0, 8.0, rgba(th.c[5], 0.20));
+    } else if hovered {
+        fill_rrect(pm, x, cy - 12.0, w, 24.0, 8.0, rgba([255, 255, 255], 0.07));
+    }
+}
+
+fn fg(active: bool, th: &Theme) -> [u8; 3] {
+    if active {
+        th.c[5]
+    } else {
+        th.c[15]
+    }
+}
+
+/// Settings sliders icon (three lines with knobs).
+fn sliders_icon(pm: &mut Pixmap, cx: f32, cy: f32, c: Color) {
+    for (i, k) in [-4.0f32, 0.0, 4.0].iter().enumerate() {
+        let y = cy + k;
+        line(pm, cx - 6.0, y, cx + 6.0, y, 1.5, c);
+        let kx = cx + [-2.5f32, 2.0, -1.0][i];
+        fill_circle(pm, kx, y, 2.1, c);
+    }
+}
+
+fn battery_icon(pm: &mut Pixmap, cx: f32, cy: f32, pct: u32, charging: bool, th: &Theme) {
+    let col = if charging { th.c[2] } else { th.c[15] };
+    let (x, y, w, h) = (cx - 9.0, cy - 5.0, 16.0, 10.0);
+    stroke_rrect(
+        pm,
+        x,
+        y,
+        w,
+        h,
+        2.5,
+        1.3,
+        rgba(col, 0.65),
+    );
+    fill_rrect(pm, x + w + 1.0, cy - 2.0, 2.0, 4.0, 1.0, rgba(col, 0.65));
+    let fill = ((w - 4.0) * (pct.min(100) as f32 / 100.0)).max(0.0);
+    if fill > 0.0 {
+        fill_rrect(pm, x + 2.0, y + 2.0, fill, h - 4.0, 1.0, rgba(col, 0.95));
+    }
+    if charging {
+        // small bolt in the middle
+        line(pm, cx + 1.0, cy - 3.0, cx - 1.5, cy + 0.3, 1.4, rgba(th.c[0], 1.0));
+        line(pm, cx - 1.5, cy + 0.3, cx + 1.5, cy - 0.3, 1.4, rgba(th.c[0], 1.0));
+        line(pm, cx + 1.5, cy - 0.3, cx - 0.5, cy + 3.0, 1.4, rgba(th.c[0], 1.0));
+    }
+}
+
+fn clock_small(pm: &mut Pixmap, cx: f32, cy: f32, c: Color) {
+    crate::island::arc_stroke(pm, cx, cy, 6.0, 0.0, 360.0, 1.5, c);
+    line(pm, cx, cy, cx, cy - 3.4, 1.4, c);
+    line(pm, cx, cy, cx + 2.6, cy + 0.6, 1.4, c);
+}
+
+fn up_arrow(pm: &mut Pixmap, cx: f32, cy: f32, c: Color) {
+    line(pm, cx, cy + 4.0, cx, cy - 4.0, 1.6, c);
+    line(pm, cx - 3.4, cy - 0.8, cx, cy - 4.4, 1.6, c);
+    line(pm, cx + 3.4, cy - 0.8, cx, cy - 4.4, 1.6, c);
+}
+
+fn agent_icon(pm: &mut Pixmap, cx: &Ctx, mx: f32, cy: f32, th: &Theme) {
+    let col = crate::agent_ui::status_color(cx.agent.status, th);
+    crate::island::arc_stroke(pm, mx, cy, 8.0, 0.0, 360.0, 1.8, rgba(col, 0.35));
+    if cx.agent.status.busy() {
+        let start = (cx.vis_phase * 220.0) % 360.0;
+        crate::island::arc_stroke(pm, mx, cy, 8.0, start, start + 250.0, 2.0, rgba(col, 1.0));
+    } else {
+        crate::island::arc_stroke(pm, mx, cy, 8.0, 0.0, 360.0, 2.0, rgba(col, 0.9));
+    }
+    fill_circle(pm, mx, cy, 3.0, rgba(col, 1.0));
+    if cx.agent.approval.is_some() || (cx.agent.unread && !cx.agent.status.busy()) {
+        let dot = if cx.agent.approval.is_some() {
+            th.c[1]
+        } else {
+            th.c[6]
+        };
+        fill_circle(pm, mx + 6.5, cy - 6.5, 3.2, rgba(dot, 1.0));
+    }
+}
+
+/// Small lyrics glyph: three short text lines.
+fn lyrics_icon(pm: &mut Pixmap, cx: f32, cy: f32, c: Color) {
+    line(pm, cx - 5.0, cy - 3.5, cx + 5.0, cy - 3.5, 1.7, c);
+    line(pm, cx - 5.0, cy, cx + 2.0, cy, 1.7, c);
+    line(pm, cx - 5.0, cy + 3.5, cx - 1.0, cy + 3.5, 1.7, c);
+}
+
+pub fn draw_bar(
+    pm: &mut Pixmap,
+    cx: &Ctx,
+    surf_w: f32,
+    state: St,
+    hits: &mut Vec<Hit>,
+) -> BarLayout {
+    let th = cx.theme;
+    let cy = BAR_H / 2.0;
+    let center = surf_w / 2.0;
+    let mut layout = BarLayout {
+        tray_right: center,
+        clock_x: center,
+        media_x: center,
+        lyrics_x: center,
+        volume_x: center,
+        battery_x: center,
+        notif_x: center,
+        settings_x: center,
+        timer_x: center,
+        agent_x: center,
+        updates_x: center,
+    };
+    let clock = if cx.cfg.clock_date {
+        format!(
+            "{} {}  {}",
+            WEEKDAYS_SHORT[(cx.now.wday as usize) % 7],
+            cx.now.date_string(),
+            cx.now.time_string()
+        )
+    } else {
+        cx.now.time_string()
+    };
+    let cw = ui::width(cx.fonts, &ui::BAR_CLOCK, &clock);
+    let clock_left = surf_w / 2.0 - cw / 2.0 - 12.0;
+
+    // Persistent strip background + hairline bottom edge.
+    fill_rrect(pm, 0.0, 0.0, surf_w, BAR_H, 0.0, rgba(NOTCH_BG, 1.0));
+    fill_rrect(
+        pm,
+        0.0,
+        BAR_H - 1.0,
+        surf_w,
+        1.0,
+        0.0,
+        rgba([255, 255, 255], 0.08),
+    );
+
+    // ---------------- left: workspaces + media ----------------
+    let mut x = PAD_X;
+    for id in cx.ws_ids.iter().copied() {
+        let label = id.to_string();
+        let tw = ui::width(cx.fonts, &WS_TEXT, &label);
+        let w = (tw + 14.0).max(24.0);
+        let active = id == cx.ws_active;
+        let hovered = cx.hover == Some(Act::BarWorkspace(id));
+        if active {
+            fill_rrect(pm, x, cy - 11.0, w, 22.0, 7.0, rgba(th.c[5], 0.95));
+        } else if hovered {
+            fill_rrect(pm, x, cy - 11.0, w, 22.0, 7.0, rgba([255, 255, 255], 0.09));
+        }
+        let col = if active {
+            th.c[0]
+        } else if hovered {
+            th.c[15]
+        } else {
+            th.c[8]
+        };
+        ui::centered(pm, cx.fonts, &WS_TEXT, x + w / 2.0, cy, col, 1.0, &label);
+        hits.push(Hit {
+            x,
+            y: 0.0,
+            w,
+            h: BAR_H,
+            act: Act::BarWorkspace(id),
+        });
+        x += w + 4.0;
+    }
+    if !cx.ws_ids.is_empty() {
+        x += 3.0;
+        fill_rrect(pm, x, cy - 7.0, 1.0, 14.0, 0.5, rgba([255, 255, 255], 0.10));
+        x += 9.0;
+    }
+    let lyrics_vis = cx.cfg.islands.lyrics && cx.music.is_some() && cx.lyrics.available();
+    if let Some(m) = cx.music {
+        let title = if m.title.trim().is_empty() {
+            "Unknown Track".to_string()
+        } else {
+            m.title.clone()
+        };
+        // Leave the centre clock clear on narrow outputs: the title elides down to fit (and
+        // keeps some room for the lyrics module when it is shown).
+        let overhead = 6.0 + 18.0 + 7.0 + 7.0 + 27.0 + 6.0;
+        let mut max_title = (clock_left - x - overhead).clamp(24.0, 150.0);
+        if lyrics_vis {
+            // Top Bar prioritises the current lyric line over a very long track title.
+            max_title = max_title.min(120.0);
+        }
+        let t = ui::elide_to(cx.fonts, &ui::BAR_MEDIA, &title, max_title);
+        let tw = ui::width(cx.fonts, &ui::BAR_MEDIA, &t);
+        let w = 6.0 + 18.0 + 7.0 + tw + 7.0 + 27.0 + 6.0;
+        let active = matches!(state, St::MusicExpanded | St::OmniExpanded);
+        let hovered = cx.hover == Some(Act::BarMedia);
+        module_bg(pm, x, w, cy, active, hovered, th);
+        crate::island::draw_art(pm, cx.art, x + 6.0, cy - 9.0, 18.0, 5.0, 1.0, th.c[8]);
+        let tx = x + 6.0 + 18.0 + 7.0;
+        ui::draw(
+            pm,
+            cx.fonts,
+            &ui::BAR_MEDIA,
+            tx,
+            cy,
+            fg(active, th),
+            1.0,
+            &t,
+        );
+        let bx = tx + tw + 7.0 + 13.5;
+        crate::island::draw_visualizer(
+            pm,
+            bx,
+            cy,
+            cx.vis_phase,
+            if m.playing { 1.0 } else { 0.0 },
+            true,
+            1.0,
+            th.c[5],
+            th.c[8],
+            16.0,
+        );
+        hits.push(Hit {
+            x,
+            y: 0.0,
+            w,
+            h: BAR_H,
+            act: Act::BarMedia,
+        });
+        layout.media_x = x + w / 2.0;
+        layout.lyrics_x = layout.media_x;
+        x += w;
+    }
+    if lyrics_vis {
+        // Lyrics module: the current synced line (or a search placeholder while the backend is
+        // looking it up); clicking opens the player, like the Classic lyrics pill.
+        let raw = if !cx.lyrics.line.trim().is_empty() {
+            cx.lyrics.line.trim().to_string()
+        } else if cx.lyrics.loading {
+            "Searching lyrics…".to_string()
+        } else {
+            "Lyrics".to_string()
+        };
+        let lx = x + 4.0;
+        let overhead = 6.0 + 12.0 + 6.0 + 7.0;
+        // Use all the room up to the centre clock instead of a small fixed cap.
+        let max_line = (clock_left - lx - overhead - 8.0).clamp(30.0, 520.0);
+        let text = ui::elide_to(cx.fonts, &ui::BAR_MEDIA, &raw, max_line);
+        let tw = ui::width(cx.fonts, &ui::BAR_MEDIA, &text);
+        let w = overhead + tw;
+        let active = matches!(state, St::MusicExpanded | St::OmniExpanded);
+        let hovered = cx.hover == Some(Act::BarLyrics);
+        module_bg(pm, lx, w, cy, active, hovered, th);
+        let empty_line = cx.lyrics.line.trim().is_empty();
+        let icon_col = if empty_line { th.c[8] } else { th.c[5] };
+        lyrics_icon(pm, lx + 6.0 + 6.0, cy, rgba(icon_col, 1.0));
+        ui::draw(
+            pm,
+            cx.fonts,
+            &ui::BAR_MEDIA,
+            lx + 6.0 + 12.0 + 6.0,
+            cy,
+            if empty_line { th.c[8] } else { fg(active, th) },
+            1.0,
+            &text,
+        );
+        hits.push(Hit {
+            x: lx,
+            y: 0.0,
+            w,
+            h: BAR_H,
+            act: Act::BarLyrics,
+        });
+        layout.lyrics_x = lx + w / 2.0;
+    }
+
+    // ---------------- centre: clock ----------------
+    let pw = cw + 22.0;
+    let px = surf_w / 2.0 - pw / 2.0;
+    let active = state == St::OmniCalendar;
+    let hovered = cx.hover == Some(Act::BarCalendar);
+    module_bg(pm, px, pw, cy, active, hovered, th);
+    ui::centered(
+        pm,
+        cx.fonts,
+        &ui::BAR_CLOCK,
+        surf_w / 2.0,
+        cy,
+        fg(active, th),
+        1.0,
+        &clock,
+    );
+    layout.clock_x = center;
+    hits.push(Hit {
+        x: px,
+        y: 0.0,
+        w: pw,
+        h: BAR_H,
+        act: Act::BarCalendar,
+    });
+
+    // ---------------- right: updates, agent, timer, volume, battery, bell, settings ----------------
+    let mut rx = surf_w - PAD_X;
+
+    // settings (sliders) icon
+    {
+        let w = 28.0;
+        rx -= w;
+        let active = state == St::Settings;
+        let hovered = cx.hover == Some(Act::BarSettings);
+        module_bg(pm, rx, w, cy, active, hovered, th);
+        sliders_icon(pm, rx + w / 2.0, cy, rgba(fg(active, th), 1.0));
+        layout.settings_x = rx + w / 2.0;
+        hits.push(Hit {
+            x: rx,
+            y: 0.0,
+            w,
+            h: BAR_H,
+            act: Act::BarSettings,
+        });
+        rx -= 2.0;
+    }
+
+    // notifications bell + badge
+    {
+        let w = 30.0;
+        rx -= w;
+        let active = state == St::Notifications;
+        let hovered = cx.hover == Some(Act::BarNotif);
+        module_bg(pm, rx, w, cy, active, hovered, th);
+        bell(
+            pm,
+            rx + w / 2.0 - if cx.notifs.is_empty() { 0.0 } else { 2.0 },
+            cy - 0.5,
+            0.9,
+            rgba(fg(active, th), 1.0),
+        );
+        let n = cx.notifs.len();
+        if n > 0 {
+            let label = if n > 9 { "9+".to_string() } else { n.to_string() };
+            let tw = ui::width(cx.fonts, &BADGE_TEXT, &label);
+            let bw = tw + 8.0;
+            let bx = rx + w - bw - 3.0;
+            fill_rrect(pm, bx, cy - 11.0, bw, 12.0, 6.0, rgba(th.c[1], 1.0));
+            ui::centered(
+                pm,
+                cx.fonts,
+                &BADGE_TEXT,
+                bx + bw / 2.0,
+                cy - 5.0,
+                [255, 255, 255],
+                1.0,
+                &label,
+            );
+        }
+        layout.notif_x = rx + w / 2.0;
+        hits.push(Hit {
+            x: rx,
+            y: 0.0,
+            w,
+            h: BAR_H,
+            act: Act::BarNotif,
+        });
+        rx -= 2.0;
+    }
+
+    // battery
+    if let Some(b) = cx.batt {
+        let pct = format!("{}%", b.pct);
+        let tw = ui::width(cx.fonts, &ui::BAR_LABEL, &pct);
+        let w = 6.0 + 20.0 + 5.0 + tw + 6.0;
+        rx -= w;
+        let active = state == St::Dashboard;
+        let hovered = cx.hover == Some(Act::BarBattery);
+        module_bg(pm, rx, w, cy, active, hovered, th);
+        battery_icon(pm, rx + 6.0 + 10.0, cy, b.pct, b.charging, th);
+        ui::draw(
+            pm,
+            cx.fonts,
+            &ui::BAR_LABEL,
+            rx + 6.0 + 20.0 + 5.0,
+            cy,
+            fg(active, th),
+            1.0,
+            &pct,
+        );
+        layout.battery_x = rx + w / 2.0;
+        hits.push(Hit {
+            x: rx,
+            y: 0.0,
+            w,
+            h: BAR_H,
+            act: Act::BarBattery,
+        });
+        rx -= 2.0;
+    }
+
+    // volume
+    {
+        let v = cx.vol.clamp(0.0, 1.0);
+        let pct = format!("{}%", (v * 100.0).round() as i32);
+        let tw = ui::width(cx.fonts, &ui::BAR_LABEL, &pct);
+        let w = 6.0 + 20.0 + 5.0 + tw + 6.0;
+        rx -= w;
+        let active = state == St::Dashboard;
+        let hovered = cx.hover == Some(Act::BarVolume);
+        module_bg(pm, rx, w, cy, active, hovered, th);
+        let col = fg(active, th);
+        crate::island::draw_speaker(
+            pm,
+            rx + 6.0 + 10.0,
+            cy,
+            v,
+            cx.muted,
+            rgba(col, 1.0),
+        );
+        ui::draw(
+            pm,
+            cx.fonts,
+            &ui::BAR_LABEL,
+            rx + 6.0 + 20.0 + 5.0,
+            cy,
+            col,
+            1.0,
+            &pct,
+        );
+        layout.volume_x = rx + w / 2.0;
+        hits.push(Hit {
+            x: rx,
+            y: 0.0,
+            w,
+            h: BAR_H,
+            act: Act::BarVolume,
+        });
+        rx -= 2.0;
+    }
+
+    // active timer
+    if cx.timer.has_session() && !matches!(state, St::TimerSetup | St::TimerExpanded) {
+        let label = fmt_clock(cx.timer_rem);
+        let tw = ui::width(cx.fonts, &ui::BAR_LABEL, &label);
+        let w = 6.0 + 14.0 + 5.0 + tw + 6.0;
+        rx -= w;
+        let hovered = cx.hover == Some(Act::TimerExpand);
+        module_bg(pm, rx, w, cy, false, hovered, th);
+        let col = if cx.timer.running { th.c[3] } else { th.c[8] };
+        clock_small(pm, rx + 6.0 + 7.0, cy, rgba(col, 1.0));
+        ui::draw(
+            pm,
+            cx.fonts,
+            &ui::BAR_LABEL,
+            rx + 6.0 + 14.0 + 5.0,
+            cy,
+            col,
+            1.0,
+            &label,
+        );
+        layout.timer_x = rx + w / 2.0;
+        hits.push(Hit {
+            x: rx,
+            y: 0.0,
+            w,
+            h: BAR_H,
+            act: Act::TimerExpand,
+        });
+        rx -= 2.0;
+    }
+
+    // agent status
+    if cx.cfg.agent_enabled {
+        let w = 30.0;
+        rx -= w;
+        let active = state == St::AgentChat;
+        let hovered = cx.hover == Some(Act::AgentBubble);
+        module_bg(pm, rx, w, cy, active, hovered, th);
+        agent_icon(pm, cx, rx + w / 2.0, cy, th);
+        layout.agent_x = rx + w / 2.0;
+        hits.push(Hit {
+            x: rx,
+            y: 0.0,
+            w,
+            h: BAR_H,
+            act: Act::AgentBubble,
+        });
+        rx -= 2.0;
+    }
+
+    // updates badge
+    if cx.cfg.update_bubble && cx.dash.update_count > 0 {
+        let label = cx.dash.update_count.to_string();
+        let tw = ui::width(cx.fonts, &ui::BAR_LABEL, &label);
+        let w = 6.0 + 12.0 + 4.0 + tw + 6.0;
+        rx -= w;
+        let active = state == St::Updates;
+        let hovered = cx.hover == Some(Act::BarUpdates);
+        module_bg(pm, rx, w, cy, active, hovered, th);
+        let col = if active { th.c[5] } else { th.c[3] };
+        up_arrow(pm, rx + 6.0 + 6.0, cy, rgba(col, 1.0));
+        ui::draw(
+            pm,
+            cx.fonts,
+            &ui::BAR_LABEL,
+            rx + 6.0 + 12.0 + 4.0,
+            cy,
+            fg(active, th),
+            1.0,
+            &label,
+        );
+        layout.updates_x = rx + w / 2.0;
+        hits.push(Hit {
+            x: rx,
+            y: 0.0,
+            w,
+            h: BAR_H,
+            act: Act::BarUpdates,
+        });
+        rx -= 2.0;
+    }
+
+    layout.tray_right = rx - 4.0;
+    layout
+}

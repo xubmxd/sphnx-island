@@ -1,8 +1,8 @@
 //! tiny-skia + ab_glyph helpers.
 
-use ab_glyph::{point, Font, FontVec, GlyphId, OutlinedGlyph, PxScale, ScaleFont};
+use ab_glyph::{point, Font, FontArc, FontVec, GlyphId, OutlinedGlyph, PxScale, ScaleFont};
 use std::path::Path as FsPath;
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Mutex, OnceLock};
 use tiny_skia::*;
 use unicode_script::{Script, UnicodeScript};
 
@@ -294,12 +294,40 @@ fn static_font(names: &[&str]) -> Option<FontVec> {
 // ab_glyph path, so Latin metrics and cost are unchanged.
 
 struct FbFace {
-    font: Arc<FontVec>,
+    /// Memory-mapped fallback face: file-backed clean pages, so a big CJK collection only
+    /// charges RSS for the tables/glyphs actually touched instead of its full ~19 MB file.
+    font: FontArc,
 }
 
 impl FbFace {
     fn covers(&self, c: char) -> bool {
         self.font.glyph_id(c) != GlyphId(0)
+    }
+}
+
+/// Read-only memory map of a font file, kept for the life of the process (fallback faces are
+/// cached once and loaded lazily). Returns a `'static` slice; the mapping is intentionally never
+/// unmapped.
+fn map_font_file(path: &FsPath) -> Option<&'static [u8]> {
+    use std::os::unix::io::AsRawFd;
+    let f = std::fs::File::open(path).ok()?;
+    let len = f.metadata().ok()?.len() as usize;
+    if len == 0 {
+        return None;
+    }
+    unsafe {
+        let ptr = libc::mmap(
+            std::ptr::null_mut(),
+            len,
+            libc::PROT_READ,
+            libc::MAP_PRIVATE,
+            f.as_raw_fd(),
+            0,
+        );
+        if ptr == libc::MAP_FAILED {
+            return None;
+        }
+        Some(std::slice::from_raw_parts(ptr as *const u8, len))
     }
 }
 
@@ -316,33 +344,7 @@ fn fb_cache() -> &'static Mutex<FbCache> {
     FALLBACK.get_or_init(|| Mutex::new(FbCache::default()))
 }
 
-/// Regular-weight Noto faces for the scripts Inter does not cover. The list is
-/// probed lazily, only until a glyph is found, and every hit is kept for the
-/// life of the process.
-const FB_CANDIDATES: &[&str] = &[
-    "NotoSansDevanagari-Regular.ttf",
-    "NotoSansArabic-Regular.ttf",
-    "NotoSansHebrew-Regular.ttf",
-    "NotoSansThai-Regular.ttf",
-    "NotoSansBengali-Regular.ttf",
-    "NotoSansTamil-Regular.ttf",
-    "NotoSansTelugu-Regular.ttf",
-    "NotoSansKannada-Regular.ttf",
-    "NotoSansMalayalam-Regular.ttf",
-    "NotoSansGujarati-Regular.ttf",
-    "NotoSansGurmukhi-Regular.ttf",
-    "NotoSansOriya-Regular.ttf",
-    "NotoSansSinhala-Regular.ttf",
-    "NotoSansLao-Regular.ttf",
-    "NotoSansKhmer-Regular.ttf",
-    "NotoSansMyanmar-Regular.ttf",
-    "NotoSansSyriac-Regular.ttf",
-    "NotoSansEthiopic-Regular.ttf",
-    "NotoSansGeorgian-Regular.ttf",
-    "NotoSansArmenian-Regular.ttf",
-    "NotoSansThaana-Regular.ttf",
-    "NotoSansCJK-Regular.ttc",
-];
+// Fallback faces are chosen per script by `preferred_face` and mapped lazily.
 
 impl FbCache {
     /// Probe one candidate once; returns the index of the loaded face.
@@ -352,11 +354,9 @@ impl FbCache {
         }
         self.tried.push(name);
         let path = self.lookup(name)?;
-        let bytes = std::fs::read(path).ok()?;
-        let font = FontVec::try_from_vec(bytes).ok()?;
-        self.faces.push(FbFace {
-            font: Arc::new(font),
-        });
+        let bytes = map_font_file(&path)?;
+        let font = FontArc::try_from_slice(bytes).ok()?;
+        self.faces.push(FbFace { font });
         Some(self.faces.len() - 1)
     }
 
@@ -386,25 +386,18 @@ impl FbCache {
             .cloned()
     }
 
-    /// Load fallback faces until one covers the char; returns its index.
+    /// Load the fallback face for the char's script (if any); returns its index. Unsupported
+    /// characters (emoji, symbols) stay on the primary face: never scan every candidate, which
+    /// used to pull the whole ~19 MB Noto CJK collection (plus all other scripts) into RAM just
+    /// because a track title contained one emoji.
     fn find(&mut self, c: char) -> Option<usize> {
         if let Some(i) = self.faces.iter().position(|f| f.covers(c)) {
             return Some(i);
         }
-        // probe the face for this script first, so a CJK line does not load every
-        // Indic/Arabic candidate before it (25 MB vs 19 MB of reads)
-        if let Some(name) = preferred_face(c) {
-            if let Some(i) = self.load(name) {
-                if self.faces[i].covers(c) {
-                    return Some(i);
-                }
-            }
-        }
-        for cand in FB_CANDIDATES {
-            if let Some(i) = self.load(cand) {
-                if self.faces[i].covers(c) {
-                    return Some(i);
-                }
+        let name = preferred_face(c)?;
+        if let Some(i) = self.load(name) {
+            if self.faces[i].covers(c) {
+                return Some(i);
             }
         }
         None
@@ -497,12 +490,12 @@ struct SGlyph {
 
 struct SRun {
     /// None = the primary face; Some = a fallback face kept alive outside the lock
-    font: Option<Arc<FontVec>>,
+    font: Option<FontArc>,
     glyphs: Vec<SGlyph>,
 }
 
-fn shape_into(font: &FontVec, text: &str, px: f32, rtl: bool, out: &mut Vec<SGlyph>) {
-    let Some(face) = rustybuzz::Face::from_slice(font.as_slice(), 0) else {
+fn shape_into<F: Font>(font: &F, text: &str, px: f32, rtl: bool, out: &mut Vec<SGlyph>) {
+    let Some(face) = rustybuzz::Face::from_slice(font.font_data(), 0) else {
         return;
     };
     let upem = face.units_per_em().max(1) as f32;
@@ -569,9 +562,11 @@ fn shaped_runs(primary: &FontVec, s: &str, px: f32) -> Vec<SRun> {
                     .get(i)
                     .map(|f| f.font.clone()),
             };
-            let face: &FontVec = font.as_deref().unwrap_or(primary);
             let mut glyphs = Vec::new();
-            shape_into(face, &s[r], px, rtl, &mut glyphs);
+            match &font {
+                Some(f) => shape_into(f, &s[r], px, rtl, &mut glyphs),
+                None => shape_into(primary, &s[r], px, rtl, &mut glyphs),
+            }
             out.push(SRun { font, glyphs });
         }
     }
@@ -746,6 +741,43 @@ pub fn elide_start(font: &FontVec, px: f32, s: &str, max_w: f32) -> String {
     "…".to_string()
 }
 
+/// Rasterize one shaped run (fallback faces use `FontArc`, primary uses `FontVec`).
+#[allow(clippy::too_many_arguments)]
+fn draw_shaped_run<F: Font>(
+    face: &F,
+    glyphs: &[SGlyph],
+    mut cx: f32,
+    scale: f32,
+    px_scale: f32,
+    baseline: f32,
+    snap: bool,
+    data: &mut [u8],
+    pw: i32,
+    ph: i32,
+    color: [u8; 3],
+    alpha: f32,
+    gamma: f32,
+    track_px: f32,
+) -> f32 {
+    for g in glyphs {
+        let gx = cx + g.x * scale;
+        // HarfBuzz offsets are y-up; the buffer is y-down
+        let gy = baseline - g.y * scale;
+        // rasterize at exactly the size drawn: outlines are cached per outlined glyph and the
+        // regular/fallback faces packed into one shaped line were sharing 1:1 entries, so a face
+        // could outline at another face's size (advance ~4% too wide there)
+        let glyph = GlyphId(g.gid).with_scale_and_position(
+            PxScale::from(px_scale),
+            point(if snap { gx.round() } else { gx }, gy),
+        );
+        if let Some(og) = face.outline_glyph(glyph) {
+            blit_glyph(&og, data, pw, ph, color, alpha, gamma);
+        }
+        cx += g.adv * scale + track_px;
+    }
+    cx
+}
+
 /// Draw one line with its left edge at `x`, vertically centered on `cy`.
 /// Returns the advance width.
 pub fn draw_text(
@@ -806,22 +838,44 @@ pub fn draw_text(
     if needs_shaping(font, s) {
         let mut cx = x0;
         for run in shaped_runs(font, s, px) {
-            let face: &FontVec = run.font.as_deref().unwrap_or(font);
-            for g in &run.glyphs {
-                let gx = cx + g.x * gs * cs * sc;
-                // HarfBuzz offsets are y-up; the buffer is y-down
-                let gy = baseline - g.y * gs * cs * sc;
-                // rasterize at exactly the size drawn: outlines are cached per outlined glyph and
-                // the regular/fallback faces packed into one shaped line were sharing 1:1 entries,
-                // so a face could outline at another face's size (advance ~4% too wide there)
-                let glyph = GlyphId(g.gid).with_scale_and_position(
-                    PxScale::from(px * gs * cs * sc),
-                    point(if snap { gx.round() } else { gx }, gy),
-                );
-                if let Some(og) = face.outline_glyph(glyph) {
-                    blit_glyph(&og, data, pw, ph, color, alpha, gamma);
+            let gs_cs_sc = gs * cs * sc;
+            match &run.font {
+                Some(face) => {
+                    cx = draw_shaped_run(
+                        face,
+                        &run.glyphs,
+                        cx,
+                        gs_cs_sc,
+                        px * gs_cs_sc,
+                        baseline,
+                        snap,
+                        data,
+                        pw,
+                        ph,
+                        color,
+                        alpha,
+                        gamma,
+                        track_px,
+                    );
                 }
-                cx += g.adv * gs * cs * sc + track_px;
+                None => {
+                    cx = draw_shaped_run(
+                        font,
+                        &run.glyphs,
+                        cx,
+                        gs_cs_sc,
+                        px * gs_cs_sc,
+                        baseline,
+                        snap,
+                        data,
+                        pw,
+                        ph,
+                        color,
+                        alpha,
+                        gamma,
+                        track_px,
+                    );
+                }
             }
         }
         let adv = (cx - x0) / (gs * cs * sc);
@@ -1243,4 +1297,19 @@ mod tests {
             assert!(ink(&pm) > 40, "{text}: almost no ink");
         }
     }
+    #[test]
+    fn unsupported_emoji_does_not_load_fallback_fonts() {
+        let mut c = FbCache::default();
+        assert!(c.find('\u{1F973}').is_none());
+        assert!(
+            c.faces.is_empty(),
+            "emoji must not pull in Noto fallback faces (19 MB CJK collection)"
+        );
+        // A real fallback script loads only its own face.
+        if let Some(i) = c.find('न') {
+            assert_eq!(c.faces.len(), 1);
+            assert!(c.faces[i].covers('न'));
+        }
+    }
+
 }

@@ -122,6 +122,7 @@ pub enum Act {
     PlayPause,
     Next,
     Prev,
+    Like,
     SeekBar,
     PowerItem(u8),
     AppPick(u16),
@@ -198,6 +199,24 @@ pub enum Act {
     AgentAuto,
     AgentClear,
     AgentInput,
+    /// Top bar: click a workspace pill (switches Hyprland workspace).
+    BarWorkspace(i32),
+    /// Top bar: open / close the media player panel.
+    BarMedia,
+    /// Top bar: lyrics module (opens the player like the media module).
+    BarLyrics,
+    /// Top bar: open / close the calendar panel.
+    BarCalendar,
+    /// Top bar: open / close the notifications panel.
+    BarNotif,
+    /// Top bar: open / close the Settings window.
+    BarSettings,
+    /// Top bar: volume module (opens the dashboard sliders).
+    BarVolume,
+    /// Top bar: battery module (opens the dashboard).
+    BarBattery,
+    /// Top bar: open / close the updates panel.
+    BarUpdates,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -238,6 +257,8 @@ pub struct Ctx<'a> {
     pub notifs: &'a [Notif],
     pub latest: Option<&'a Notif>,
     pub music: Option<&'a PlayerState>,
+    /// current track is in the favorites list
+    pub liked: bool,
     pub art: Option<&'a Pixmap>,
     pub pos_s: f64,
     /// 0..1 playhead while the timeline is being scrubbed (QML `progressTrack.dragging`):
@@ -367,7 +388,7 @@ pub struct Island {
     lyr_a: Tween,
     // visualizer playing mix (120 ms in / 260 ms out) and transport press feedback (100 ms)
     vis_mix: Tween,
-    ctl_scale: [Tween; 3],
+    ctl_scale: [Tween; 4],
     // gif picker: current card hover (1.03) / pressed (0.95) scale + white wash, 200 ms OutQuint
     gif_scale: Tween,
     gif_hover: Tween,
@@ -384,6 +405,18 @@ pub struct Island {
     tray_menu_idx: Option<usize>,
     pub tray_bar: Option<(f32, f32, f32, f32)>,
     pub tray_bottom: f32,
+    /// Top Bar: local bottom of the tray tooltip/menu on the panel surface (0 when none).
+    pub tray_popup_bottom: f32,
+    /// Top Bar: tray menu card rect in panel-surface local coords (for its input region).
+    pub tray_menu_rect: Option<(f32, f32, f32, f32)>,
+    /// Top Bar: x where the tray bubble group ends on the bar strip.
+    pub tray_right: f32,
+    /// Top Bar: module anchors from the last bar strip render.
+    bar_layout: crate::bar_ui::BarLayout,
+    /// Top Bar: horizontal anchor for the currently open/held dropdown panel.
+    bar_panel_anchor: Option<f32>,
+    /// Top Bar: Dashboard opens under the battery module when it was triggered from there.
+    bar_dash_battery: bool,
     // agent: bubble entrance (300 ms OutQuint), chat transcript scroll, hit rects
     agent_appear: Tween,
     pub agent_scroll: f32,
@@ -393,6 +426,15 @@ pub struct Island {
     pub timer_bubble: Option<(f32, f32, f32, f32)>,
     pub agent_input_rect: Option<(f32, f32, f32, f32)>,
     pub agent_transcript_rect: Option<(f32, f32, f32, f32)>,
+    /// Logical surface size. Defaults to the fixed Classic buffer; the Top Bar layout resizes
+    /// the layer surface to the output's full logical width (`set_surf_size`).
+    surf_w: f32,
+    surf_h: f32,
+    /// Cached from `cx.cfg.appearance.is_bar()` so `rect()` (no cx) knows the layout.
+    bar_mode: bool,
+    /// Top Bar: the open panel's geometry has been jumped to its target (the dropdown drop-in
+    /// starts at full size; only later panel-to-panel size changes tween).
+    bar_open_done: bool,
     mask: Mask,
 }
 
@@ -400,6 +442,9 @@ const OMNI_PAD: f32 = 32.0;
 const GAP: f32 = 12.0;
 /// Matches the QML `Behavior` duration for the island rect and its content.
 const MORPH: f32 = 0.4;
+/// Top Bar dropdown motion: a snappy 220 ms OutCubic drop-in/slide-up (unlike the island's
+/// 400 ms OutQuint morph), with content scaling from 0.94 instead of 0.45.
+const BAR_MORPH: f32 = 0.22;
 
 /// Content scale when a state is inactive (QML: 0.45, omni-expanded 0.92).
 fn base_scale(st: St) -> f32 {
@@ -434,6 +479,15 @@ fn z_rank(st: St) -> u8 {
         St::AgentChat => 11,
         St::Settings => 12,
     }
+}
+
+/// True when `st` opens as a dropdown panel below the Top Bar. The resting island states are
+/// represented by the bar's own modules instead, so they never draw a panel there.
+pub fn bar_panel_state(st: St) -> bool {
+    !matches!(
+        st,
+        St::Idle | St::Omni | St::MusicCompact | St::Lyrics | St::Visualizer | St::TimerCompact
+    )
 }
 
 /// QML uses `transformOrigin: Item.Center`, except omni-expanded which unfolds
@@ -518,7 +572,7 @@ impl Island {
             lyr_y: Tween::new(1.0, 0.26, out_cubic),
             lyr_a: Tween::new(1.0, 0.22, out_cubic),
             vis_mix: Tween::new(0.0, 0.26, out_cubic),
-            ctl_scale: [Tween::new(1.0, 0.1, out_cubic); 3],
+            ctl_scale: [Tween::new(1.0, 0.1, out_cubic); 4],
             gif_scale: Tween::new(1.0, 0.2, out_quint),
             gif_hover: Tween::new(0.0, 0.2, out_quint),
             gif_pressed: false,
@@ -540,6 +594,16 @@ impl Island {
             agent_transcript_rect: None,
             tray_bar: None,
             tray_bottom: 0.0,
+            tray_popup_bottom: 0.0,
+            tray_menu_rect: None,
+            tray_right: 0.0,
+            bar_layout: crate::bar_ui::BarLayout::default(),
+            bar_panel_anchor: None,
+            bar_dash_battery: false,
+            surf_w: SURF_W as f32,
+            surf_h: SURF_H as f32,
+            bar_mode: false,
+            bar_open_done: false,
             mask: Mask::new(SURF_W, SURF_H).expect("mask"),
         }
     }
@@ -548,6 +612,63 @@ impl Island {
         if let Some(m) = Mask::new(w, h) {
             self.mask = m;
         }
+    }
+
+    /// Tell the island its logical surface size (the Top Bar surface is full output width).
+    pub fn set_surf_size(&mut self, w: f32, h: f32) {
+        if w > 0.0 && h > 0.0 {
+            self.surf_w = w;
+            self.surf_h = h;
+        }
+    }
+
+    /// Bottom edge (logical y) of the current panel's *target* size in Bar mode: the Top Bar
+    /// surface grows to fit this when a panel opens, before the 400 ms morph starts.
+    pub fn bar_panel_target_bottom(&self) -> f32 {
+        crate::appearance::BAR_GAP + self.h.to
+    }
+
+    /// Remember whether the Dashboard was opened from the battery module (otherwise it opens
+    /// under the volume module).
+    pub fn set_bar_dashboard_anchor(&mut self, battery: bool) {
+        self.bar_dash_battery = battery;
+    }
+
+    fn bar_anchor_for(&self, st: St) -> f32 {
+        let l = &self.bar_layout;
+        let center = self.surf_w / 2.0;
+        match st {
+            St::Dashboard => {
+                if self.bar_dash_battery {
+                    l.battery_x
+                } else {
+                    l.volume_x
+                }
+            }
+            St::OmniCalendar => l.clock_x,
+            St::MusicExpanded | St::OmniExpanded | St::Visualizer | St::MusicCompact => l.media_x,
+            St::Lyrics => l.lyrics_x,
+            St::Settings => l.settings_x,
+            St::Notifications | St::NotificationPill | St::NotificationExpanded => l.notif_x,
+            St::Updates => l.updates_x,
+            St::AgentChat => l.agent_x,
+            St::TimerSetup | St::TimerExpanded | St::TimerCompact => l.timer_x,
+            _ => center,
+        }
+    }
+
+    /// True while a tray tooltip or menu fade is on screen.
+    pub fn tray_popup_visible(&self) -> bool {
+        self.tray_tip.value() > 0.01 || self.tray_menu_a.value() > 0.01
+    }
+
+    /// States that are shown as a dropdown panel below the Top Bar. The resting island states
+    /// (clock, omni, compact media, lyrics, visualizer, compact timer) live in the bar modules
+    /// instead and draw no panel.
+    pub fn bar_panel_visible(&self) -> bool {
+        let cur = bar_panel_state(self.state);
+        let prev = bar_panel_state(self.prev_state) && self.trans < self.morph_dur();
+        cur || prev
     }
 
     pub fn set_enabled(&mut self, omni: bool, music: bool, visualizer: bool, timer: bool) {
@@ -628,7 +749,7 @@ impl Island {
         // sides from their current opacity/scale instead of popping.
         let (a_in, s_in) = self.content_anim();
         let (a_out, s_out) = self.outgoing_anim();
-        let active = self.trans < MORPH && self.prev_state != self.state;
+        let active = self.trans < self.morph_dur() && self.prev_state != self.state;
         let returning = active && s == self.prev_state;
         self.out_a0 = a_in;
         self.out_s0 = s_in;
@@ -637,7 +758,7 @@ impl Island {
             self.in_s0 = s_out;
         } else {
             self.in_a0 = 0.0;
-            self.in_s0 = base_scale(s);
+            self.in_s0 = self.base_scale_for(s);
         }
         self.prev_state = self.state;
         self.trans = 0.0;
@@ -699,7 +820,7 @@ impl Island {
         !(self.w.done()
             && self.h.done()
             && self.r.done()
-            && self.trans >= MORPH
+            && self.trans >= self.morph_dur()
             && self.pulse.done()
             && self.update_appear.done()
             && self.toggles.iter().all(|s| s.done())
@@ -748,7 +869,7 @@ impl Island {
 
     /// Incoming content `(alpha, scale)` for the current cross-fade.
     fn content_anim(&self) -> (f32, f32) {
-        let e = out_quint((self.trans / MORPH).clamp(0.0, 1.0));
+        let e = self.morph_ease((self.trans / self.morph_dur()).clamp(0.0, 1.0));
         (
             self.in_a0 + (1.0 - self.in_a0) * e,
             self.in_s0 + (1.0 - self.in_s0) * e,
@@ -757,8 +878,8 @@ impl Island {
 
     /// Outgoing content `(alpha, scale)` for the current cross-fade.
     fn outgoing_anim(&self) -> (f32, f32) {
-        let e = out_quint((self.trans / MORPH).clamp(0.0, 1.0));
-        let base = base_scale(self.prev_state);
+        let e = self.morph_ease((self.trans / self.morph_dur()).clamp(0.0, 1.0));
+        let base = self.base_scale_for(self.prev_state);
         (
             self.out_a0 * (1.0 - e),
             self.out_s0 + (base - self.out_s0) * e,
@@ -848,6 +969,32 @@ impl Island {
         appearance::metrics(cx.cfg.appearance, w, h, r, appearance::own_surface(st))
     }
 
+    /// Motion duration for the active preset: Classic/Notch keep the 400 ms QML morph, Top Bar
+    /// dropdowns use the quicker Waybar-style drop animation.
+    fn morph_dur(&self) -> f32 {
+        if self.bar_mode {
+            BAR_MORPH
+        } else {
+            MORPH
+        }
+    }
+
+    fn morph_ease(&self, t: f32) -> f32 {
+        if self.bar_mode {
+            out_cubic(t)
+        } else {
+            out_quint(t)
+        }
+    }
+
+    fn base_scale_for(&self, st: St) -> f32 {
+        if self.bar_mode {
+            0.94
+        } else {
+            base_scale(st)
+        }
+    }
+
     fn base_targets(&self, cx: &Ctx) -> (f32, f32, f32) {
         self.base_targets_of(cx, self.state)
     }
@@ -933,7 +1080,7 @@ impl Island {
 
     /// True while a morph or a content cross-fade is still running.
     fn resizing(&self) -> bool {
-        !(self.w.done() && self.h.done() && self.trans >= MORPH)
+        !(self.w.done() && self.h.done() && self.trans >= self.morph_dur())
     }
 
     /// Measure-heavy targets: text widths re-run shaping (and for non-Latin text a HarfBuzz call
@@ -963,6 +1110,7 @@ impl Island {
     }
 
     pub fn retarget(&mut self, cx: &Ctx) {
+        self.bar_mode = cx.cfg.appearance.is_bar();
         // Settings navigation: snapshot the outgoing page so a category/subpage switch can
         // cross-fade and slide instead of blinking the whole window.
         let cur_settings = if self.state == St::Settings {
@@ -1048,9 +1196,47 @@ impl Island {
         }
 
         let (w, h, r) = self.targets_cached(cx);
-        self.w.set(w);
-        self.h.set(h);
-        self.r.set(r);
+        if self.bar_mode {
+            if bar_panel_state(self.state) {
+                self.bar_panel_anchor = Some(self.bar_anchor_for(self.state));
+                if !self.bar_open_done {
+                    // Waybar-style dropdown drop-in: open at full size immediately, then the
+                    // panel slides/fades in (`render_bar_panel`); do not grow out of a pill.
+                    self.w.jump(w);
+                    self.h.jump(h);
+                    self.r.jump(r);
+                    self.bar_open_done = true;
+                } else {
+                    // panel-to-panel / content-size changes tween quickly with OutCubic
+                    self.w.dur = BAR_MORPH;
+                    self.w.ease = out_cubic;
+                    self.w.set(w);
+                    self.h.dur = BAR_MORPH;
+                    self.h.ease = out_cubic;
+                    self.h.set(h);
+                    self.r.dur = BAR_MORPH;
+                    self.r.ease = out_cubic;
+                    self.r.set(r);
+                }
+            } else {
+                // Closing: hold the last panel geometry while it slides/fades out.
+                self.bar_open_done = false;
+            }
+        } else {
+            // Leaving Top Bar (or Classic/Notch): forget the module anchor and restore the
+            // 400 ms OutQuint island motion contract on the shared w/h/r tweens.
+            self.bar_open_done = false;
+            self.bar_panel_anchor = None;
+            self.w.dur = MORPH;
+            self.w.ease = out_quint;
+            self.w.set(w);
+            self.h.dur = MORPH;
+            self.h.ease = out_quint;
+            self.h.set(h);
+            self.r.dur = MORPH;
+            self.r.ease = out_quint;
+            self.r.set(r);
+        }
 
         // agent bubble: fade/grow in when enabled, out when hidden (300 ms OutQuint)
         self.agent_appear
@@ -1281,7 +1467,7 @@ impl Island {
 
     /// Transport button press feedback: scale 1.0 -> 0.8 (100 ms) while held, then back.
     pub fn set_press(&mut self, idx: Option<u8>) {
-        for i in 0..3u8 {
+        for i in 0..4u8 {
             self.ctl_scale[i as usize].set(if idx == Some(i) { 0.8 } else { 1.0 });
         }
     }
@@ -1376,15 +1562,32 @@ impl Island {
         }
     }
 
-    /// Current island rect in surface coordinates.
+    /// Current island / dropdown panel rect. In the Top Bar layout the panel lives on the
+    /// separate panel surface whose local y=0 is the bar's bottom edge, so its local rect starts
+    /// at `BAR_GAP` and is centred on `surf_w` (the panel surface's full output width).
     pub fn rect(&self) -> (f32, f32, f32, f32) {
+        self.bar_panel_rect_for(self.surf_w)
+    }
+
+    pub fn bar_panel_rect_for(&self, surf_w: f32) -> (f32, f32, f32, f32) {
         let w = self.w.value();
+        let (x, y) = if self.bar_mode {
+            let x = match self.bar_panel_anchor {
+                Some(anchor) => (anchor - w / 2.0).clamp(8.0, (surf_w - w - 8.0).max(8.0)),
+                None => (surf_w - w) / 2.0,
+            };
+            (x, crate::appearance::BAR_GAP)
+        } else {
+            // Classic / Notch: always centred, never anchored to a Top Bar module.
+            ((surf_w - w) / 2.0, 0.0)
+        };
         // whole-pixel edges (no blurry border) once the animation settles
         if self.morphing() {
-            ((SURF_W as f32 - w) / 2.0, 0.0, w, self.h.value())
+            (x, y, w, self.h.value())
         } else {
             let (w, h) = (w.round(), self.h.value().round());
-            (((SURF_W as f32 - w) / 2.0).round(), 0.0, w, h)
+            let x = if self.bar_mode { x } else { x.round() };
+            (x, y, w, h)
         }
     }
 
@@ -1401,7 +1604,7 @@ impl Island {
         // layout keeps its logical coordinates and the renderer draws the panel, its content,
         // bubbles and tray through it.
         let preset = cx.cfg.appearance;
-        set_scene_scale(crate::appearance::scale(preset), SURF_W as f32 / 2.0, 0.0);
+        set_scene_scale(crate::appearance::scale(preset), self.surf_w / 2.0, 0.0);
 
         // QML: the island is transparent in calendar mode (the cards draw their own surfaces).
         // The Notch keeps its shared black panel in every state, including the calendar.
@@ -1429,7 +1632,7 @@ impl Island {
         // outside its rect at the top edge, so the box grows by the flare on each side.
         let flare = crate::appearance::flare(preset, aw, ah) * crate::appearance::scale(preset);
         let (sx, sy, sw, sh) =
-            crate::appearance::to_screen_rect(preset, (ax, ay, aw, ah), SURF_W as f32);
+            crate::appearance::to_screen_rect(preset, (ax, ay, aw, ah), self.surf_w);
         let gs = gscale();
         apply_mask_rect(
             pm,
@@ -1543,6 +1746,7 @@ impl Island {
                 tip_idx: self.tray_tip_idx,
                 menu_a: self.tray_menu_a.value(),
                 menu_idx: self.tray_menu_idx,
+                surf_w: self.surf_w,
             };
             let out = tray_ui::draw(pm, cx, &p, &mut hits);
             self.tray_bar = out.bar;
@@ -1553,12 +1757,143 @@ impl Island {
             hits.push(Hit {
                 x: 0.0,
                 y: 0.0,
-                w: SURF_W as f32,
-                h: SURF_H as f32,
+                w: self.surf_w,
+                h: self.surf_h,
                 act: Act::TrayMenuClose,
             });
         }
         reset_scene_scale();
+        hits
+    }
+
+    /// Top Bar bar surface: the persistent full-width strip, its modules and tray bubbles.
+    /// Hits are in bar-surface coordinates (x = screen x, y = screen y from 0 to BAR_H).
+    pub fn render_bar_strip(&mut self, pm: &mut Pixmap, cx: &Ctx) -> Vec<Hit> {
+        use crate::appearance::BAR_H;
+        let mut hits = Vec::new();
+        let layout = crate::bar_ui::draw_bar(pm, cx, self.surf_w, self.state, &mut hits);
+        self.bar_layout = layout;
+        self.tray_right = layout.tray_right;
+        self.tray_bar = None;
+        self.tray_bottom = 0.0;
+        if !cx.tray.items.is_empty() {
+            let appear: Vec<f32> = cx
+                .tray
+                .items
+                .iter()
+                .map(|e| {
+                    self.tray_appear
+                        .iter()
+                        .find(|(s, _)| *s == e.service)
+                        .map(|(_, t)| t.value())
+                        .unwrap_or(1.0)
+                })
+                .collect();
+            let p = tray_ui::TrayParams {
+                right: layout.tray_right,
+                cy: BAR_H / 2.0,
+                appear: &appear,
+                tip_a: self.tray_tip.value(),
+                tip_idx: self.tray_tip_idx,
+                menu_a: self.tray_menu_a.value(),
+                menu_idx: self.tray_menu_idx,
+                surf_w: self.surf_w,
+            };
+            let out = tray_ui::draw_bubbles(pm, cx, &p, &mut hits);
+            self.tray_bar = out.bar;
+            self.tray_bottom = out.bottom;
+        }
+        hits
+    }
+
+    /// Top Bar panel surface: the dropdown panel (400 ms OutQuint morph + content cross-fade)
+    /// and the tray tooltip/menu, all in panel-surface local coordinates (y=0 is the bar bottom).
+    pub fn render_bar_panel(
+        &mut self,
+        pm: &mut Pixmap,
+        cx: &Ctx,
+        surf_w: f32,
+        _surf_h: f32,
+    ) -> Vec<Hit> {
+        use crate::appearance::{BAR_H, BAR_PANEL_RADIUS, NOTCH_BG};
+        let mut hits = Vec::new();
+        let (ax, mut ay, aw, ah) = self.bar_panel_rect_for(surf_w);
+        let r = self.r.value().min(BAR_PANEL_RADIUS);
+
+        let cur_panel = bar_panel_state(self.state);
+        let prev_panel = bar_panel_state(self.prev_state) && self.trans < self.morph_dur();
+        let panel_a = match (cur_panel, prev_panel) {
+            (true, true) => 1.0,
+            (true, false) => self.content_anim().0,
+            (false, true) => self.outgoing_anim().0,
+            (false, false) => 0.0,
+        };
+        // Waybar-style drop-in: the panel starts flush under the bar (y=0, hidden behind the
+        // strip) and slides the 6 px gap down as it fades in; closing reverses it upward.
+        let slide = crate::appearance::BAR_GAP * (1.0 - panel_a.clamp(0.0, 1.0));
+        ay -= slide;
+
+        if panel_a > 0.002 {
+            if let Some(p) = rrect_path(ax, ay, aw, ah, r) {
+                let mut paint = Paint::default();
+                paint.set_color(rgba(NOTCH_BG, panel_a));
+                paint.anti_alias = true;
+                pm.fill_path(&p, &paint, FillRule::Winding, tf(), None);
+            }
+            let out_first = z_rank(self.prev_state) < z_rank(self.state);
+            let phits = self.draw_content_pair(pm, cx, ax, ay, aw, ah, out_first);
+            hits.extend(phits);
+            self.mask.clear();
+            if let Some(p) = rrect_path(ax, ay, aw, ah, r) {
+                self.mask.fill_path(&p, FillRule::Winding, true, tf());
+            }
+            let gs = gscale();
+            apply_mask_rect(
+                pm,
+                &self.mask,
+                ax * gs,
+                ay * gs,
+                (ax + aw) * gs,
+                (ay + ah) * gs,
+            );
+            clear_outside_rect(
+                pm,
+                ax * gs,
+                ay * gs,
+                (ax + aw) * gs,
+                (ay + ah) * gs,
+            );
+            stroke_rrect(
+                pm,
+                ax + 0.5,
+                ay + 0.5,
+                aw - 1.0,
+                ah - 1.0,
+                (r - 0.5).max(0.0),
+                1.0,
+                rgba([255, 255, 255], 0.12 * panel_a),
+            );
+        }
+
+        // Tray tooltip/menu: draw with `cy` shifted so their screen coordinates map into this
+        // surface's local space (screen y = BAR_H + local y).
+        self.tray_popup_bottom = 0.0;
+        self.tray_menu_rect = None;
+        if !cx.tray.items.is_empty() && (self.tray_tip.value() > 0.01 || self.tray_menu_a.value() > 0.01) {
+            let p = tray_ui::TrayParams {
+                right: self.tray_right,
+                cy: BAR_H / 2.0 - BAR_H,
+                appear: &[],
+                tip_a: self.tray_tip.value(),
+                tip_idx: self.tray_tip_idx,
+                menu_a: self.tray_menu_a.value(),
+                menu_idx: self.tray_menu_idx,
+                surf_w,
+            };
+            let out = tray_ui::draw_popups(pm, cx, &p, &mut hits);
+            self.tray_popup_bottom = out.bottom;
+            self.tray_menu_rect = out.menu;
+        }
         hits
     }
 
@@ -1586,7 +1921,7 @@ impl Island {
     /// The state that is leaving: same 400 ms OutQuint fade, shrinking back
     /// toward its inactive scale while the incoming content grows out of it.
     fn draw_outgoing(&mut self, pm: &mut Pixmap, cx: &Ctx, ax: f32, ay: f32, aw: f32, ah: f32) {
-        if self.trans >= MORPH || self.prev_state == self.state {
+        if self.trans >= self.morph_dur() || self.prev_state == self.state {
             return;
         }
         let (a_out, s_out) = self.outgoing_anim();
@@ -1594,8 +1929,12 @@ impl Island {
             return;
         }
         let st = self.prev_state;
+        // The Top Bar draws resting states in its modules, never inside the dropdown panel.
+        if cx.cfg.appearance.is_bar() && !bar_panel_state(st) {
+            return;
+        }
         let (x, y, w, h) = self.state_content_rect(cx, st, ax, ay, aw, ah);
-        let oy = content_origin_y(st, h);
+        let oy = y + content_origin_y(st, h);
         set_content_scale(s_out, x + w / 2.0, oy);
         let mut discard = Vec::new();
         let cur = self.state;
@@ -1616,8 +1955,11 @@ impl Island {
         hits: &mut Vec<Hit>,
     ) {
         let (a_in, s_in) = self.content_anim();
+        if cx.cfg.appearance.is_bar() && !bar_panel_state(self.state) {
+            return;
+        }
         let (x, y, w, h) = self.state_content_rect(cx, self.state, ax, ay, aw, ah);
-        let oy = content_origin_y(self.state, h);
+        let oy = y + content_origin_y(self.state, h);
         set_content_scale(s_in, x + w / 2.0, oy);
         self.draw_state(pm, cx, ax, ay, aw, ah, x, y, w, h, a_in, hits);
         reset_content_scale();
@@ -2159,6 +2501,29 @@ impl Island {
                 });
             }
         }
+        // favorite / like toggle at the right of the transport row (local list, works for any
+        // MPRIS source: music players and video players alike)
+        let like_x = mx + 2.0 * step;
+        let like_col = if cx.liked {
+            rgba(th.c[5], a)
+        } else {
+            rgba(th.c[8], a)
+        };
+        heart(
+            pm,
+            like_x,
+            cy,
+            20.0 * self.ctl_scale[3].value(),
+            cx.liked,
+            like_col,
+        );
+        hits.push(Hit {
+            x: like_x - 22.0,
+            y: cy - 20.0,
+            w: 44.0,
+            h: 40.0,
+            act: Act::Like,
+        });
         hits.push(Hit {
             x: ix,
             y: iy,
@@ -6790,7 +7155,7 @@ fn icon(pm: &mut Pixmap, kind: Icon, cx: f32, cy: f32, s: f32, c: Color) {
 /// `mix` (0 paused .. 1 playing, animated by the island) blends to the balanced paused pattern.
 /// `band` caps the tallest bar: a row inside a pill uses the pill's inner height.
 #[allow(clippy::too_many_arguments)]
-fn draw_visualizer(
+pub(crate) fn draw_visualizer(
     pm: &mut Pixmap,
     cx: f32,
     cy: f32,
@@ -6873,6 +7238,66 @@ fn poly_round(pm: &mut Pixmap, pts: &[(f32, f32)], c: Color) {
     }
 }
 
+/// Heart icon for the favorite/like toggle: filled when the current track is liked, outlined
+/// otherwise. `size` is the full icon box (scaled by the transport press feedback).
+fn heart(pm: &mut Pixmap, cx: f32, cy: f32, size: f32, filled: bool, color: Color) {
+    let k = size * 0.46;
+    let px = |x: f32| cx + x * k;
+    let py = |y: f32| cy + (y + 0.125) * k;
+    let mut pb = PathBuilder::new();
+    pb.move_to(px(0.0), py(0.75));
+    pb.cubic_to(
+        px(-0.55),
+        py(0.35),
+        px(-1.0),
+        py(-0.05),
+        px(-1.0),
+        py(-0.45),
+    );
+    pb.cubic_to(
+        px(-1.0),
+        py(-0.85),
+        px(-0.55),
+        py(-1.0),
+        px(-0.25),
+        py(-1.0),
+    );
+    pb.cubic_to(px(-0.1), py(-1.0), px(0.0), py(-0.9), px(0.0), py(-0.7));
+    pb.cubic_to(px(0.0), py(-0.9), px(0.1), py(-1.0), px(0.25), py(-1.0));
+    pb.cubic_to(
+        px(0.55),
+        py(-1.0),
+        px(1.0),
+        py(-0.85),
+        px(1.0),
+        py(-0.45),
+    );
+    pb.cubic_to(
+        px(1.0),
+        py(-0.05),
+        px(0.55),
+        py(0.35),
+        px(0.0),
+        py(0.75),
+    );
+    pb.close();
+    let Some(path) = pb.finish() else { return };
+    let mut paint = Paint::default();
+    paint.set_color(color);
+    paint.anti_alias = true;
+    if filled {
+        pm.fill_path(&path, &paint, FillRule::Winding, tf(), None);
+    } else {
+        let stroke = Stroke {
+            width: 1.8,
+            line_join: LineJoin::Round,
+            line_cap: LineCap::Round,
+            ..Stroke::default()
+        };
+        pm.stroke_path(&path, &paint, &stroke, tf(), None);
+    }
+}
+
 /// Tide transport icons (filled, rounded): double-triangle rewind / forward, play, pause.
 /// `sc` is the press-feedback scale about the icon center.
 fn ctl_icon(pm: &mut Pixmap, kind: Ctl, cx: f32, cy: f32, sc: f32, c: Color) {
@@ -6920,7 +7345,7 @@ thread_local! {
 /// album art with pattern opacity left a bright 1 px outline of the thumbnail
 /// (most visible while the expanded player collapses). Fading the pixmap's own
 /// premultiplied pixels and drawing the pattern at full opacity has no such edge.
-fn draw_art(
+pub(crate) fn draw_art(
     pm: &mut Pixmap,
     art: Option<&Pixmap>,
     x: f32,
@@ -7000,7 +7425,7 @@ fn draw_art(
 
 // ---------- OSD / power / launcher icon helpers ----------
 
-fn arc_stroke(pm: &mut Pixmap, cx: f32, cy: f32, r: f32, a0: f32, a1: f32, w: f32, color: Color) {
+pub(crate) fn arc_stroke(pm: &mut Pixmap, cx: f32, cy: f32, r: f32, a0: f32, a1: f32, w: f32, color: Color) {
     let steps = (((a1 - a0).abs() / 8.0).ceil() as i32).max(2);
     let mut pb = PathBuilder::new();
     for i in 0..=steps {
@@ -7027,7 +7452,7 @@ fn arc_stroke(pm: &mut Pixmap, cx: f32, cy: f32, r: f32, a0: f32, a1: f32, w: f3
     }
 }
 
-fn draw_speaker(pm: &mut Pixmap, cx: f32, cy: f32, level: f32, muted: bool, c: Color) {
+pub(crate) fn draw_speaker(pm: &mut Pixmap, cx: f32, cy: f32, level: f32, muted: bool, c: Color) {
     fill_rrect(pm, cx - 9.0, cy - 3.0, 5.0, 6.0, 1.0, c);
     poly(
         pm,
@@ -7429,6 +7854,7 @@ mod tests {
                 notifs: &[],
                 latest: None,
                 music: Some(&self.music),
+                liked: false,
                 art: None,
                 pos_s: 60.0,
                 seek_preview: None,
@@ -7593,6 +8019,7 @@ mod tests {
             notifs: &[],
             latest: None,
             music: Some(&music),
+            liked: false,
             art: None,
             pos_s: 60.0,
             seek_preview: None,
@@ -7688,6 +8115,49 @@ mod tests {
     /// `(x, w)` and the release reuses it, so the bar's geometry must not move while scrubbing:
     /// a label that changed width mid-drag would shift every later update of the same drag.
     #[test]
+    #[test]
+    fn expanded_player_has_a_like_button_in_both_presets() {
+        let _g = crate::gfx::lock_render();
+        for preset in [
+            crate::appearance::Appearance::Classic,
+            crate::appearance::Appearance::Notch,
+        ] {
+            let fx = Fx::new(preset);
+            for st in [St::MusicExpanded, St::OmniExpanded] {
+                let mut isl = Island::new();
+                isl.has_track = true;
+                isl.state = st;
+                isl.prev_state = st;
+                isl.trans = MORPH;
+                isl.retarget(&fx.ctx());
+                let (w, h, r) = isl.target_cache.unwrap();
+                isl.w.jump(w);
+                isl.h.jump(h);
+                isl.r.jump(r);
+                let mut pm = Pixmap::new(SURF_W, SURF_H).unwrap();
+                let hits = isl.render(&mut pm, &fx.ctx());
+                let hit = hits
+                    .iter()
+                    .find(|h| h.act == Act::Like)
+                    .copied()
+                    .expect("like hit");
+                assert!(hit.w > 20.0 && hit.h > 20.0);
+
+                // liked vs unliked must paint the heart differently
+                let ctx_liked = Ctx {
+                    liked: true,
+                    ..fx.ctx()
+                };
+                let mut pm_liked = Pixmap::new(SURF_W, SURF_H).unwrap();
+                isl.render(&mut pm_liked, &ctx_liked);
+                assert!(
+                    pm.data() != pm_liked.data(),
+                    "{preset:?}/{st:?}: heart did not change"
+                );
+            }
+        }
+    }
+
     fn timeline_scrub_keeps_the_bar_geometry() {
         // rasterizes Latin text at 1:1, like every other renderer: serialize with the gfx tests
         let _g = crate::gfx::lock_render();
@@ -7760,6 +8230,7 @@ mod tests {
                     notifs: &[],
                     latest: None,
                     music: Some(&self.music),
+                    liked: false,
                     art: None,
                     pos_s,
                     seek_preview,
@@ -8609,6 +9080,311 @@ mod tests {
         let hits = render(&fx, &mut isl, &mut pm);
         assert!(hits.iter().any(|h| h.act == Act::UpdateRun));
         assert!(hits.iter().any(|h| h.act == Act::UpdateClose));
+    }
+
+
+    fn bar_frames(
+        island: &mut Island,
+        fx: &Fx,
+        w: f32,
+        panel_h: f32,
+        frames: usize,
+    ) -> (Vec<Hit>, Pixmap, Pixmap) {
+        let mut bar_pm = Pixmap::new(w as u32, crate::appearance::BAR_H as u32).unwrap();
+        let mut panel_pm = Pixmap::new(w as u32, panel_h as u32).unwrap();
+        let mut hits = Vec::new();
+        for _ in 0..frames {
+            let cx = fx.ctx();
+            island.retarget(&cx);
+            island.step(1.0 / 60.0);
+            bar_pm.data_mut().fill(0);
+            let bar_hits = island.render_bar_strip(&mut bar_pm, &cx);
+            island.resize_mask(w as u32, panel_h as u32);
+            panel_pm.data_mut().fill(0);
+            let mut ph = island.render_bar_panel(&mut panel_pm, &cx, w, panel_h);
+            let off = crate::appearance::BAR_H;
+            for h in &mut ph {
+                h.y += off;
+            }
+            ph.extend(bar_hits);
+            hits = ph;
+        }
+        (hits, bar_pm, panel_pm)
+    }
+
+    fn px(pm: &Pixmap, x: u32, y: u32) -> [u8; 4] {
+        let i = ((y * pm.width() + x) * 4) as usize;
+        let d = pm.data();
+        [d[i], d[i + 1], d[i + 2], d[i + 3]]
+    }
+
+    #[test]
+    fn top_bar_draws_a_full_width_strip_and_modules() {
+        let _g = crate::gfx::lock_render();
+        crate::gfx::set_gscale(1.0);
+        let fx = Fx::new(crate::appearance::Appearance::Bar);
+        let w = 1400.0f32;
+        let mut isl = Island::new();
+        isl.set_surf_size(w, crate::appearance::BAR_H);
+        isl.set_state(St::Idle, &fx.now);
+        let (hits, bar_pm, panel_pm) = bar_frames(&mut isl, &fx, w, 300.0, 40);
+        // The strip surface is only BAR_H tall and opaque edge to edge.
+        assert_eq!(bar_pm.height(), crate::appearance::BAR_H as u32);
+        for x in [1, 10, 700, 1200, 1398] {
+            assert_eq!(px(&bar_pm, x, 10)[3], 255, "bar background missing at x={x}");
+        }
+        assert_eq!(px(&bar_pm, 700, 34)[3], 255);
+        // Resting states live in the modules: the panel surface stays fully transparent.
+        assert_eq!(px(&panel_pm, 700, 6)[3], 0);
+        assert_eq!(px(&panel_pm, 700, 100)[3], 0);
+        // Modules are interactive.
+        for want in [
+            Act::BarWorkspace(1),
+            Act::BarMedia,
+            Act::BarCalendar,
+            Act::BarNotif,
+            Act::BarSettings,
+            Act::AgentBubble,
+        ] {
+            assert!(
+                hits.iter().any(|h| h.act == want),
+                "missing top bar hit {want:?}"
+            );
+        }
+        assert!(hits
+            .iter()
+            .find(|h| h.act == Act::BarCalendar)
+            .is_some_and(|h| h.x >= 0.0 && h.x + h.w <= w && h.y < crate::appearance::BAR_H));
+    }
+
+    #[test]
+    fn top_bar_panels_open_centered_below_the_bar_and_close_cleanly() {
+        let _g = crate::gfx::lock_render();
+        crate::gfx::set_gscale(1.0);
+        let fx = Fx::new(crate::appearance::Appearance::Bar);
+        let w = 1400.0f32;
+        let panel_h = 400.0f32;
+        let mut isl = Island::new();
+        isl.set_surf_size(w, crate::appearance::BAR_H);
+        isl.set_state(St::Idle, &fx.now);
+        let _ = bar_frames(&mut isl, &fx, w, panel_h, 40);
+
+        // Capture the volume module's anchor while the bar is rendered, then open the Dashboard:
+        // it should anchor under that module (clamped to the screen), not in the middle.
+        let (idle_hits, _, _) = bar_frames(&mut isl, &fx, w, panel_h, 1);
+        let vol_cx = idle_hits
+            .iter()
+            .find(|h| h.act == Act::BarVolume)
+            .map(|h| h.x + h.w / 2.0)
+            .expect("volume module hit");
+        isl.set_state(St::Dashboard, &fx.now);
+        let (hits, bar_pm, pm) = bar_frames(&mut isl, &fx, w, panel_h, 40);
+        let (rx, ry, rw, rh) = isl.bar_panel_rect_for(w);
+        assert!((ry - crate::appearance::BAR_GAP).abs() < 0.01);
+        let want_x = (vol_cx - rw / 2.0).clamp(8.0, (w - rw - 8.0).max(8.0));
+        assert!(
+            (rx - want_x.round()).abs() < 0.6,
+            "dashboard should open under volume module: x={rx}, want={want_x}, vol={vol_cx}"
+        );
+        // Panel content hits are in screen coords after the +BAR_H translation.
+        assert!(hits
+            .iter()
+            .any(|h| (h.act == Act::OpenDashboard || h.act == Act::DashClose)
+                && h.y >= crate::appearance::BAR_H));
+        // Panel body opaque inside its local rect, transparent just outside; bar strip intact.
+        assert_eq!(px(&bar_pm, 700, 9)[3], 255);
+        assert_eq!(px(&pm, (rx + 4.0) as u32, (ry + rh / 2.0) as u32)[3], 255);
+        assert_eq!(px(&pm, (rx - 4.0).max(1.0) as u32, (ry + rh / 2.0) as u32)[3], 0);
+        // Notifications anchor under the bell icon, not the screen centre.
+        isl.set_state(St::Notifications, &fx.now);
+        let (nhits, _, _) = bar_frames(&mut isl, &fx, w, panel_h, 40);
+        let bell_cx = nhits
+            .iter()
+            .find(|h| h.act == Act::BarNotif)
+            .map(|h| h.x + h.w / 2.0)
+            .expect("bell hit");
+        let (nrx, _, nrw, _) = isl.bar_panel_rect_for(w);
+        let want_nx = (bell_cx - nrw / 2.0).clamp(8.0, (w - nrw - 8.0).max(8.0));
+        assert!(
+            (nrx - want_nx.round()).abs() < 0.6,
+            "notifications should open under bell: x={nrx}, want={want_nx}, bell={bell_cx}"
+        );
+        // Close: after the 400 ms fade the panel surface is completely transparent (no ghost).
+        isl.set_state(St::Idle, &fx.now);
+        let (_, bar_pm, pm) = bar_frames(&mut isl, &fx, w, panel_h, 45);
+        for y in [2u32, 20, 100, 300] {
+            for x in [20u32, 700, 1380] {
+                assert_eq!(px(&pm, x, y)[3], 0, "stale panel pixel at ({x},{y})");
+            }
+        }
+        assert_eq!(px(&bar_pm, 700, 9)[3], 255, "bar must remain after close");
+    }
+
+    #[test]
+    fn top_bar_modules_show_battery_volume_timer_and_update_hits() {
+        let _g = crate::gfx::lock_render();
+        crate::gfx::set_gscale(1.0);
+        let mut fx = Fx::new(crate::appearance::Appearance::Bar);
+        fx.cfg.update_bubble = true;
+        fx.dash.update_count = 3;
+        fx.timer.started = true;
+        fx.timer.total = 300;
+        fx.timer.remaining = 120;
+        let batt = Batt {
+            pct: 80,
+            charging: false,
+            mins_left: Some(120),
+            full_wh: 50.0,
+            design_wh: 50.0,
+            health_pct: 96,
+            cycles: Some(10),
+        };
+        let c = fx.ctx();
+        let cx = Ctx {
+            batt: Some(&batt),
+            ..c
+        };
+        let w = 1500.0f32;
+        let mut isl = Island::new();
+        isl.set_surf_size(w, crate::appearance::BAR_H);
+        isl.set_state(St::Idle, &fx.now);
+        let mut pm = Pixmap::new(w as u32, crate::appearance::BAR_H as u32).unwrap();
+        let mut hits = Vec::new();
+        for _ in 0..40 {
+            isl.retarget(&cx);
+            isl.step(1.0 / 60.0);
+            pm.data_mut().fill(0);
+            hits = isl.render_bar_strip(&mut pm, &cx);
+        }
+        for want in [
+            Act::BarBattery,
+            Act::BarVolume,
+            Act::BarUpdates,
+            Act::TimerExpand,
+        ] {
+            assert!(
+                hits.iter().any(|h| h.act == want),
+                "missing top bar hit {want:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn top_bar_uses_its_own_drop_in_motion() {
+        let _g = crate::gfx::lock_render();
+        crate::gfx::set_gscale(1.0);
+        let fx = Fx::new(crate::appearance::Appearance::Bar);
+        let w = 1400.0f32;
+        let panel_h = 400.0f32;
+        let mut isl = Island::new();
+        isl.set_surf_size(w, crate::appearance::BAR_H);
+        isl.set_state(St::Idle, &fx.now);
+        let _ = bar_frames(&mut isl, &fx, w, panel_h, 40);
+        assert!(isl.bar_mode);
+        assert!((isl.morph_dur() - BAR_MORPH).abs() < 1e-6);
+        assert!((isl.base_scale_for(St::Dashboard) - 0.94).abs() < 1e-6);
+
+        // Opening a panel jumps straight to the full dropdown size (no grow-from-a-pill), then
+        // slides/fades in over ~220 ms OutCubic.
+        isl.set_state(St::Dashboard, &fx.now);
+        let cx = fx.ctx();
+        isl.retarget(&cx);
+        assert!(isl.w.done() && isl.h.done(), "bar panel should open at full size");
+        let target_h = isl.h.to;
+        isl.step(1.0 / 60.0);
+        let early = isl.content_anim().0;
+        assert!(early > 0.0 && early < 0.5, "panel should still be fading in: {early}");
+        // Bar motion is much quicker than the 400 ms island morph: settled well before 0.4 s.
+        for _ in 0..15 {
+            isl.step(1.0 / 60.0);
+        }
+        assert!(!isl.animating(), "bar drop-in should finish within ~250 ms");
+        assert!(isl.bar_panel_visible());
+
+        // Closing holds the panel geometry while it slides/fades up instead of collapsing into a
+        // small pill.
+        isl.set_state(St::Idle, &fx.now);
+        let cx = fx.ctx();
+        isl.retarget(&cx);
+        assert!((isl.h.to - target_h).abs() < 0.01, "closing must hold panel size");
+        for _ in 0..16 {
+            isl.step(1.0 / 60.0);
+        }
+        assert!(!isl.bar_panel_visible(), "bar panel should be gone after ~220 ms");
+    }
+
+    #[test]
+    fn top_bar_shows_lyrics_when_toggled_on_and_available() {
+        let _g = crate::gfx::lock_render();
+        crate::gfx::set_gscale(1.0);
+        let mut fx = Fx::new(crate::appearance::Appearance::Bar);
+        fx.cfg.islands.lyrics = true;
+        fx.lyrics.has = true;
+        fx.lyrics.loading = false;
+        fx.lyrics.line = "I been thinking of our future, 'cause I'll never see them again".into();
+        let w = 1500.0f32;
+        let mut isl = Island::new();
+        isl.set_surf_size(w, crate::appearance::BAR_H);
+        isl.set_state(St::Idle, &fx.now);
+        let mut pm = Pixmap::new(w as u32, crate::appearance::BAR_H as u32).unwrap();
+        let mut hits = Vec::new();
+        for _ in 0..40 {
+            let cx = fx.ctx();
+            isl.retarget(&cx);
+            isl.step(1.0 / 60.0);
+            pm.data_mut().fill(0);
+            hits = isl.render_bar_strip(&mut pm, &cx);
+        }
+        let lyr = hits
+            .iter()
+            .find(|h| h.act == Act::BarLyrics)
+            .expect("lyrics module missing");
+        assert!(lyr.w > 260.0, "lyrics pill should use the available bar width: {}", lyr.w);
+        // While the backend is searching (loading) the module still shows up.
+        fx.lyrics.has = false;
+        fx.lyrics.loading = true;
+        fx.lyrics.line.clear();
+        let cx = fx.ctx();
+        pm.data_mut().fill(0);
+        let hits = isl.render_bar_strip(&mut pm, &cx);
+        assert!(hits.iter().any(|h| h.act == Act::BarLyrics));
+        // Toggled off: no lyrics module in the bar.
+        fx.cfg.islands.lyrics = false;
+        let cx = fx.ctx();
+        pm.data_mut().fill(0);
+        let hits = isl.render_bar_strip(&mut pm, &cx);
+        assert!(!hits.iter().any(|h| h.act == Act::BarLyrics));
+    }
+
+    #[test]
+    fn leaving_bar_restores_centered_island_and_outquint_motion() {
+        let _g = crate::gfx::lock_render();
+        crate::gfx::set_gscale(1.0);
+        let mut fx = Fx::new(crate::appearance::Appearance::Bar);
+        let w = 1400.0f32;
+        let mut isl = Island::new();
+        isl.set_surf_size(w, crate::appearance::BAR_H);
+        isl.set_state(St::Idle, &fx.now);
+        let _ = bar_frames(&mut isl, &fx, w, 400.0, 40);
+        isl.set_state(St::Dashboard, &fx.now);
+        let _ = bar_frames(&mut isl, &fx, w, 400.0, 40);
+        assert!(isl.bar_panel_anchor.is_some());
+
+        // Switch back to Classic while a panel state is open: the rect must be centred again
+        // and the tweens back on the 400 ms OutQuint contract.
+        fx.cfg.appearance = crate::appearance::Appearance::Classic;
+        isl.set_surf_size(crate::island::SURF_W as f32, crate::island::SURF_H as f32);
+        let cx = fx.ctx();
+        isl.retarget(&cx);
+        assert!(isl.bar_panel_anchor.is_none());
+        assert!((isl.w.dur - MORPH).abs() < 1e-6);
+        assert!((isl.h.dur - MORPH).abs() < 1e-6);
+        let (x, y, rw, _) = isl.rect();
+        assert_eq!(y, 0.0, "classic rect must sit at the top edge");
+        assert!(
+            (x + rw / 2.0 - crate::island::SURF_W as f32 / 2.0).abs() < 1.0,
+            "classic island must be centred, x={x} w={rw}"
+        );
     }
 
 }

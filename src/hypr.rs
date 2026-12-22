@@ -144,6 +144,11 @@ pub fn eval_lua(code: String) {
     run(vec!["repl".into(), code]);
 }
 
+/// Switch to a workspace (Top Bar workspace pill click).
+pub fn switch_workspace(id: i32) {
+    run(vec!["dispatch".into(), "workspace".into(), id.to_string()]);
+}
+
 pub fn set_gaps(px: i32) {
     let px = px.clamp(0, GAPS_MAX as i32);
     eval_lua(format!("hl.config({{ general = {{ gaps_out = {px} }} }})"));

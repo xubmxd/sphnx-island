@@ -71,7 +71,7 @@ pub struct ChatParams<'a> {
     pub input: &'a Editor,
 }
 
-fn status_color(s: Status, th: &Theme) -> [u8; 3] {
+pub(crate) fn status_color(s: Status, th: &Theme) -> [u8; 3] {
     match s {
         Status::Offline => th.c[8],
         Status::Idle => th.c[4],
@@ -986,6 +986,7 @@ mod tests {
             notifs: &[],
             latest: None,
             music: None,
+            liked: false,
             art: None,
             pos_s: 0.0,
             seek_preview: None,

@@ -1,7 +1,7 @@
 //! Tray drawing: bubbles on the island's left edge, tooltip, themed menu.
 
 use crate::gfx::*;
-use crate::island::{Act, Ctx, Hit, SURF_W};
+use crate::island::{Act, Ctx, Hit};
 use crate::tray::Status;
 use crate::ui::{self, TextStyle};
 use tiny_skia::*;
@@ -19,6 +19,8 @@ pub struct TrayParams<'a> {
     pub tip_idx: usize,
     pub menu_a: f32,
     pub menu_idx: Option<usize>,
+    /// logical width of the layer surface (menu clamp)
+    pub surf_w: f32,
 }
 
 #[derive(Default)]
@@ -26,6 +28,8 @@ pub struct TrayOut {
     pub bar: Option<(f32, f32, f32, f32)>,
     /// lowest y touched by tooltip / menu (row clearing)
     pub bottom: f32,
+    /// menu card rect in the same coordinates as the params passed to `draw_popups`
+    pub menu: Option<(f32, f32, f32, f32)>,
 }
 
 const TIP_TITLE: TextStyle = TextStyle {
@@ -48,7 +52,7 @@ pub fn bubble_x(p: &TrayParams, i: usize) -> f32 {
     p.right - BUBBLE - i as f32 * (BUBBLE + SPACING)
 }
 
-pub fn draw(pm: &mut Pixmap, cx: &Ctx, p: &TrayParams, hits: &mut Vec<Hit>) -> TrayOut {
+pub fn draw_bubbles(pm: &mut Pixmap, cx: &Ctx, p: &TrayParams, hits: &mut Vec<Hit>) -> TrayOut {
     let th = cx.theme;
     let items = &cx.tray.items;
     let n = items.len();
@@ -147,6 +151,20 @@ pub fn draw(pm: &mut Pixmap, cx: &Ctx, p: &TrayParams, hits: &mut Vec<Hit>) -> T
             });
         }
     }
+    out
+}
+
+/// Tooltip and menu only, in the coordinate space of `TrayParams` (the Top Bar passes a
+/// vertically translated `cy` so popups render on the separate panel surface).
+pub fn draw_popups(pm: &mut Pixmap, cx: &Ctx, p: &TrayParams, hits: &mut Vec<Hit>) -> TrayOut {
+    let th = cx.theme;
+    let items = &cx.tray.items;
+    let n = items.len();
+    let mut out = TrayOut::default();
+    if n == 0 {
+        return out;
+    }
+    let by = p.cy - BUBBLE / 2.0;
 
     // ---- tooltip (below the hovered bubble, 200 ms fade) ----
     if p.tip_a > 0.01 && p.tip_idx < n && p.menu_idx.is_none() {
@@ -229,6 +247,16 @@ pub fn draw(pm: &mut Pixmap, cx: &Ctx, p: &TrayParams, hits: &mut Vec<Hit>) -> T
     out
 }
 
+
+/// Bubbles plus tooltip/menu on one surface (Classic / Notch).
+pub fn draw(pm: &mut Pixmap, cx: &Ctx, p: &TrayParams, hits: &mut Vec<Hit>) -> TrayOut {
+    let mut out = draw_bubbles(pm, cx, p, hits);
+    let pop = draw_popups(pm, cx, p, hits);
+    out.bottom = out.bottom.max(pop.bottom);
+    out.menu = pop.menu;
+    out
+}
+
 fn draw_menu(
     pm: &mut Pixmap,
     cx: &Ctx,
@@ -260,7 +288,7 @@ fn draw_menu(
     };
     let h = col_h + 16.0;
     let bcx = bubble_x(p, mi) + BUBBLE / 2.0;
-    let mx = (bcx - MENU_W / 2.0).clamp(8.0, SURF_W as f32 - MENU_W - 8.0);
+    let mx = (bcx - MENU_W / 2.0).clamp(8.0, (p.surf_w - MENU_W - 8.0).max(8.0));
     let my = by + BUBBLE + 6.0;
 
     // entrance / exit: fade + settle from 0.95, origin top (180 ms OutQuint)

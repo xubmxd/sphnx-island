@@ -132,6 +132,86 @@ unscaled pixels with Classic's own numbers. The config key is `appearance` (`"cl
   resting island never overlays a window; tall panels are overlays, exactly like Classic's.
   The resting notch must never be taller than Classic's pill: that height is the exclusive zone.
 
+## Top Bar preset (stage 19)
+
+`Appearance::Bar` (config `"bar"`, label "Top Bar") is the Waybar-inspired layout. It is a
+different shell layout on top of the same content renderers, not just a container skin:
+
+- **Two layer surfaces (do not merge them back into one).** The bar surface (`self.layer`,
+  namespace `custom-island`, anchored `TOP | LEFT | RIGHT`, requested height `BAR_H` = 36,
+  exclusive zone 36) is a fixed full-width strip that **never resizes when panels open or
+  close**. The panel surface (`self.panel_layer`, same namespace, anchored `TOP | LEFT | RIGHT`
+  with `margin_top = BAR_H` and `exclusive_zone = -1` so it ignores the bar's zone) sits below
+  it and hosts every dropdown panel plus tray tooltips/menus. A single full-width surface that
+  grew/shrunk with panels made Hyprland's layer animation flex the whole top bar on every open
+  (`animation = layers`); the bar strip must keep its geometry constant. Panel local y=0 is the
+  screen's y=BAR_H (`rect()` returns the panel's local rect starting at `BAR_GAP` = 6).
+- **Panel surface lifecycle**: at startup it is committed as a 1 px transparent strip and stays
+  mapped. `draw_inner_bar` grows it on demand (`panel_layer.set_size(0, ceil(need))` +
+  `panel_configured = false`, wait for configure) for a dropdown (`bar_panel_target_bottom()` +
+  2) or tray popup; while anything below the bar is visible it only grows. When a close finishes
+  (`!bar_panel_visible()` and `!settled()` is false) it renders/commits a completely transparent
+  frame (`panel_blank`), then shrinks back to 1 px and releases its pixmap/mask/shm pool
+  (`reset_panel_pool`). The bar surface itself is only reconfigured by `configure_layer` when
+  entering/leaving `Bar`. `configure` distinguishes `self.panel_layer` from `self.layer`.
+- **Hits stay in screen coordinates**: panel-surface hits are translated by `+BAR_H` when merged
+  into `self.hits` (stored island rect fields `agent_input_rect`, `agent_transcript_rect`,
+  `left_rect`, `note_view` are shifted the same way), and `PointerEvent`s on the panel surface
+  add `BAR_H` to their local y before hit-testing. Panel input region is its local panel card +
+  tray menu rect (empty at idle); bar input region is the full strip. Keyboard focus
+  (`apply_kb_focus`) switches to `panel_layer` in bar mode.
+- `src/bar_ui.rs` draws the bar: left = workspace pills (active accent pill, click
+  `Act::BarWorkspace(id)` -> `hypr::switch_workspace`) + divider + media pill (art, elided
+  title, 5-bar visualizer; `Act::BarMedia`); centre = date/time clock (`Act::BarCalendar`);
+  right = settings sliders (`BarSettings`), bell + unread badge (`BarNotif`), battery + volume
+  with labels (`BarBattery` / `BarVolume` -> dashboard toggle), active timer
+  (`TimerExpand`), agent status ring (`AgentBubble`), updates arrow (`BarUpdates`), then the
+  tray bubbles via `tray_ui::draw_bubbles` (its `TrayParams::surf_w` clamps the menu;
+  `draw_popups` renders tooltip/menu on the panel surface with a vertically translated `cy`).
+  When `islands.lyrics` is on and the backend has/loading lyrics, a lyrics pill follows the media
+  pill (`Act::BarLyrics`, current synced line or "Searching lyrics…", click opens the player). It
+  uses all the room up to the centre clock (no fixed small cap); the media title yields space
+  (max 120 px) when lyrics are shown.
+  The media visualizer runs off `cx.vis_phase`, and `vis_active()` includes the Top Bar while a
+  track is playing so the 16 ms `TimerEv::Vis` redraw loop keeps the bar pill animating even when
+  no island panel is open (`on_mpris` also redraws the bar for non-position changes).
+  Hover washes use `cx.hover` (bar acts are allowed in `update_hover`) and active accents.
+- **Resting island states live in the bar modules, not in a panel.** `bar_panel_state()` is
+  false for Idle, Omni, MusicCompact, Lyrics, Visualizer and TimerCompact; `draw_incoming` /
+  `draw_outgoing` skip them in Bar mode, and `render_bar_panel` draws no panel unless
+  `bar_panel_visible()` (a panel state is current, or fading out). Expanded states
+  (Dashboard, Calendar, player, Settings, Notifications, launcher, pickers, OSD, toasts, chat,
+  updates, timer setup) reuse the ordinary `draw_state` inside the animating dropdown rect.
+  `WorkspaceOsd` is suppressed in bar mode (workspace pills show the state in place).
+- **Panel positioning**: panels anchor horizontally under the bar module that opened them
+  (`bar_ui::BarLayout` stores each module's centre: Dashboard under volume/battery depending on
+  which was clicked, Notifications/toasts under the bell, Settings under the gear, Calendar under
+  the clock, player/lyrics under the media/lyrics pill, timer/agent/updates under their modules;
+  others centre). `bar_panel_rect_for()` clamps the panel to an 8 px screen margin.
+- **Panel motion (Top Bar has its own Waybar-style animation, not the 400 ms island morph)**:
+  `BAR_MORPH` = 0.22 s `OutCubic`; content scales 0.94 -> 1.0 (not 0.45) and drops in from under
+  the bar: `render_bar_panel` slides the panel the 6 px `BAR_GAP` down (`ay -= BAR_GAP * (1 -
+  panel_a)`) while fading it in, and closing reverses it upward. A dropdown opens at its final
+  size immediately (`bar_open_done` jumps w/h/r on the resting -> panel transition; no grow-from-
+  pill), panel-to-panel size changes tween over 220 ms `OutCubic`, and closing holds the panel
+  dimensions while it slides/fades out before the panel surface shrinks back to 1 px. Classic and
+  Notch keep the 400 ms OutQuint motion contract untouched (`morph_dur`/`morph_ease` branch);
+  leaving Bar clears `bar_panel_anchor`/`bar_open_done` and restores the shared w/h/r tween
+  duration/easing, and `bar_panel_rect_for` centres Classic/Notch rects instead of using the Bar
+  module anchor.
+  `content_origin_y` is added to the content rect's `y` (top-origin panels still scale from their
+  top edge).
+- **Render order in Bar mode** (`draw_inner_bar`): `render_bar_strip` draws the fixed bar + tray
+  bubbles; `render_bar_panel` draws the dropdown background (alpha-faded by the content
+  cross-fade), content, mask clip to the rounded panel, `clear_outside_rect`, then tray popups.
+- **Damage/input stay cheap**: the bar surface is small (36 logical rows) and damaged full width;
+  the panel surface uses a narrow x band around the panel/tray popup with the overlap-union rule.
+- **Memory (verified in nested headless Sway at 1.25 scale)**: idle ~13 MB RSS (tiny bar strip +
+  1 px panel surface), Dashboard open ~20 MB, Settings open ~24 MB transient, back to ~14 MB after
+  close. `reset_pool`/`reset_panel_pool` replace SCTK's doubling `SlotPool` with exactly two
+  current-size slots on resize/scale change and `sys::malloc_trim()` runs on shrink. Do not
+  return to a fixed-height full-width surface (~35 MB RSS) or share the bar surface with panels.
+
 ## Wallpaper thumbnails: memory (do not regress)
 
 Browsing wallpapers used to peak around 110 MB RSS because every 4K image was fully decoded.
@@ -261,10 +341,14 @@ actually playing on the default sink, like cava. Bar heights are the real spectr
   text line) could pick up another face's 1:1 outline. On the 100%-scale lyrics pill this made the
   Devanagari->Latin fallback glyphs (a gap character, punctuation) 2048/1762 too wide, so the
   spacing around those words jumped. Do not reintroduce a "nicer" scale for shaped runs.
-- Fallback faces are the Regular Noto files in `FB_CANDIDATES` (Devanagari, Arabic/Urdu, Hebrew,
-  Thai, CJK, ...), found through a font-name index of the usual font dirs, loaded lazily on first
-  use and cached in one global. Only the FontVec bytes are kept (no copies); no bold CJK is loaded
-  (the 38 MB weights), so non-Latin text is always Regular via this path.
+- Fallback faces are the Regular Noto files chosen per script by `preferred_face()` (Devanagari,
+  Arabic/Urdu, Hebrew, Thai, CJK, ...), found through a font-name index of the usual font dirs,
+  loaded lazily on first use and cached as `FontArc`s in one global over **read-only mmap** of the
+  file (file-backed pages, so even the 19 MB CJK collection only charges RSS for touched tables).
+  Never scan every candidate for unsupported chars: an emoji in a track title used to load all
+  Noto faces including the 19 MB CJK `.ttc` (~+23 MB RSS); `FbCache::find` now loads only the
+  script's preferred face and returns `None` for emoji/symbols (primary face fallback). No bold
+  CJK is loaded, so fallback text is always Regular.
 
 ## Tide-island UI (stage 11) — look only, motion untouched
 
@@ -333,6 +417,20 @@ QML source of truth: the `progressTrack` block in `MusicPlayer.qml`.
 - The bar geometry (`bx`, `bw`) is derived from the label widths, so the label must keep showing the
   playback/override time while scrubbing; a label that changed width mid-drag would move the bar
   under the finger (`timeline_scrub_keeps_the_bar_geometry`).
+
+## Liked tracks (favorites)
+
+- `src/favorites.rs` owns a local liked-track list at `~/.config/island-shell/favorites.json`
+  (`{ "tracks": [{ "title": ..., "artist": ... }] }`), shared by every MPRIS source (music and
+  video players alike). Matching is trimmed, whitespace-collapsed and case-insensitive on the
+  cleaned title + artist, so the list survives player bus IDs and metadata rewrites; writes are
+  atomic (tmp + rename).
+- MPRIS has no standard like/favorite interface, so this is the shell's own list, not a player
+  state. The expanded player draws the heart control at the right of the transport row
+  (`Act::Like`, 44x40 hit, press feedback reuses `ctl_scale[3]`): filled `th.c[5]` when liked,
+  outlined `th.c[8]` otherwise. `Ctx::liked` is computed from the current track.
+- IPC: `island-shell ipc toggleLike` returns `liked` / `unliked` / `no-track`;
+  `island-shell ipc isLiked` returns the current state. Bind either to a Hyprland shortcut.
 
 ## Album art (stage 11)
 

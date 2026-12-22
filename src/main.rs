@@ -1,6 +1,7 @@
 mod agent;
 mod agent_ui;
 mod appearance;
+mod bar_ui;
 mod apps;
 mod audio;
 mod cal;
@@ -8,6 +9,7 @@ mod cal_ui;
 mod config;
 mod dash;
 mod editor;
+mod favorites;
 mod gfx;
 mod gif_ui;
 mod gifpicker;
@@ -43,6 +45,7 @@ use themes::{ThemeMsg, ThemeType};
 use updates::UpdateMsg;
 use cal::CalModel;
 use dash::{DView, Dash, Flow, KeybindAdd, SetPage};
+use favorites::Favorites;
 use gifpicker::{GifMsg, GifPicker};
 use island::*;
 use lyrics::Lyrics;
@@ -339,6 +342,10 @@ struct PowerSaverSaved {
 struct App {
     prof: Prof,
     prev_dmg: Option<(f32, f32)>,
+    /// Logical surface size (Classic/Notch are the fixed 1100 x 680 buffer; the Top Bar surface
+    /// is resized by the compositor to the output's full logical width).
+    surf_w: f32,
+    surf_h: f32,
     gif: GifPicker,
     gif_tx: smithay_client_toolkit::reexports::calloop::channel::Sender<GifMsg>,
     tray: TrayModel,
@@ -394,6 +401,18 @@ struct App {
     tgen: u64,
     viewport: Option<WpViewport>,
     _frac: Option<WpFractionalScaleV1>,
+    /// Top Bar: separate layer surface below the bar for dropdown panels + tray popups, so the
+    /// bar surface itself never resizes (no compositor layer-resize animation/flex).
+    panel_layer: LayerSurface,
+    panel_viewport: Option<WpViewport>,
+    _panel_frac: Option<WpFractionalScaleV1>,
+    panel_configured: bool,
+    panel_w: f32,
+    panel_h: f32,
+    panel_pixmap: Option<tiny_skia::Pixmap>,
+    panel_pool: Option<SlotPool>,
+    panel_blank: bool,
+    mask_size: (u32, u32),
     keyboard: Option<wl_keyboard::WlKeyboard>,
     mods: Modifiers,
     kb_exclusive: bool,
@@ -423,6 +442,7 @@ struct App {
     seek_gen: u64,
     art: Option<tiny_skia::Pixmap>,
     art_url: String,
+    favorites: Favorites,
     cmd_tx: std::sync::mpsc::Sender<Cmd>,
     art_tx: smithay_client_toolkit::reexports::calloop::channel::Sender<MprisMsg>,
     start: Instant,
@@ -471,6 +491,21 @@ struct App {
     nret: St,
     row_hist: [u32; 3],
     _dbus: Option<zbus::blocking::Connection>,
+}
+
+/// Configure the layer surface geometry for an appearance preset.
+fn configure_layer(layer: &LayerSurface, preset: appearance::Appearance) {
+    if preset.is_bar() {
+        // Full output width: two opposite anchors + width 0 asks the compositor for the width in
+        // the configure event; height stays the fixed logical surface height.
+        layer.set_anchor(Anchor::TOP | Anchor::LEFT | Anchor::RIGHT);
+        layer.set_size(0, appearance::BAR_H.ceil() as u32);
+    } else {
+        layer.set_anchor(Anchor::TOP);
+        layer.set_size(SURF_W, SURF_H);
+    }
+    layer.set_margin(preset.top_margin(), 0, 0, 0);
+    layer.set_exclusive_zone(preset.exclusive_zone());
 }
 
 /// One draw per compositor frame. Before the first callback is serviced (startup) requests draw
@@ -694,18 +729,206 @@ impl App {
             return;
         }
         gfx::set_gscale(s);
-        let pw = (SURF_W as f32 * s).ceil() as u32;
-        let ph = (SURF_H as f32 * s).ceil() as u32;
+        let pw = (self.surf_w * s).ceil() as u32;
+        let ph = (self.surf_h * s).ceil() as u32;
         if let Some(pm) = tiny_skia::Pixmap::new(pw, ph) {
             self.pixmap = pm;
         }
-        self.island.resize_mask(pw, ph);
+        if !self.cfg.appearance.is_bar() {
+            self.ensure_mask(pw, ph);
+        }
+        self.reset_pool();
+        // Panel surface (Top Bar) scales too when it is allocated.
+        if let Some(old) = self.panel_pixmap.as_ref() {
+            let _ = old;
+            let ppw = (self.panel_w * s).ceil() as u32;
+            let pph = (self.panel_h * s).ceil() as u32;
+            if let Some(pm) = tiny_skia::Pixmap::new(ppw, pph) {
+                self.panel_pixmap = Some(pm);
+            }
+            if self.cfg.appearance.is_bar() {
+                self.ensure_mask(ppw, pph);
+            }
+            self.reset_panel_pool();
+        }
         self.row_hist = [0; 3];
         self.prev_dmg = None;
         self.dirty = true;
         if self.configured {
             self.redraw();
         }
+    }
+
+    /// Keep `island.mask` sized to whichever pixmap is currently rendering through it (the main
+    /// pixmap in Classic/Notch, the panel pixmap in Top Bar mode).
+    fn ensure_mask(&mut self, w: u32, h: u32) {
+        if self.mask_size != (w, h) {
+            self.island.resize_mask(w, h);
+            self.mask_size = (w, h);
+        }
+    }
+
+    /// Rebuild the shm pool sized for exactly two current-size buffers. SCTK's SlotPool only
+    /// grows (doubling), so a surface that grew for a dropdown panel and then shrank back would
+    /// otherwise keep the old memfd resident; replacing the pool drops the old mapping and its
+    /// pages. Two aligned slots fit in `2 * one` bytes, so the pool never doubles again.
+    fn reset_pool(&mut self) {
+        let bytes = (self.pixmap.width() as usize)
+            .saturating_mul(self.pixmap.height() as usize)
+            .saturating_mul(4);
+        let one = (bytes + 63) & !63;
+        let need = one.saturating_mul(2).max(4096);
+        let new_pool = SlotPool::new(need, &self.shm);
+        if let Ok(pool) = new_pool {
+            self.pool = pool;
+        }
+    }
+
+    fn reset_panel_pool(&mut self) {
+        let Some(pm) = self.panel_pixmap.as_ref() else {
+            self.panel_pool = None;
+            return;
+        };
+        let bytes = (pm.width() as usize)
+            .saturating_mul(pm.height() as usize)
+            .saturating_mul(4);
+        let one = (bytes + 63) & !63;
+        let need = one.saturating_mul(2).max(4096);
+        let new_pool = SlotPool::new(need, &self.shm);
+        if let Ok(pool) = new_pool {
+            self.panel_pool = Some(pool);
+        }
+    }
+
+    fn ensure_panel_alloc(&mut self) {
+        let s = gfx::gscale();
+        let pw = ((self.panel_w * s).ceil() as u32).max(1);
+        let ph = ((self.panel_h * s).ceil() as u32).max(1);
+        let reuse = self
+            .panel_pixmap
+            .as_ref()
+            .is_some_and(|p| p.width() == pw && p.height() == ph)
+            && self.panel_pool.is_some();
+        if !reuse {
+            if let Some(pm) = tiny_skia::Pixmap::new(pw, ph) {
+                self.panel_pixmap = Some(pm);
+            }
+            self.reset_panel_pool();
+        }
+        if self.cfg.appearance.is_bar() {
+            self.ensure_mask(pw, ph);
+        }
+    }
+
+    /// Resize the bar surface's main layer (Classic / Notch / bar strip). The bar surface in Top
+    /// Bar mode stays at BAR_H and only changes when entering/leaving the preset.
+    fn set_surface_size(&mut self, w: f32, h: f32) {
+        if w <= 0.0 || h <= 0.0 {
+            return;
+        }
+        if (w - self.surf_w).abs() < 0.01 && (h - self.surf_h).abs() < 0.01 {
+            return;
+        }
+        let old_px = self.pixmap.width() as u64 * self.pixmap.height() as u64;
+        self.surf_w = w;
+        self.surf_h = h;
+        self.island.set_surf_size(w, h);
+        let s = gfx::gscale();
+        let pw = (w * s).ceil() as u32;
+        let ph = (h * s).ceil() as u32;
+        if let Some(pm) = tiny_skia::Pixmap::new(pw, ph) {
+            self.pixmap = pm;
+        }
+        if !self.cfg.appearance.is_bar() {
+            self.ensure_mask(pw, ph);
+        }
+        self.reset_pool();
+        if let Some(vp) = &self.viewport {
+            vp.set_destination(w.round() as i32, h.round() as i32);
+        }
+        self.row_hist = [0; 3];
+        self.prev_dmg = None;
+        self.dirty = true;
+        if (pw as u64 * ph as u64) < old_px {
+            crate::sys::malloc_trim();
+        }
+    }
+
+    fn set_panel_surface_size(&mut self, w: f32, h: f32) {
+        if w <= 0.0 || h <= 0.0 {
+            return;
+        }
+        if (w - self.panel_w).abs() < 0.01 && (h - self.panel_h).abs() < 0.01 {
+            return;
+        }
+        self.panel_w = w;
+        self.panel_h = h;
+        if let Some(vp) = &self.panel_viewport {
+            vp.set_destination(w.round() as i32, h.round() as i32);
+        }
+        if self.cfg.appearance.is_bar() || self.panel_pixmap.is_some() {
+            let old_px = self
+                .panel_pixmap
+                .as_ref()
+                .map(|p| p.width() as u64 * p.height() as u64)
+                .unwrap_or(0);
+            let s = gfx::gscale();
+            let pw = ((w * s).ceil() as u32).max(1);
+            let ph = ((h * s).ceil() as u32).max(1);
+            if let Some(pm) = tiny_skia::Pixmap::new(pw, ph) {
+                self.panel_pixmap = Some(pm);
+            }
+            if self.cfg.appearance.is_bar() {
+                self.ensure_mask(pw, ph);
+            }
+            self.reset_panel_pool();
+            if (pw as u64 * ph as u64) < old_px {
+                crate::sys::malloc_trim();
+            }
+        }
+        self.prev_dmg = None;
+        self.panel_blank = false;
+        self.dirty = true;
+    }
+
+    /// Leave Top Bar mode: make the panel surface fully transparent, shrink it back to its
+    /// hidden 1 px strip, and release its panel-sized pixmap/pool.
+    fn hide_panel_surface(&mut self) {
+        if self.panel_configured {
+            if let Some(ppm) = self.panel_pixmap.as_ref() {
+                let sw = ppm.width() as i32;
+                let sh = ppm.height() as i32;
+                if let Some(pool) = self.panel_pool.as_mut() {
+                    if let Ok((buffer, canvas)) = pool.create_buffer(
+                        sw,
+                        sh,
+                        sw * 4,
+                        smithay_client_toolkit::reexports::client::protocol::wl_shm::Format::Argb8888,
+                    ) {
+                        canvas.fill(0);
+                        let surf = self.panel_layer.wl_surface().clone();
+                        let _ = buffer.attach_to(&surf);
+                    }
+                }
+            }
+            if let Ok(region) = Region::new(&self.compositor) {
+                self.panel_layer
+                    .wl_surface()
+                    .set_input_region(Some(region.wl_region()));
+            }
+            self.panel_layer.commit();
+        }
+        if self.panel_h > 1.5 {
+            self.panel_layer.set_size(0, 1);
+            self.panel_layer.commit();
+            self.panel_configured = false;
+        }
+        self.panel_blank = false;
+        self.panel_pixmap = None;
+        self.panel_pool = None;
+        self.island.tray_popup_bottom = 0.0;
+        self.island.tray_menu_rect = None;
+        crate::sys::malloc_trim();
     }
 
     /// Keys that may auto-repeat: arrows, Backspace/Delete and text. Never Enter/Esc/Tab.
@@ -770,37 +993,60 @@ impl App {
                 self.stop_repeat();
             }
             self.kb_exclusive = want;
-            self.layer.set_keyboard_interactivity(if want {
+            let mode = if want {
                 KeyboardInteractivity::Exclusive
             } else {
                 KeyboardInteractivity::None
-            });
-            self.layer.commit();
+            };
+            if self.cfg.appearance.is_bar() {
+                // Keyboard focus belongs to the dropdown surface in Top Bar mode.
+                self.panel_layer.set_keyboard_interactivity(mode);
+                self.panel_layer.commit();
+            } else {
+                self.layer.set_keyboard_interactivity(mode);
+                self.layer.commit();
+            }
         }
     }
 
     fn apply_config(&mut self) {
         let c = config::get();
         let appearance_changed = self.cfg.appearance != c.appearance;
+        let was_bar = self.cfg.appearance.is_bar();
         let saver_changed = self.cfg.power_saver != c.power_saver;
         let bubble_before = self.cfg.update_bubble;
         self.cfg = c.clone();
         if appearance_changed {
+            let now_bar = c.appearance.is_bar();
             // the cached destination carries the previous preset's dimensions/radius
             self.island.invalidate_target();
-            if self.configured {
-                // The Notch attaches flush to the top edge; Classic keeps its 5 px float gap.
-                let top = if c.appearance.top_attached() { 0 } else { 5 };
-                self.layer.set_margin(top, 0, 0, 0);
-                // The Notch reserves exactly the resting notch, so a resting island never
-                // overlays windows; expanded panels are overlays, like Classic's.
-                let exclusive_zone = if c.appearance.top_attached() {
-                    appearance::NOTCH_ZONE.ceil() as i32
+            self.prev_dmg = None;
+            if was_bar != now_bar {
+                if was_bar {
+                    self.hide_panel_surface();
                 } else {
-                    40
-                };
-                self.layer.set_exclusive_zone(exclusive_zone);
+                    self.ensure_panel_alloc();
+                }
+                // Re-home exclusive keyboard focus (bar surface vs panel surface).
+                self.kb_exclusive = false;
+                self.panel_layer.set_keyboard_interactivity(KeyboardInteractivity::None);
+                self.panel_layer.commit();
+                self.layer.set_keyboard_interactivity(KeyboardInteractivity::None);
                 self.layer.commit();
+                self.apply_kb_focus();
+            }
+            if self.configured {
+                // Layer geometry: fixed centred buffer for Classic/Notch; fixed BAR_H full-width
+                // strip for the Top Bar. Only entering/leaving the Top Bar changes the surface
+                // size, so only then wait for the compositor's configure before drawing.
+                configure_layer(&self.layer, c.appearance);
+                self.layer.commit();
+                if was_bar != now_bar {
+                    self.configured = false;
+                    self.frame_pending = false;
+                } else {
+                    self.redraw();
+                }
             }
         }
         timeinfo::set_24h(c.clock_24h);
@@ -946,7 +1192,14 @@ impl App {
         }
         if !matches!(
             self.island.state,
-            St::Idle | St::Omni | St::MusicCompact | St::Visualizer | St::Osd | St::WorkspaceOsd
+            St::Idle
+                | St::Omni
+                | St::MusicCompact
+                | St::Visualizer
+                | St::Lyrics
+                | St::TimerCompact
+                | St::Osd
+                | St::WorkspaceOsd
         ) {
             return;
         }
@@ -1910,6 +2163,22 @@ impl App {
         self.agent_changed(fresh);
     }
 
+    /// Whether the track currently shown is in the local favorites list.
+    fn track_liked(&self) -> bool {
+        self.music
+            .as_ref()
+            .is_some_and(|m| self.favorites.is_liked(&m.title, &m.artist))
+    }
+
+    /// Toggle the current track's favorite state; None when nothing is playing.
+    fn toggle_like(&mut self) -> Option<bool> {
+        let m = self.music.as_ref()?;
+        let (title, artist) = (m.title.clone(), m.artist.clone());
+        let liked = self.favorites.toggle(&title, &artist);
+        self.redraw();
+        Some(liked)
+    }
+
     /// Compact states whose media pill opens the player on hover.
     fn can_hover_expand(&self) -> bool {
         matches!(self.island.state, St::MusicCompact | St::Lyrics)
@@ -1947,7 +2216,23 @@ impl App {
         } else if self.island.state == St::Settings {
             under.filter(|a| !matches!(a, Act::Noop))
         } else {
-            None
+            // Top Bar modules stay hoverable in every state (the resting states live in the bar).
+            under.filter(|a| {
+                matches!(
+                    a,
+                    Act::BarWorkspace(_)
+                        | Act::BarMedia
+                        | Act::BarLyrics
+                        | Act::BarCalendar
+                        | Act::BarNotif
+                        | Act::BarSettings
+                        | Act::BarVolume
+                        | Act::BarBattery
+                        | Act::BarUpdates
+                        | Act::AgentBubble
+                        | Act::TimerExpand
+                )
+            })
         };
         let changed = act != self.hover_act || tray_h != self.tray_hover;
         self.hover_act = act;
@@ -2521,11 +2806,19 @@ impl App {
     }
 
     fn vis_active(&self) -> bool {
-        self.music.as_ref().map(|m| m.playing).unwrap_or(false)
-            && matches!(
-                self.island.state,
-                St::Omni | St::OmniExpanded | St::MusicExpanded | St::Lyrics | St::Visualizer
-            )
+        let playing = self.music.as_ref().map(|m| m.playing).unwrap_or(false);
+        if !playing {
+            return false;
+        }
+        // In Top Bar mode the media pill's visualizer is always on screen, so it needs the same
+        // ~60 fps redraw cadence while a track plays even when no island panel is open.
+        if self.cfg.appearance.is_bar() {
+            return true;
+        }
+        matches!(
+            self.island.state,
+            St::Omni | St::OmniExpanded | St::MusicExpanded | St::Lyrics | St::Visualizer
+        )
     }
 
     fn on_timer(&mut self, ev: TimerEv) {
@@ -2859,14 +3152,15 @@ impl App {
                 }
                 let shows_progress =
                     matches!(self.island.state, St::OmniExpanded | St::MusicExpanded);
-                let uses_music = matches!(
-                    self.island.state,
-                    St::Omni
-                        | St::OmniExpanded
-                        | St::MusicCompact
-                        | St::MusicExpanded
-                        | St::Visualizer
-                );
+                let uses_music = self.cfg.appearance.is_bar()
+                    || matches!(
+                        self.island.state,
+                        St::Omni
+                            | St::OmniExpanded
+                            | St::MusicCompact
+                            | St::MusicExpanded
+                            | St::Visualizer
+                    );
                 if uses_music && (!only_pos || shows_progress) {
                     self.redraw();
                 }
@@ -3111,6 +3405,14 @@ impl App {
     }
 
     fn toggle_calendar(&mut self) {
+        if self.cfg.appearance.is_bar() {
+            if self.island.state == St::OmniCalendar {
+                self.go_resting();
+            } else {
+                self.go(St::OmniCalendar);
+            }
+            return;
+        }
         match self.island.state {
             St::OmniCalendar => self.go(St::Omni),
             St::Omni | St::OmniExpanded => self.go(St::OmniCalendar),
@@ -3129,34 +3431,35 @@ impl App {
     }
 
     /// Rows (logical px) that everything drawn this frame can reach from the island's top edge:
-    /// the island itself, and the tray tooltip / menu, which hang below it.
+    /// the island itself, and the tray tooltip / menu, which hang below it. (Classic / Notch.)
     fn full_frame_rows(&self) -> u32 {
         let preset = self.cfg.appearance;
-        let (_, _, _, h) = appearance::to_screen_rect(preset, self.island.rect(), SURF_W as f32);
+        let (_, _, _, h) =
+            appearance::to_screen_rect(preset, self.island.rect(), self.surf_w);
         let (_, _, _, tray_bottom) =
-            appearance::to_screen_rect(preset, self.island.tray_bottom_rect(), SURF_W as f32);
+            appearance::to_screen_rect(preset, self.island.tray_bottom_rect(), self.surf_w);
         let bubble_bottom = self
             .island
             .update_bubble
             .map(|r| {
-                let (_, _, _, bh) = appearance::to_screen_rect(preset, r, SURF_W as f32);
+                let (_, _, _, bh) = appearance::to_screen_rect(preset, r, self.surf_w);
                 bh
             })
             .unwrap_or(0.0);
         ((h.ceil() as u32) + 3)
             .max(tray_bottom.ceil() as u32 + 3)
             .max(bubble_bottom.ceil() as u32 + 3)
-            .min(SURF_H)
+            .min(self.surf_h.ceil() as u32)
     }
 
     /// Horizontal extent (logical px) of everything drawn this frame.
     fn damage_x(&self) -> (f32, f32) {
         if self.island.tray_menu_visible() {
-            return (0.0, SURF_W as f32);
+            return (0.0, self.surf_w);
         }
         let preset = self.cfg.appearance;
         let sc = appearance::scale(preset);
-        let sw = SURF_W as f32;
+        let sw = self.surf_w;
         let (rx, _, rw, rh) = self.island.rect();
         // a Curved Notch flares outside its rect at the top edge, so the damage band must cover it
         let flare = appearance::flare(preset, rw, rh) * sc;
@@ -3193,6 +3496,10 @@ impl App {
             None => 1.0 / 60.0,
         };
         self.last_frame = Some(t);
+        if self.cfg.appearance.is_bar() {
+            self.draw_inner_bar(t, dt);
+            return;
+        }
 
         let pos_s = self.est_pos_us() as f64 / 1e6;
         // cava is a continuous audio capture + FFT: run it only while the pill is on screen.
@@ -3213,6 +3520,7 @@ impl App {
                 notifs: &self.store.list,
                 latest: self.store.latest.as_ref(),
                 music: self.music.as_ref(),
+                liked: self.track_liked(),
                 art: self.art.as_ref(),
                 pos_s,
                 seek_preview: self.seek_drag.map(|d| d.2),
@@ -3271,7 +3579,7 @@ impl App {
         }
 
         // input region follows the island rect; everything else click-through
-        let sw = SURF_W as f32;
+        let sw = self.surf_w;
         let preset = self.cfg.appearance;
         let rect = self.island.rect();
         // the Curved Notch shoulders are part of the panel, so they take clicks too
@@ -3324,7 +3632,12 @@ impl App {
             }
             if self.island.tray_menu_visible() {
                 // an open menu catches clicks everywhere (click outside closes it)
-                region.add(0, 0, SURF_W as i32, SURF_H as i32);
+                region.add(
+                    0,
+                    0,
+                    self.surf_w.ceil() as i32,
+                    self.surf_h.ceil() as i32,
+                );
             }
             self.layer
                 .wl_surface()
@@ -3353,13 +3666,13 @@ impl App {
         // Vertical damage covers the last frames' rows, so a narrow band is only kept while the
         // bands of this and the previous frame overlap; otherwise the rows outside them would
         // never be cleared (the band above a popup that closed stays on screen).
+        let gs = gfx::gscale();
         let cur = self.damage_x();
         let (dx0, dx1) = match self.prev_dmg {
             Some((p0, p1)) if p0 < cur.1 && cur.0 < p1 => (cur.0.min(p0), cur.1.max(p1)),
-            _ => (0.0, SURF_W as f32),
+            _ => (0.0, self.surf_w),
         };
         self.prev_dmg = Some(cur);
-        let gs = gfx::gscale();
         let px0 = ((dx0 * gs).floor() as i32).clamp(0, sw);
         let px1 = ((dx1 * gs).ceil() as i32).clamp(px0, sw);
         surf.damage_buffer(px0, 0, (px1 - px0).max(1), rows as i32);
@@ -3382,6 +3695,276 @@ impl App {
     }
 
 
+
+    /// Top Bar frame: renders the fixed bar strip on `self.layer` and (when needed) the
+    /// dropdown/popup panel on `self.panel_layer`. The bar surface never resizes after its initial
+    /// configure, so opening/closing panels cannot trigger a compositor layer-resize animation or
+    /// flex the top bar.
+    fn draw_inner_bar(&mut self, _t: Instant, dt: f32) {
+        let pos_s = self.est_pos_us() as f64 / 1e6;
+        self.sync_vis();
+        if self.island.state == St::AppLauncher {
+            self.launcher.ensure_icons();
+        }
+        let mut panel_commit = false;
+        let mut shrink_after = false;
+        {
+            let cx = Ctx {
+                fonts: &self.fonts,
+                theme: &self.theme,
+                cfg: &self.cfg,
+                ws_ids: &self.hypr.ids,
+                ws_active: self.hypr.active,
+                ws_name: &self.hypr.active_name,
+                now: self.now,
+                batt: self.batt.as_ref(),
+                notifs: &self.store.list,
+                latest: self.store.latest.as_ref(),
+                music: self.music.as_ref(),
+                liked: self.track_liked(),
+                art: self.art.as_ref(),
+                pos_s,
+                seek_preview: self.seek_drag.map(|d| d.2),
+                vis_phase: self.start.elapsed().as_secs_f32() * 4.0,
+                osd_kind: self.osd_kind,
+                osd_value: self.osd_value,
+                muted: self.muted,
+                power_idx: self.power_idx,
+                power_armed: self.power_armed,
+                launcher: &self.launcher,
+                wall: &self.wall,
+                gif: &self.gif,
+                cal: &self.cal,
+                lyrics: &self.lyrics,
+                vis: &self.vis,
+                tray: &self.tray,
+                tray_hover: self.tray_hover,
+                agent: &self.agent,
+                agent_input: &self.agent_input,
+                agent_caret: self.agent_caret_on,
+                hover: self.hover_act,
+                timer: &self.timer,
+                timer_rem: self.timer.remaining_now(),
+                dash: &self.dash,
+                bright: self.bright,
+                vol: self.vol,
+            };
+            if self.island.settled() {
+                gfx::set_snap(true);
+            }
+            self.island.retarget(&cx);
+            self.island.step(dt);
+            gfx::set_snap(
+                !(self.island.morphing()
+                    || (self.island.state == St::Wallpaper && self.wall.animating())
+                    || (self.island.state == St::GifPicker && self.gif.animating())),
+            );
+
+            // Panel surface height: hidden 1 px at idle, grows for a dropdown / tray menu and
+            // shrinks back only after a completely transparent frame has been committed.
+            if self.panel_configured {
+                let panel_vis = self.island.bar_panel_visible();
+                let popup_vis = self.island.tray_popup_visible();
+                let mut need = 1.0f32;
+                if panel_vis || popup_vis {
+                    if panel_vis {
+                        need = need.max(self.island.bar_panel_target_bottom() + 2.0);
+                    }
+                    if popup_vis {
+                        need = need.max(self.island.tray_popup_bottom + 2.0);
+                    }
+                    // grow-only while something below the bar is visible
+                    need = need.max(self.panel_h);
+                }
+                let want = need.ceil().max(1.0);
+                if (want - self.panel_h).abs() > 0.5 {
+                    let shrinking = want < self.panel_h;
+                    if !shrinking || (self.panel_blank && !panel_vis && !popup_vis) {
+                        self.panel_layer.set_size(0, want as u32);
+                        self.panel_layer.commit();
+                        self.panel_configured = false;
+                        self.panel_blank = false;
+                    }
+                }
+            }
+
+            // Bar strip (fixed 36 px tall surface).
+            self.pixmap.data_mut().fill(0);
+            let bar_hits = self.island.render_bar_strip(&mut self.pixmap, &cx);
+
+            // Dropdown panel + tray popups on the panel surface.
+            let mut panel_hits = Vec::new();
+            if self.panel_configured {
+                let active_content = self.island.bar_panel_visible()
+                    || self.island.tray_popup_visible()
+                    || self.island.tray_popup_bottom > 0.0
+                    || !self.panel_blank;
+                if active_content {
+                    if let Some(ppm) = self.panel_pixmap.as_ref() {
+                        let (ppw, pph) = (ppm.width(), ppm.height());
+                        if self.mask_size != (ppw, pph) {
+                            self.island.resize_mask(ppw, pph);
+                            self.mask_size = (ppw, pph);
+                        }
+                    }
+                    let mut became_blank = false;
+                    if let Some(ppm) = self.panel_pixmap.as_mut() {
+                        ppm.data_mut().fill(0);
+                        let mut ph = self.island.render_bar_panel(
+                            ppm,
+                            &cx,
+                            self.panel_w,
+                            self.panel_h,
+                        );
+                        let off = appearance::BAR_H;
+                        for h in &mut ph {
+                            h.y += off;
+                        }
+                        panel_hits = ph;
+                        panel_commit = true;
+                        if let Some(r) = self.island.agent_input_rect.as_mut() {
+                            r.1 += off;
+                        }
+                        if let Some(r) = self.island.agent_transcript_rect.as_mut() {
+                            r.1 += off;
+                        }
+                        if let Some(r) = self.island.left_rect.as_mut() {
+                            r.1 += off;
+                        }
+                        if let Some(r) = self.island.note_view.as_mut() {
+                            r.1 += off;
+                        }
+                        became_blank = !self.island.bar_panel_visible()
+                            && self.island.tray_popup_bottom <= 0.0;
+                        self.panel_blank = became_blank;
+                    }
+                    if became_blank && self.panel_h > 1.0 {
+                        shrink_after = true;
+                    }
+                }
+            }
+            panel_hits.extend(bar_hits);
+            self.hits = panel_hits;
+        }
+        self.update_cursor(false);
+        if !self.island.animating() {
+            self.last_frame = None;
+        }
+
+        // Input regions: full bar strip captures clicks on the bar; the panel surface only
+        // captures its visible panel card and tray menu.
+        if let Ok(region) = Region::new(&self.compositor) {
+            region.add(
+                0,
+                0,
+                self.surf_w.ceil() as i32,
+                appearance::BAR_H.ceil() as i32,
+            );
+            self.layer
+                .wl_surface()
+                .set_input_region(Some(region.wl_region()));
+        }
+        if let Ok(region) = Region::new(&self.compositor) {
+            if self.island.bar_panel_visible() {
+                let (x, y, w, h) = self.island.bar_panel_rect_for(self.panel_w);
+                region.add(
+                    x.floor() as i32,
+                    y.floor() as i32,
+                    w.ceil() as i32 + 1,
+                    h.ceil() as i32 + 1,
+                );
+            }
+            if let Some((x, y, w, h)) = self.island.tray_menu_rect {
+                region.add(
+                    x.floor() as i32,
+                    y.floor() as i32,
+                    w.ceil() as i32 + 1,
+                    h.ceil() as i32 + 1,
+                );
+            }
+            self.panel_layer
+                .wl_surface()
+                .set_input_region(Some(region.wl_region()));
+        }
+
+        // Commit the bar strip.
+        let (bw, bh) = (self.pixmap.width() as i32, self.pixmap.height() as i32);
+        if let Ok((buffer, canvas)) = self
+            .pool
+            .create_buffer(bw, bh, bw * 4, wl_shm::Format::Argb8888)
+        {
+            let n = (bw as usize) * (bh as usize) * 4;
+            let (dst, src) = (&mut canvas[..n], &self.pixmap.data()[..n]);
+            copy_swizzled(dst, src);
+            let surf = self.layer.wl_surface().clone();
+            surf.damage_buffer(0, 0, bw, bh);
+            if !self.frame_pending {
+                self.request_frame();
+            }
+            let _ = buffer.attach_to(&surf);
+            self.layer.commit();
+        }
+
+        // Commit the panel surface when it was rendered (or cleared to transparent).
+        if panel_commit {
+            let pw = self.panel_pixmap.as_ref().map(|p| p.width() as i32).unwrap_or(0);
+            let ph = self.panel_pixmap.as_ref().map(|p| p.height() as i32).unwrap_or(0);
+            if pw > 0 && ph > 0 {
+                if let (Some(pool), Some(ppm)) =
+                    (self.panel_pool.as_mut(), self.panel_pixmap.as_ref())
+                {
+                    if let Ok((buffer, canvas)) =
+                        pool.create_buffer(pw, ph, pw * 4, wl_shm::Format::Argb8888)
+                    {
+                        let n = (pw as usize) * (ph as usize) * 4;
+                        let (dst, src) = (&mut canvas[..n], &ppm.data()[..n]);
+                        copy_swizzled(dst, src);
+                        let surf = self.panel_layer.wl_surface().clone();
+                        let gs = gfx::gscale();
+                        let sw_log = self.panel_w;
+                        let (mut x0, mut x1) = if self.island.bar_panel_visible() {
+                            let (rx, _, rw, _) = self.island.bar_panel_rect_for(self.panel_w);
+                            (rx, rx + rw)
+                        } else {
+                            (sw_log / 2.0, sw_log / 2.0)
+                        };
+                        if let Some(r) = self.island.tray_bar {
+                            x0 = x0.min(r.0 - 120.0);
+                            x1 = x1.max(r.0 + r.2 + 120.0);
+                        }
+                        if let Some((mx, _, mw, _)) = self.island.tray_menu_rect {
+                            x0 = x0.min(mx);
+                            x1 = x1.max(mx + mw);
+                        }
+                        let cur = ((x0 - 6.0).max(0.0), (x1 + 6.0).min(sw_log));
+                        let (dx0, dx1) = match self.prev_dmg {
+                            Some((p0, p1)) if p0 < cur.1 && cur.0 < p1 => {
+                                (cur.0.min(p0), cur.1.max(p1))
+                            }
+                            _ => (0.0, sw_log),
+                        };
+                        self.prev_dmg = Some(cur);
+                        let px0 = ((dx0 * gs).floor() as i32).clamp(0, pw);
+                        let px1 = ((dx1 * gs).ceil() as i32).clamp(px0, pw);
+                        surf.damage_buffer(px0, 0, (px1 - px0).max(1), ph);
+                        let _ = buffer.attach_to(&surf);
+                        self.panel_layer.commit();
+                    }
+                }
+            }
+        }
+        self.dirty = false;
+
+        self.ensure_dash_anim();
+        self.ensure_agent_anim();
+        if self.vis_active() && !self.vis_scheduled {
+            self.vis_scheduled = true;
+            self.schedule(16, TimerEv::Vis);
+        }
+        if shrink_after {
+            self.redraw();
+        }
+    }
 
     fn clear_settings_page(&mut self) {
         self.dash.set_page = None;
@@ -3938,6 +4521,64 @@ impl App {
             self.apply_kb_focus();
         }
         match act {
+            Some(Act::BarWorkspace(id)) => {
+                crate::hypr::switch_workspace(id);
+            }
+            Some(Act::BarMedia) | Some(Act::BarLyrics) => {
+                if self.music.is_some() {
+                    if self.island.state == St::MusicExpanded {
+                        self.go_resting();
+                    } else {
+                        self.go(St::MusicExpanded);
+                    }
+                }
+            }
+            Some(Act::BarCalendar) => {
+                if self.island.state == St::OmniCalendar {
+                    self.go_resting();
+                } else {
+                    self.go(St::OmniCalendar);
+                }
+            }
+            Some(Act::BarNotif) => {
+                if self.island.state == St::Notifications {
+                    self.go_resting();
+                } else {
+                    self.go(St::Notifications);
+                }
+            }
+            Some(Act::BarSettings) => {
+                if self.island.state == St::Settings {
+                    self.go_resting();
+                } else {
+                    self.go(St::Settings);
+                }
+            }
+            Some(Act::BarVolume) => {
+                self.island.set_bar_dashboard_anchor(false);
+                if self.island.state == St::Dashboard {
+                    self.go_resting();
+                } else {
+                    self.go(St::Dashboard);
+                }
+            }
+            Some(Act::BarBattery) => {
+                self.island.set_bar_dashboard_anchor(true);
+                if self.island.state == St::Dashboard {
+                    self.go_resting();
+                } else {
+                    self.go(St::Dashboard);
+                }
+            }
+            Some(Act::BarUpdates) => {
+                if self.dash.update_count > 0 || self.dash.update_running {
+                    if self.island.state == St::Updates {
+                        self.go_resting();
+                    } else {
+                        self.go(St::Updates);
+                    }
+                }
+            }
             Some(Act::ToggleCalendar) => self.toggle_calendar(),
             Some(Act::CalPrev) => self.cal_shift_month(-1),
             Some(Act::CalNext) => self.cal_shift_month(1),
@@ -4062,6 +4703,9 @@ impl App {
                 St::MusicExpanded => self.go_resting(),
                 _ => {}
             },
+            Some(Act::Like) => {
+                self.toggle_like();
+            }
             Some(Act::PlayPause) => {
                 let _ = self.cmd_tx.send(Cmd::PlayPause);
             }
@@ -4824,7 +5468,11 @@ impl App {
     }
 
     fn on_workspace_changed(&mut self) {
-        if matches!(self.island.state, St::Idle | St::Omni | St::WorkspaceOsd) {
+        // The Top Bar shows workspaces as always-visible pills, so switching workspace updates
+        // the active pill in place instead of popping a redundant OSD dropdown under the bar.
+        if !self.cfg.appearance.is_bar()
+            && matches!(self.island.state, St::Idle | St::Omni | St::WorkspaceOsd)
+        {
             let now = self.now;
             self.island.set_state(St::WorkspaceOsd, &now);
             self.set_deadline(500, St::WorkspaceOsd);
@@ -4943,6 +5591,20 @@ impl App {
                 if self.music.is_some() {
                     self.go_resting();
                 }
+            }
+            "toggleLike" => {
+                return match self.toggle_like() {
+                    Some(true) => "liked".into(),
+                    Some(false) => "unliked".into(),
+                    None => "no-track".into(),
+                };
+            }
+            "isLiked" => {
+                return match self.music.as_ref() {
+                    Some(_) if self.track_liked() => "liked".into(),
+                    Some(_) => "unliked".into(),
+                    None => "no-track".into(),
+                };
             }
             "openVisualizer" => {
                 if self.music.is_some() && config::get().islands.visualizer {
@@ -5224,11 +5886,29 @@ impl LayerShellHandler for App {
         &mut self,
         _: &Connection,
         _: &QueueHandle<Self>,
-        _: &LayerSurface,
-        _: LayerSurfaceConfigure,
+        layer: &LayerSurface,
+        cfg: LayerSurfaceConfigure,
         _: u32,
     ) {
+        let (w, h) = cfg.new_size;
+        if layer == &self.panel_layer {
+            self.panel_configured = true;
+            if w > 0 && h > 0 {
+                self.set_panel_surface_size(w as f32, h as f32);
+            }
+            if self.cfg.appearance.is_bar() {
+                self.ensure_panel_alloc();
+            }
+            self.dirty = true;
+            if self.configured {
+                self.redraw();
+            }
+            return;
+        }
         self.configured = true;
+        if w > 0 && h > 0 {
+            self.set_surface_size(w as f32, h as f32);
+        }
         self.dirty = true;
         self.draw();
     }
@@ -5296,11 +5976,20 @@ impl PointerHandler for App {
         events: &[PointerEvent],
     ) {
         for ev in events {
+            // The Top Bar panel surface starts at screen y = BAR_H; its pointer events are local
+            // to that surface, while hits are kept in screen coordinates.
+            let panel_event = self.cfg.appearance.is_bar()
+                && ev.surface.id() == self.panel_layer.wl_surface().id();
+            let py = if panel_event {
+                ev.position.1 + appearance::BAR_H as f64
+            } else {
+                ev.position.1
+            };
             let pos = appearance::to_logical_point(
                 self.cfg.appearance,
                 ev.position.0,
-                ev.position.1,
-                SURF_W as f32,
+                py,
+                self.surf_w,
             );
             match ev.kind {
                 PointerEventKind::Enter { .. } | PointerEventKind::Motion { .. } => {
@@ -5383,6 +6072,7 @@ impl PointerHandler for App {
                             Some(Act::Prev) => Some(0u8),
                             Some(Act::PlayPause) => Some(1),
                             Some(Act::Next) => Some(2),
+                            Some(Act::Like) => Some(3),
                             _ => None,
                         };
                         if idx.is_some() {
@@ -5844,20 +6534,37 @@ fn main() {
         .map(|m| m.get_fractional_scale(&surface, &qh, ()));
     let layer =
         layer_shell.create_layer_surface(&qh, surface, Layer::Top, Some("custom-island"), None);
-    layer.set_anchor(Anchor::TOP);
-    layer.set_size(SURF_W, SURF_H);
-    // The Notch is flush with the top edge; Classic keeps the original 5 px float gap.
-    layer.set_margin(if cfg.appearance.top_attached() { 0 } else { 5 }, 0, 0, 0);
-    // Reserve vertical space for the resting notch so windows are not drawn under it. It equals
-    // Classic's 40 px pill, so a resting island never overlays window content in either preset.
-    let exclusive_zone = if cfg.appearance.top_attached() {
-        appearance::NOTCH_ZONE.ceil() as i32
-    } else {
-        40
-    };
-    layer.set_exclusive_zone(exclusive_zone);
+    configure_layer(&layer, cfg.appearance);
     layer.set_keyboard_interactivity(KeyboardInteractivity::None);
     layer.commit();
+
+    // Second layer surface for the Top Bar's dropdown panel + tray popups. It sits below the
+    // fixed bar strip and stays mapped as a 1 px transparent strip at idle; rendering it on its
+    // own surface means opening a panel never resizes (and therefore never flexes) the bar.
+    let panel_surface = compositor.create_surface(&qh);
+    let panel_viewport = viewporter
+        .as_ref()
+        .map(|v| v.get_viewport(&panel_surface, &qh, ()));
+    if let Some(vp) = &panel_viewport {
+        vp.set_destination(SURF_W as i32, 1);
+    }
+    let panel_frac = frac_mgr
+        .as_ref()
+        .map(|m| m.get_fractional_scale(&panel_surface, &qh, ()));
+    let panel_layer =
+        layer_shell.create_layer_surface(&qh, panel_surface, Layer::Top, Some("custom-island"), None);
+    panel_layer.set_anchor(Anchor::TOP | Anchor::LEFT | Anchor::RIGHT);
+    panel_layer.set_size(0, 1);
+    panel_layer.set_margin(appearance::BAR_H.ceil() as i32, 0, 0, 0);
+    // Ignore the bar's exclusive zone: the panel is positioned purely by its top margin.
+    panel_layer.set_exclusive_zone(-1);
+    panel_layer.set_keyboard_interactivity(KeyboardInteractivity::None);
+    if let Ok(region) = Region::new(&compositor) {
+        panel_layer
+            .wl_surface()
+            .set_input_region(Some(region.wl_region()));
+    }
+    panel_layer.commit();
 
     let pool = SlotPool::new((SURF_W * SURF_H * 4 * 2) as usize, &shm).expect("shm pool");
 
@@ -5900,6 +6607,8 @@ fn main() {
     let mut app = App {
         prof: Prof::new(),
         prev_dmg: None,
+        surf_w: SURF_W as f32,
+        surf_h: SURF_H as f32,
         gif: GifPicker::new(),
         gif_tx: gtx,
         tray: TrayModel::new(),
@@ -5951,6 +6660,16 @@ fn main() {
         tgen: 0,
         viewport,
         _frac: frac,
+        panel_layer,
+        panel_viewport,
+        _panel_frac: panel_frac,
+        panel_configured: false,
+        panel_w: SURF_W as f32,
+        panel_h: 1.0,
+        panel_pixmap: None,
+        panel_pool: None,
+        panel_blank: false,
+        mask_size: (SURF_W, SURF_H),
         registry_state: RegistryState::new(&globals),
         seat_state: SeatState::new(&globals, &qh),
         output_state: OutputState::new(&globals, &qh),
@@ -6000,6 +6719,7 @@ fn main() {
         seek_gen: 0,
         art: None,
         art_url: String::new(),
+        favorites: Favorites::load(),
         cmd_tx,
         art_tx: mtx.clone(),
         start: Instant::now(),

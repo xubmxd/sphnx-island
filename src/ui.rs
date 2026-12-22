@@ -38,6 +38,12 @@ pub const CLOCK: TextStyle = st(BODY + 1.0, Weight::Bold, -0.25);
 // appearance projection, so text cannot end up out of proportion with the components beside it.
 /// OSD percentage (Hero role).
 pub const OSD_VALUE: TextStyle = st(20.0, Weight::Bold, -0.35);
+/// Top bar module labels (workspaces, volume, battery, tray text).
+pub const BAR_LABEL: TextStyle = st(13.0, Weight::Medium, 0.0);
+/// Top bar media title.
+pub const BAR_MEDIA: TextStyle = st(13.0, Weight::Semi, -0.1);
+/// Top bar clock: slightly smaller than the pill clock so date + time fit comfortably.
+pub const BAR_CLOCK: TextStyle = st(15.0, Weight::Bold, -0.2);
 
 pub fn width(f: &Fonts, s: &TextStyle, text: &str) -> f32 {
     set_tracking(s.tracking);

@@ -25,6 +25,9 @@ pub enum Appearance {
     /// concave shoulders, with straight sides below and pronounced rounded bottom corners.
     #[serde(rename = "curved-notch")]
     CurvedNotch,
+    /// Waybar-inspired persistent full-width top bar with workspace / media / clock / system
+    /// modules; panels open as dropdown cards below the bar instead of morphing a centred pill.
+    Bar,
 }
 
 impl Default for Appearance {
@@ -34,10 +37,11 @@ impl Default for Appearance {
 }
 
 impl Appearance {
-    pub const ALL: [Appearance; 3] = [
+    pub const ALL: [Appearance; 4] = [
         Appearance::Classic,
         Appearance::Notch,
         Appearance::CurvedNotch,
+        Appearance::Bar,
     ];
 
     pub fn label(self) -> &'static str {
@@ -45,6 +49,7 @@ impl Appearance {
             Appearance::Classic => "Classic",
             Appearance::Notch => "Notch",
             Appearance::CurvedNotch => "Curved Notch",
+            Appearance::Bar => "Top Bar",
         }
     }
 
@@ -56,14 +61,41 @@ impl Appearance {
         Self::ALL[(self.index() + 1) % Self::ALL.len()]
     }
 
-    /// The notch presets attach to the very top edge with zero layer margin.
+    /// The notch presets and the top bar attach to the very top edge with zero layer margin.
     pub fn top_attached(self) -> bool {
-        self.is_notch()
+        self.is_notch() || self.is_bar()
     }
 
     /// Both notch presets share the attached black panel presentation.
     pub fn is_notch(self) -> bool {
         matches!(self, Appearance::Notch | Appearance::CurvedNotch)
+    }
+
+    /// The Waybar-inspired persistent full-width top bar layout.
+    pub fn is_bar(self) -> bool {
+        matches!(self, Appearance::Bar)
+    }
+
+    /// Space the layer reserves at the top of the screen (logical px): the resting notch / pill
+    /// height, or the top bar height. Expanded panels are overlays in every preset.
+    pub fn exclusive_zone(self) -> i32 {
+        if self.is_bar() {
+            BAR_H.ceil() as i32
+        } else if self.is_notch() {
+            NOTCH_ZONE.ceil() as i32
+        } else {
+            40
+        }
+    }
+
+    /// Top layer margin: the notch and the top bar sit flush on the screen edge, Classic floats
+    /// 5 px below it.
+    pub fn top_margin(self) -> i32 {
+        if self.top_attached() {
+            0
+        } else {
+            5
+        }
     }
 }
 
@@ -98,6 +130,12 @@ pub const CURVED_NOTCH_EXPANDED_RADIUS: f32 = 48.0;
 /// of meeting it square, which is what makes the preset read as a curved notch.
 pub const CURVED_NOTCH_FLARE_X: f32 = 26.0;
 pub const CURVED_NOTCH_FLARE_Y: f32 = 46.0;
+/// Persistent top bar height (logical px), also the layer's exclusive zone in `Appearance::Bar`.
+pub const BAR_H: f32 = 36.0;
+/// Gap between the top bar's bottom edge and an open dropdown panel.
+pub const BAR_GAP: f32 = 6.0;
+/// Corner radius of a dropdown panel in the top bar layout.
+pub const BAR_PANEL_RADIUS: f32 = 16.0;
 /// Opaque near-black panel colour. Classic and both Notch presets share this exact black so the
 /// island does not visibly change shade when switching appearance presets.
 pub const NOTCH_BG: [u8; 3] = [6, 6, 8];
@@ -110,7 +148,7 @@ pub const EDGE_INSET: f32 = 6.0;
 /// Logical -> screen projection about the top centre of the surface. Classic is the identity.
 pub fn scale(preset: Appearance) -> f32 {
     match preset {
-        Appearance::Classic => 1.0,
+        Appearance::Classic | Appearance::Bar => 1.0,
         Appearance::Notch | Appearance::CurvedNotch => NOTCH_SCALE,
     }
 }
@@ -151,7 +189,7 @@ pub fn to_logical_point(preset: Appearance, x: f64, y: f64, surf_w: f32) -> (f64
 /// width against the final one, e.g. the lyrics line elision).
 pub fn content_width(preset: Appearance, panel_w: f32) -> f32 {
     match preset {
-        Appearance::Classic => panel_w,
+        Appearance::Classic | Appearance::Bar => panel_w,
         Appearance::Notch | Appearance::CurvedNotch => (panel_w - 2.0 * PAD_X).max(0.0),
     }
 }
@@ -220,7 +258,7 @@ pub fn shoulder(w: f32, h: f32) -> (f32, f32) {
 pub fn flare(preset: Appearance, w: f32, h: f32) -> f32 {
     match preset {
         Appearance::CurvedNotch => shoulder(w, h).0,
-        Appearance::Classic | Appearance::Notch => 0.0,
+        Appearance::Classic | Appearance::Notch | Appearance::Bar => 0.0,
     }
 }
 
@@ -243,6 +281,9 @@ pub struct SurfaceStyle {
 pub fn metrics(preset: Appearance, w: f32, h: f32, r: f32, own_surface: bool) -> (f32, f32, f32) {
     match preset {
         Appearance::Classic => (w, h, r),
+        // Dropdown panels keep Classic's content size so every state renders unchanged; only the
+        // container radius is tightened to the bar card look.
+        Appearance::Bar => (w, h, r.min(BAR_PANEL_RADIUS)),
         Appearance::Notch if own_surface => {
             let pw = w + 2.0 * PAD_X;
             let ph = h + 2.0 * PAD_Y;
@@ -273,7 +314,7 @@ pub fn content_rect(
     expanded: bool,
 ) -> (f32, f32, f32, f32) {
     match preset {
-        Appearance::Classic => (ax, ay, aw, ah),
+        Appearance::Classic | Appearance::Bar => (ax, ay, aw, ah),
         Appearance::Notch | Appearance::CurvedNotch if expanded => (
             ax + PAD_X,
             ay + PAD_Y,
@@ -295,7 +336,7 @@ pub fn surface_bg(_preset: Appearance, _base: [u8; 3]) -> [u8; 3] {
 pub fn card_bg(preset: Appearance, base: [u8; 3]) -> [u8; 3] {
     match preset {
         Appearance::Classic => base,
-        Appearance::Notch | Appearance::CurvedNotch => NOTCH_CARD_BG,
+        Appearance::Notch | Appearance::CurvedNotch | Appearance::Bar => NOTCH_CARD_BG,
     }
 }
 
@@ -313,6 +354,13 @@ pub fn style(preset: Appearance, _base: [u8; 3]) -> SurfaceStyle {
             bg_alpha: 1.0,
             border_alpha: 0.0,
             border_width: 0.0,
+        },
+        // Dropdown panel: near-black card with a hairline outline.
+        Appearance::Bar => SurfaceStyle {
+            bg: NOTCH_BG,
+            bg_alpha: 1.0,
+            border_alpha: 0.12,
+            border_width: 1.0,
         },
     }
 }
@@ -389,6 +437,7 @@ pub fn clip_path(preset: Appearance, x: f32, y: f32, w: f32, h: f32, r: f32) -> 
         Appearance::Classic => rrect_path(x, y, w, h, r),
         Appearance::Notch => notch_path(x, y, w, h, r),
         Appearance::CurvedNotch => curved_notch_path(x, y, w, h, r),
+        Appearance::Bar => rrect_path(x, y, w, h, r),
     }
 }
 
@@ -412,7 +461,7 @@ pub fn draw_surface(
         paint.anti_alias = true;
         pm.fill_path(p, &paint, FillRule::Winding, tf(), None);
     }
-    if preset == Appearance::Classic && st.border_alpha > 0.0 {
+    if st.border_alpha > 0.0 {
         stroke_rrect(
             pm,
             x + 0.5,
@@ -704,7 +753,19 @@ mod tests {
         assert_eq!(Appearance::default(), Appearance::Classic);
         assert_eq!(Appearance::Classic.next(), Appearance::Notch);
         assert_eq!(Appearance::Notch.next(), Appearance::CurvedNotch);
-        assert_eq!(Appearance::CurvedNotch.next(), Appearance::Classic);
+        assert_eq!(Appearance::CurvedNotch.next(), Appearance::Bar);
+        assert_eq!(Appearance::Bar.next(), Appearance::Classic);
+        assert_eq!(Appearance::Bar.label(), "Top Bar");
+        assert_eq!(
+            serde_json::to_string(&Appearance::Bar).unwrap(),
+            "\"bar\""
+        );
+        // The top bar reserves exactly its own height; the notch reserves the resting pill.
+        assert_eq!(Appearance::Bar.exclusive_zone(), 36);
+        assert_eq!(Appearance::Notch.exclusive_zone(), 40);
+        assert_eq!(Appearance::Classic.exclusive_zone(), 40);
+        assert_eq!(Appearance::Bar.top_margin(), 0);
+        assert_eq!(Appearance::Classic.top_margin(), 5);
         let c: Appearance = serde_json::from_str("\"notch\"").unwrap();
         assert_eq!(c, Appearance::Notch);
         assert_eq!(
@@ -712,4 +773,38 @@ mod tests {
             "\"notch\""
         );
     }
+    #[test]
+    fn top_bar_keeps_classic_panel_metrics_and_rounds_the_dropdown() {
+        // Panels keep Classic's content size (no padding) so every state renders unchanged; only
+        // the container radius is pulled down to the dropdown card radius.
+        assert_eq!(
+            metrics(Appearance::Bar, 380.0, 336.0, 24.0, true),
+            (380.0, 336.0, BAR_PANEL_RADIUS)
+        );
+        assert_eq!(
+            metrics(Appearance::Bar, 140.0, 40.0, 20.0, false),
+            (140.0, 40.0, BAR_PANEL_RADIUS)
+        );
+        assert_eq!(
+            content_rect(Appearance::Bar, 10.0, 42.0, 380.0, 336.0, true),
+            (10.0, 42.0, 380.0, 336.0)
+        );
+        assert_eq!(content_width(Appearance::Bar, 380.0), 380.0);
+        assert_eq!(scale(Appearance::Bar), 1.0);
+        assert_eq!(flare(Appearance::Bar, 380.0, 336.0), 0.0);
+        assert!(Appearance::Bar.top_attached());
+        assert!(!Appearance::Bar.is_notch());
+        assert!(Appearance::Bar.is_bar());
+        // Dropdown surface: opaque near-black card with a hairline outline, rounded rect clip.
+        let st = style(Appearance::Bar, [32, 33, 40]);
+        assert_eq!(st.bg, NOTCH_BG);
+        assert_eq!(st.bg_alpha, 1.0);
+        assert!(st.border_alpha > 0.0);
+        assert_eq!(surface_bg(Appearance::Bar, [32, 33, 40]), NOTCH_BG);
+        assert_eq!(card_bg(Appearance::Bar, [32, 33, 40]), NOTCH_CARD_BG);
+        assert!(clip_path(Appearance::Bar, 0.0, 0.0, 100.0, 50.0, 16.0).is_some());
+        let bar: Appearance = serde_json::from_str("\"bar\"").unwrap();
+        assert_eq!(bar, Appearance::Bar);
+    }
+
 }
