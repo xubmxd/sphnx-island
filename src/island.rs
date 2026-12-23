@@ -296,6 +296,7 @@ struct SettingsView {
     page: Option<crate::dash::SetPage>,
 }
 
+#[derive(Clone)]
 pub struct Island {
     pub state: St,
     pub sel: Sel,
@@ -442,6 +443,9 @@ pub struct Island {
     preset_t: Tween,
     /// Top Bar style morph: 0 = flat Top Bar strip, 1 = Floating Bar capsule.
     floating_t: Tween,
+    /// Render content without the shell background/outline (snapshot frames for the cross-preset
+    /// morph overlay).
+    snapshot_only: bool,
     /// Entering/leaving the Top Bar reveal (bar strip slides down / island unfolds from the top).
     preset_in: Tween,
     /// Outgoing appearance retracting into the top edge before a Top Bar geometry swap.
@@ -711,6 +715,7 @@ impl Island {
             preset_to: appearance::look_weights(appearance::Appearance::Classic),
             preset_t: Tween::new(1.0, PRESET_MORPH, out_quint),
             floating_t: Tween::new(0.0, PRESET_MORPH, out_quint),
+            snapshot_only: false,
             preset_in: Tween::new(1.0, PRESET_REVEAL, out_cubic),
             preset_exit: Tween::new(0.0, PRESET_EXIT, out_quad),
             mask: Mask::new(SURF_W, SURF_H).expect("mask"),
@@ -814,6 +819,75 @@ impl Island {
     /// Current Top Bar style blend: 0 = flat Bar strip, 1 = Floating Bar capsule.
     pub fn bar_floating(&self) -> f32 {
         self.floating_t.value().clamp(0.0, 1.0)
+    }
+
+    /// Current island corner radius (logical px).
+    pub fn radius(&self) -> f32 {
+        self.r.value()
+    }
+
+    /// Jump the island to the settled geometry/content of the current state for `cx`. Used when
+    /// the cross-preset overlay hands over to the real surface so there is no second 400 ms
+    /// rect morph after the overlay's own 400 ms morph ends.
+    pub fn snap_to_target(&mut self, cx: &Ctx) {
+        self.retarget(cx);
+        if let Some((w, h, r)) = self.target_cache {
+            self.w.jump(w);
+            self.h.jump(h);
+            self.r.jump(r);
+        }
+        self.trans = self.morph_dur();
+        self.prev_state = self.state;
+        self.pulse.jump(1.0);
+    }
+
+    /// Render a settled single-frame snapshot of `state` in `cx.cfg.appearance` into a natural
+    /// surface-sized pixmap, returning it with the shell rect in that pixmap's logical coordinates.
+    /// Used once per cross-preset transition so the overlay can morph between two frozen frames.
+    pub fn snapshot_frame(
+        &mut self,
+        cx: &Ctx,
+        surf_w: f32,
+        state: St,
+    ) -> Option<(Pixmap, (f32, f32, f32, f32), f32)> {
+        let preset = cx.cfg.appearance;
+        self.snapshot_only = true;
+        self.state = state;
+        self.prev_state = state;
+        self.trans = 10.0;
+        self.target_cache = None;
+        self.preset_in.jump(1.0);
+        self.preset_exit.jump(0.0);
+        self.set_appearance_look(preset, false);
+        let gs = crate::gfx::gscale();
+        if preset.is_bar() {
+            let bar_h = cx.cfg.bar_height.clamp(28.0, 56.0);
+            self.set_surf_size(surf_w, bar_h);
+            self.retarget(cx);
+            let pw = ((surf_w * gs).ceil() as u32).max(1);
+            let ph = ((bar_h * gs).ceil() as u32).max(1);
+            let mut pm = Pixmap::new(pw, ph)?;
+            pm.data_mut().fill(0);
+            self.render_bar_strip(&mut pm, cx);
+            Some((pm, (0.0, 0.0, surf_w, bar_h), 0.0))
+        } else {
+            let sw = SURF_W as f32;
+            let sh = SURF_H as f32;
+            self.set_surf_size(sw, sh);
+            self.retarget(cx);
+            if let Some((w, h, r)) = self.target_cache {
+                self.w.jump(w);
+                self.h.jump(h);
+                self.r.jump(r);
+            }
+            let pw = ((sw * gs).ceil() as u32).max(1);
+            let ph = ((sh * gs).ceil() as u32).max(1);
+            self.resize_mask(pw, ph);
+            let mut pm = Pixmap::new(pw, ph)?;
+            pm.data_mut().fill(0);
+            let _ = self.render(&mut pm, cx);
+            Some((pm, self.rect(), self.r.value()))
+        }
     }
 
     /// Begin the enter/leave Top Bar reveal on the incoming surface.
@@ -1088,10 +1162,7 @@ impl Island {
             // edge never slices glyph rows at full opacity, and the handover values keep a
             // re-open mid-close continuous.
             let p = (1.0 - e).clamp(0.0, 1.0);
-            return (
-                self.out_a0 * p,
-                0.965 + (self.out_s0 - 0.965) * p,
-            );
+            return (self.out_a0 * p, 0.965 + (self.out_s0 - 0.965) * p);
         }
         let base = self.base_scale_for(self.prev_state);
         (
@@ -1259,7 +1330,11 @@ impl Island {
             St::Idle => {
                 if cx.cfg.clock_date {
                     let t = idle_clock_text(cx);
-                    ((ui::width(cx.fonts, &ui::CLOCK, &t) + 48.0).max(140.0), 40.0, 20.0)
+                    (
+                        (ui::width(cx.fonts, &ui::CLOCK, &t) + 48.0).max(140.0),
+                        40.0,
+                        20.0,
+                    )
                 } else {
                     (140.0, 40.0, 20.0)
                 }
@@ -1280,11 +1355,7 @@ impl Island {
             St::Updates => (420.0, 170.0, 26.0),
             St::AppLauncher => {
                 if cx.cfg.appearance.is_bar() {
-                    (
-                        crate::start_ui::START_W,
-                        crate::start_ui::START_H,
-                        20.0,
-                    )
+                    (crate::start_ui::START_W, crate::start_ui::START_H, 20.0)
                 } else {
                     let vis = cx.launcher.results.len().clamp(1, MAX_VISIBLE) as f32;
                     (
@@ -1332,7 +1403,11 @@ impl Island {
                 28.0,
             ),
             St::BarVolume => (BAR_POP_W, BAR_VOLUME_H, crate::appearance::BAR_PANEL_RADIUS),
-            St::BarBattery => (BAR_POP_W, BAR_BATTERY_H, crate::appearance::BAR_PANEL_RADIUS),
+            St::BarBattery => (
+                BAR_POP_W,
+                BAR_BATTERY_H,
+                crate::appearance::BAR_PANEL_RADIUS,
+            ),
             St::BarNotifs => (
                 BAR_NOTIF_W,
                 bar_notif_height(cx),
@@ -1569,13 +1644,12 @@ impl Island {
             self.r.set(r);
         }
 
-        self.update_appear.set(
-            if cx.cfg.update_bubble && cx.dash.update_count > 0 {
+        self.update_appear
+            .set(if cx.cfg.update_bubble && cx.dash.update_count > 0 {
                 1.0
             } else {
                 0.0
-            },
-        );
+            });
 
         // Micro-interactions follow the model every frame. Targets are cheap to
         // set, so there is no bookkeeping at the call sites.
@@ -1914,8 +1988,7 @@ impl Island {
     /// panel is docked flush to the screen's right edge with no right shoulder/bottom curve.
     pub fn bar_panel_right_flush(&self) -> bool {
         self.bar_mode
-            && (self.state == St::Settings
-                || (self.bar_closing && self.prev_state == St::Settings))
+            && (self.state == St::Settings || (self.bar_closing && self.prev_state == St::Settings))
     }
 
     pub fn bar_panel_rect_for(&self, surf_w: f32) -> (f32, f32, f32, f32) {
@@ -1981,7 +2054,7 @@ impl Island {
         // QML: the island is transparent in calendar mode (the cards draw their own surfaces).
         // The Notch keeps its shared black panel in every state, including the calendar; the
         // panel fades in/out across the Classic <-> Notch morph.
-        if self.state != St::OmniCalendar || notch_panel > 0.002 {
+        if !self.snapshot_only && (self.state != St::OmniCalendar || notch_panel > 0.002) {
             let alpha = if self.state == St::OmniCalendar {
                 notch_panel
             } else {
@@ -2185,6 +2258,7 @@ impl Island {
             bar_state,
             self.bar_controls_brightness,
             self.bar_floating(),
+            !self.snapshot_only,
             lyrics_anim,
             ws_anim,
             &mut hits,
@@ -2315,28 +2389,17 @@ impl Island {
                 self.mask.fill_path(p, FillRule::Winding, true, tf());
             }
             let gs = gscale();
-            apply_mask_rect(
-                pm,
-                &self.mask,
-                bx0 * gs,
-                ay * gs,
-                bx1 * gs,
-                (ay + ah) * gs,
-            );
-            clear_outside_rect(
-                pm,
-                bx0 * gs,
-                ay * gs,
-                bx1 * gs,
-                (ay + ah) * gs,
-            );
+            apply_mask_rect(pm, &self.mask, bx0 * gs, ay * gs, bx1 * gs, (ay + ah) * gs);
+            clear_outside_rect(pm, bx0 * gs, ay * gs, bx1 * gs, (ay + ah) * gs);
         }
 
         // Tray tooltip/menu: draw with `cy` shifted so their screen coordinates map into this
         // surface's local space (screen y = BAR_H + local y).
         self.tray_popup_bottom = 0.0;
         self.tray_menu_rect = None;
-        if !cx.tray.items.is_empty() && (self.tray_tip.value() > 0.01 || self.tray_menu_a.value() > 0.01) {
+        if !cx.tray.items.is_empty()
+            && (self.tray_tip.value() > 0.01 || self.tray_menu_a.value() > 0.01)
+        {
             let p = tray_ui::TrayParams {
                 right: self.tray_right,
                 cy: -18.0,
@@ -3372,15 +3435,7 @@ impl Island {
         if enabled {
             let bfw = sw * bv;
             if bfw > 0.0 {
-                fill_rrect(
-                    pm,
-                    sx,
-                    sy2 - 4.0,
-                    bfw.max(8.0),
-                    8.0,
-                    4.0,
-                    rgba(th.c[3], a),
-                );
+                fill_rrect(pm, sx, sy2 - 4.0, bfw.max(8.0), 8.0, 4.0, rgba(th.c[3], a));
             }
             fill_circle(pm, sx + bfw, sy2, 6.5, rgba([255, 255, 255], a));
             hits.push(Hit {
@@ -3539,7 +3594,13 @@ impl Island {
         let scroll = self.notif_scroll_a.value().clamp(0.0, max_scroll);
 
         if n == 0 {
-            bell(pm, ix + iw / 2.0, iy + BAR_NOTIF_HEADER + 26.0, 1.8, rgba(th.c[8], 0.8 * a));
+            bell(
+                pm,
+                ix + iw / 2.0,
+                iy + BAR_NOTIF_HEADER + 26.0,
+                1.8,
+                rgba(th.c[8], 0.8 * a),
+            );
             ui::centered(
                 pm,
                 cx.fonts,
@@ -3568,14 +3629,31 @@ impl Island {
                 if y < view_top - 0.5 || y + 50.0 > iy + ih - 6.0 {
                     continue;
                 }
-                fill_rrect(pm, card_x, y, card_w, 50.0, 12.0, rgba([255, 255, 255], 0.05 * a));
+                fill_rrect(
+                    pm,
+                    card_x,
+                    y,
+                    card_w,
+                    50.0,
+                    12.0,
+                    rgba([255, 255, 255], 0.05 * a),
+                );
                 let app = if note.app.is_empty() {
                     "Notification"
                 } else {
                     note.app.as_str()
                 };
                 let app = ui::elide_to(cx.fonts, &ui::BAR_APP, app, card_w - 48.0);
-                ui::draw(pm, cx.fonts, &ui::BAR_APP, card_x + 12.0, y + 12.0, th.c[8], a, &app);
+                ui::draw(
+                    pm,
+                    cx.fonts,
+                    &ui::BAR_APP,
+                    card_x + 12.0,
+                    y + 12.0,
+                    th.c[8],
+                    a,
+                    &app,
+                );
                 let prim = primary_text(note);
                 let title = ui::elide_to(cx.fonts, &ui::BAR_SUMMARY, prim, card_w - 48.0);
                 ui::draw(
@@ -3850,26 +3928,22 @@ impl Island {
         } else {
             let chars: Vec<char> = l.query.chars().collect();
             let cursor = l.edit.cursor.min(chars.len());
-            let (start, end) = crate::input::visible_range(
-                &chars,
-                cursor,
-                &cx.fonts.regular,
-                14.0,
-                max_w,
-            );
+            let (start, end) =
+                crate::input::visible_range(&chars, cursor, &cx.fonts.regular, 14.0, max_w);
             if let Some((sa, sb)) = l.edit.selection(&l.query) {
                 let va = sa.max(start);
                 let vb = sb.min(end);
                 if vb > va {
-                    let sx = tx + crate::input::width_range(&chars, start, va, &cx.fonts.regular, 14.0);
+                    let sx =
+                        tx + crate::input::width_range(&chars, start, va, &cx.fonts.regular, 14.0);
                     let sw = crate::input::width_range(&chars, va, vb, &cx.fonts.regular, 14.0);
                     fill_rect(pm, sx, cy - 8.0, sw, 16.0, rgba(th.c[4], 0.32 * a));
                 }
             }
             let shown: String = chars[start..end].iter().collect();
             draw_text(pm, &cx.fonts.regular, 14.0, tx, cy, th.c[15], a, &shown);
-            let cx_caret = tx
-                + crate::input::width_range(&chars, start, cursor, &cx.fonts.regular, 14.0);
+            let cx_caret =
+                tx + crate::input::width_range(&chars, start, cursor, &cx.fonts.regular, 14.0);
             line(
                 pm,
                 cx_caret + 0.5,
@@ -4765,7 +4839,15 @@ impl Island {
         let bw = iw - 32.0;
         let cx0 = ix + 16.0;
         let cy0 = iy + 160.0;
-        fill_rrect(pm, cx0, cy0, bw, 64.0, 12.0, rgba([255, 255, 255], 0.05 * a));
+        fill_rrect(
+            pm,
+            cx0,
+            cy0,
+            bw,
+            64.0,
+            12.0,
+            rgba([255, 255, 255], 0.05 * a),
+        );
         let rows = [
             ("IP address", d.wifi_ip.as_str()),
             ("Gateway", d.wifi_gateway.as_str()),
@@ -4773,7 +4855,16 @@ impl Island {
         ];
         for (i, (label, val)) in rows.iter().enumerate() {
             let ry = cy0 + 18.0 + i as f32 * 18.0;
-            draw_text(pm, &cx.fonts.regular, 11.0, cx0 + 12.0, ry, th.c[8], a, label);
+            draw_text(
+                pm,
+                &cx.fonts.regular,
+                11.0,
+                cx0 + 12.0,
+                ry,
+                th.c[8],
+                a,
+                label,
+            );
             let lw = text_width(&cx.fonts.regular, 11.0, label);
             let max_w = (bw - 24.0 - lw - 12.0).max(30.0);
             let shown = elide(&cx.fonts.regular, 11.0, val, max_w);
@@ -4791,7 +4882,16 @@ impl Island {
         }
         let y1 = iy + 236.0;
         fill_rrect(pm, cx0, y1, bw, 36.0, 10.0, rgba([255, 255, 255], 0.08 * a));
-        text_centered(pm, &cx.fonts.regular, 13.0, mx, y1 + 18.0, th.c[15], a, "Disconnect");
+        text_centered(
+            pm,
+            &cx.fonts.regular,
+            13.0,
+            mx,
+            y1 + 18.0,
+            th.c[15],
+            a,
+            "Disconnect",
+        );
         hits.push(Hit {
             x: cx0,
             y: y1,
@@ -4893,18 +4993,14 @@ impl Island {
                         .collect();
                     let cursor = d.password_edit.cursor.min(chars.len());
                     let max_w = iw - 40.0 - 24.0;
-                    let (start, end) = crate::input::visible_range(
-                        &chars,
-                        cursor,
-                        &cx.fonts.regular,
-                        14.0,
-                        max_w,
-                    );
+                    let (start, end) =
+                        crate::input::visible_range(&chars, cursor, &cx.fonts.regular, 14.0, max_w);
                     if let Some((sa, sb)) = d.password_edit.selection(&d.password) {
                         let va = sa.max(start);
                         let vb = sb.min(end);
                         if vb > va {
-                            let sx = ix + 32.0
+                            let sx = ix
+                                + 32.0
                                 + crate::input::width_range(
                                     &chars,
                                     start,
@@ -4912,13 +5008,8 @@ impl Island {
                                     &cx.fonts.regular,
                                     14.0,
                                 );
-                            let sw = crate::input::width_range(
-                                &chars,
-                                va,
-                                vb,
-                                &cx.fonts.regular,
-                                14.0,
-                            );
+                            let sw =
+                                crate::input::width_range(&chars, va, vb, &cx.fonts.regular, 14.0);
                             fill_rect(pm, sx, fy + 13.0, sw, 18.0, rgba(th.c[4], 0.32 * a));
                         }
                     }
@@ -4933,14 +5024,9 @@ impl Island {
                         a,
                         &shown,
                     );
-                    let cxp = ix + 32.0
-                        + crate::input::width_range(
-                            &chars,
-                            start,
-                            cursor,
-                            &cx.fonts.regular,
-                            14.0,
-                        );
+                    let cxp = ix
+                        + 32.0
+                        + crate::input::width_range(&chars, start, cursor, &cx.fonts.regular, 14.0);
                     line(
                         pm,
                         cxp + 0.5,
@@ -5356,7 +5442,16 @@ impl Island {
         let th = cx.theme;
         let d = cx.dash;
         let mx = ix + iw / 2.0;
-        Self::bold(pm, cx, 15.0, mx - 48.0, iy + 28.0, th.c[15], a, "System updates");
+        Self::bold(
+            pm,
+            cx,
+            15.0,
+            mx - 48.0,
+            iy + 28.0,
+            th.c[15],
+            a,
+            "System updates",
+        );
         if d.update_auth {
             let err = !d.update_auth_error.is_empty();
             let status = if err {
@@ -5378,27 +5473,66 @@ impl Island {
             let fy = iy + 64.0;
             let fw = iw - 32.0;
             fill_rrect(pm, fx, fy, fw, 34.0, 10.0, rgba([255, 255, 255], 0.07 * a));
-            stroke_rrect(pm, fx + 0.5, fy + 0.5, fw - 1.0, 33.0, 10.0, 1.0, rgba(th.c[4], a * 0.8));
+            stroke_rrect(
+                pm,
+                fx + 0.5,
+                fy + 0.5,
+                fw - 1.0,
+                33.0,
+                10.0,
+                1.0,
+                rgba(th.c[4], a * 0.8),
+            );
             let n = d.update_password.chars().count();
             if n == 0 {
-                draw_text(pm, &cx.fonts.regular, 12.0, fx + 12.0, fy + 21.0, th.c[8], a * 0.8, "Password");
-                line(pm, fx + 12.0, fy + 8.0, fx + 12.0, fy + 26.0, 1.2, rgba(th.c[15], a * 0.8));
+                draw_text(
+                    pm,
+                    &cx.fonts.regular,
+                    12.0,
+                    fx + 12.0,
+                    fy + 21.0,
+                    th.c[8],
+                    a * 0.8,
+                    "Password",
+                );
+                line(
+                    pm,
+                    fx + 12.0,
+                    fy + 8.0,
+                    fx + 12.0,
+                    fy + 26.0,
+                    1.2,
+                    rgba(th.c[15], a * 0.8),
+                );
             } else {
                 let chars: Vec<char> = std::iter::repeat('•').take(n).collect();
                 let cursor = d.update_password_edit.cursor.min(n);
                 let max_w = fw - 24.0;
-                let (start, end) = crate::input::visible_range(
-                    &chars,
-                    cursor,
+                let (start, end) =
+                    crate::input::visible_range(&chars, cursor, &cx.fonts.regular, 13.0, max_w);
+                let shown: String = chars[start..end].iter().collect();
+                draw_text(
+                    pm,
                     &cx.fonts.regular,
                     13.0,
-                    max_w,
+                    fx + 12.0,
+                    fy + 21.0,
+                    th.c[15],
+                    a,
+                    &shown,
                 );
-                let shown: String = chars[start..end].iter().collect();
-                draw_text(pm, &cx.fonts.regular, 13.0, fx + 12.0, fy + 21.0, th.c[15], a, &shown);
-                let cxp = fx + 12.0
+                let cxp = fx
+                    + 12.0
                     + crate::input::width_range(&chars, start, cursor, &cx.fonts.regular, 13.0);
-                line(pm, cxp + 0.5, fy + 8.0, cxp + 0.5, fy + 26.0, 1.2, rgba(th.c[15], a * 0.8));
+                line(
+                    pm,
+                    cxp + 0.5,
+                    fy + 8.0,
+                    cxp + 0.5,
+                    fy + 26.0,
+                    1.2,
+                    rgba(th.c[15], a * 0.8),
+                );
             }
             text_centered(
                 pm,
@@ -5417,12 +5551,42 @@ impl Island {
             fill_rrect(pm, x1, by, bw, bh, 11.0, rgba(th.c[2], a));
             let lbl = "Start update";
             let lw = text_width(&cx.fonts.bold, 12.0, lbl);
-            Self::bold(pm, cx, 12.0, x1 + bw / 2.0 - lw / 2.0, by + 18.0, [0, 0, 0], a, lbl);
-            hits.push(Hit { x: x1, y: by, w: bw, h: bh, act: Act::UpdateRun });
+            Self::bold(
+                pm,
+                cx,
+                12.0,
+                x1 + bw / 2.0 - lw / 2.0,
+                by + 18.0,
+                [0, 0, 0],
+                a,
+                lbl,
+            );
+            hits.push(Hit {
+                x: x1,
+                y: by,
+                w: bw,
+                h: bh,
+                act: Act::UpdateRun,
+            });
             let x2 = x1 + bw + 12.0;
             fill_rrect(pm, x2, by, bw, bh, 11.0, rgba([255, 255, 255], 0.08 * a));
-            text_centered(pm, &cx.fonts.regular, 12.0, x2 + bw / 2.0, by + 18.0, th.c[15], a, "Cancel");
-            hits.push(Hit { x: x2, y: by, w: bw, h: bh, act: Act::UpdateClose });
+            text_centered(
+                pm,
+                &cx.fonts.regular,
+                12.0,
+                x2 + bw / 2.0,
+                by + 18.0,
+                th.c[15],
+                a,
+                "Cancel",
+            );
+            hits.push(Hit {
+                x: x2,
+                y: by,
+                w: bw,
+                h: bh,
+                act: Act::UpdateClose,
+            });
             return;
         }
         let status = if d.update_running {
@@ -5440,8 +5604,8 @@ impl Island {
         } else {
             "System is up to date".to_string()
         };
-        let status_bad =
-            d.update_status.starts_with("Update failed") || d.update_status.starts_with("Check failed");
+        let status_bad = d.update_status.starts_with("Update failed")
+            || d.update_status.starts_with("Check failed");
         let shown_status = elide(&cx.fonts.regular, 13.0, &status, iw - 32.0);
         text_centered(
             pm,
@@ -5476,7 +5640,16 @@ impl Island {
         };
         if !detail.is_empty() {
             let shown = elide(&cx.fonts.regular, 11.0, &detail, iw - 32.0);
-            text_centered(pm, &cx.fonts.regular, 11.0, mx, iy + 76.0, th.c[8], a, &shown);
+            text_centered(
+                pm,
+                &cx.fonts.regular,
+                11.0,
+                mx,
+                iy + 76.0,
+                th.c[8],
+                a,
+                &shown,
+            );
         }
         let by = iy + 112.0;
         let bh = 38.0;
@@ -5487,18 +5660,63 @@ impl Island {
             fill_rrect(pm, x1, by, bw, bh, 12.0, rgba(th.c[4], a));
             let lbl = "Update now";
             let lw = text_width(&cx.fonts.bold, 13.0, lbl);
-            Self::bold(pm, cx, 13.0, x1 + bw / 2.0 - lw / 2.0, by + 19.0, [0, 0, 0], a, lbl);
-            hits.push(Hit { x: x1, y: by, w: bw, h: bh, act: Act::UpdateRun });
+            Self::bold(
+                pm,
+                cx,
+                13.0,
+                x1 + bw / 2.0 - lw / 2.0,
+                by + 19.0,
+                [0, 0, 0],
+                a,
+                lbl,
+            );
+            hits.push(Hit {
+                x: x1,
+                y: by,
+                w: bw,
+                h: bh,
+                act: Act::UpdateRun,
+            });
             let x2 = x1 + bw + 12.0;
             fill_rrect(pm, x2, by, bw, bh, 12.0, rgba([255, 255, 255], 0.08 * a));
-            text_centered(pm, &cx.fonts.regular, 13.0, x2 + bw / 2.0, by + 19.0, th.c[15], a, "Later");
-            hits.push(Hit { x: x2, y: by, w: bw, h: bh, act: Act::UpdateClose });
+            text_centered(
+                pm,
+                &cx.fonts.regular,
+                13.0,
+                x2 + bw / 2.0,
+                by + 19.0,
+                th.c[15],
+                a,
+                "Later",
+            );
+            hits.push(Hit {
+                x: x2,
+                y: by,
+                w: bw,
+                h: bh,
+                act: Act::UpdateClose,
+            });
         } else {
             let x1 = ix + 16.0;
             let bw = iw - 32.0;
             fill_rrect(pm, x1, by, bw, bh, 12.0, rgba([255, 255, 255], 0.08 * a));
-            text_centered(pm, &cx.fonts.regular, 13.0, mx, by + 19.0, th.c[15], a, "Close");
-            hits.push(Hit { x: x1, y: by, w: bw, h: bh, act: Act::UpdateClose });
+            text_centered(
+                pm,
+                &cx.fonts.regular,
+                13.0,
+                mx,
+                by + 19.0,
+                th.c[15],
+                a,
+                "Close",
+            );
+            hits.push(Hit {
+                x: x1,
+                y: by,
+                w: bw,
+                h: bh,
+                act: Act::UpdateClose,
+            });
         }
     }
 
@@ -5571,13 +5789,7 @@ impl Island {
         } else {
             (ix + 32.0, iy + 32.0, ix + 58.0)
         };
-        fill_circle(
-            pm,
-            hdr_cx,
-            hdr_cy,
-            16.0,
-            rgba([255, 255, 255], 0.1 * a),
-        );
+        fill_circle(pm, hdr_cx, hdr_cy, 16.0, rgba([255, 255, 255], 0.1 * a));
         chevron(pm, hdr_cx, hdr_cy, 5.0, true, rgba(th.c[15], a));
         Self::bold(pm, cx, 17.0, title_x, hdr_cy, th.c[15], a, "Settings");
         hits.push(Hit {
@@ -5714,7 +5926,16 @@ impl Island {
                 if n == 1 { "match" } else { "matches" },
                 query
             );
-            draw_text(pm, &cx.fonts.regular, 12.0, px0, iy + 58.0, th.c[8], a, &desc);
+            draw_text(
+                pm,
+                &cx.fonts.regular,
+                12.0,
+                px0,
+                iy + 58.0,
+                th.c[8],
+                a,
+                &desc,
+            );
             line(
                 pm,
                 px0,
@@ -5734,14 +5955,22 @@ impl Island {
                 let old_scroll = self.settings_prev_scroll;
                 let mut discard = Vec::new();
                 self.draw_settings_pane(
-                    pm, cx, ix, iy, iw, ih, old_a, old, old_scroll, old_dx, false,
+                    pm,
+                    cx,
+                    ix,
+                    iy,
+                    iw,
+                    ih,
+                    old_a,
+                    old,
+                    old_scroll,
+                    old_dx,
+                    false,
                     &mut discard,
                 );
             }
         }
-        self.draw_settings_pane(
-            pm, cx, ix, iy, iw, ih, in_a, cur, 0.0, in_dx, true, hits,
-        );
+        self.draw_settings_pane(pm, cx, ix, iy, iw, ih, in_a, cur, 0.0, in_dx, true, hits);
 
         // solid header background hides scrolled rows; headers fade/slide over it
         let cover = crate::appearance::surface_bg(cx.cfg.appearance, th.c[0]);
@@ -5785,7 +6014,9 @@ impl Island {
         let th = cx.theme;
         let accent = th.c[5];
         const SIDEBAR_W: f32 = 200.0;
-        let cat_idx = view.cat.min(crate::config::CATEGORIES.len().saturating_sub(1));
+        let cat_idx = view
+            .cat
+            .min(crate::config::CATEGORIES.len().saturating_sub(1));
         let px = ix + SIDEBAR_W + 28.0 + dx;
         let pw = (iw - SIDEBAR_W - 56.0).max(40.0);
         let top = iy + 88.0;
@@ -5837,7 +6068,16 @@ impl Island {
                             };
                             fill_rrect(pm, px, y, pw, h, 12.0, bg);
                             if interactive && cx.dash.set_focus == Some(i) {
-                                stroke_rrect(pm, px + 0.5, y + 0.5, pw - 1.0, h - 1.0, 12.0, 1.5, rgba(accent, a * 0.9));
+                                stroke_rrect(
+                                    pm,
+                                    px + 0.5,
+                                    y + 0.5,
+                                    pw - 1.0,
+                                    h - 1.0,
+                                    12.0,
+                                    1.5,
+                                    rgba(accent, a * 0.9),
+                                );
                             }
                             let room = if sel { pw - 32.0 - 36.0 } else { pw - 32.0 };
                             let label = elide(&cx.fonts.regular, 13.0, name, room.max(20.0));
@@ -5867,7 +6107,15 @@ impl Island {
                                 let ky = y + 28.0;
                                 fill_circle(pm, kx, ky, 9.0, rgba(accent, a));
                                 line(pm, kx - 3.5, ky, kx - 1.0, ky + 2.5, 1.8, rgba(th.c[0], a));
-                                line(pm, kx - 1.0, ky + 2.5, kx + 4.0, ky - 3.0, 1.8, rgba(th.c[0], a));
+                                line(
+                                    pm,
+                                    kx - 1.0,
+                                    ky + 2.5,
+                                    kx + 4.0,
+                                    ky - 3.0,
+                                    1.8,
+                                    rgba(th.c[0], a),
+                                );
                             }
                             if hb > hy {
                                 hits.push(Hit {
@@ -5947,7 +6195,16 @@ impl Island {
                             };
                             fill_rrect(pm, px, y, pw, h, 12.0, bg);
                             if interactive && cx.dash.set_focus == Some(i) {
-                                stroke_rrect(pm, px + 0.5, y + 0.5, pw - 1.0, h - 1.0, 12.0, 1.5, rgba(accent, a * 0.9));
+                                stroke_rrect(
+                                    pm,
+                                    px + 0.5,
+                                    y + 0.5,
+                                    pw - 1.0,
+                                    h - 1.0,
+                                    12.0,
+                                    1.5,
+                                    rgba(accent, a * 0.9),
+                                );
                             }
                             let room = if sel { pw - 32.0 - 36.0 } else { pw - 32.0 };
                             let label = elide(&cx.fonts.regular, 13.0, theme, room.max(20.0));
@@ -5966,7 +6223,15 @@ impl Island {
                                 let ky = y + 24.0;
                                 fill_circle(pm, kx, ky, 9.0, rgba(accent, a));
                                 line(pm, kx - 3.5, ky, kx - 1.0, ky + 2.5, 1.8, rgba(th.c[0], a));
-                                line(pm, kx - 1.0, ky + 2.5, kx + 4.0, ky - 3.0, 1.8, rgba(th.c[0], a));
+                                line(
+                                    pm,
+                                    kx - 1.0,
+                                    ky + 2.5,
+                                    kx + 4.0,
+                                    ky - 3.0,
+                                    1.8,
+                                    rgba(th.c[0], a),
+                                );
                             }
                             if hb > hy {
                                 hits.push(Hit {
@@ -5984,40 +6249,384 @@ impl Island {
                 return;
             }
             if matches!(page, SetPage::AudioOut | SetPage::AudioIn) {
-            let (kind, devices, current) = match page {
-                SetPage::AudioOut => (
-                    0u8,
-                    &cx.dash.audio.sinks,
-                    &cx.dash.audio.default_sink,
-                ),
-                SetPage::AudioIn => (
-                    1u8,
-                    &cx.dash.audio.sources,
-                    &cx.dash.audio.default_source,
-                ),
-                SetPage::CursorTheme
-                | SetPage::IconTheme
-                | SetPage::GtkTheme
-                | SetPage::DefaultApp(_)
-                | SetPage::AudioProfile
-                | SetPage::AppVolume
-                | SetPage::Bluetooth
-                | SetPage::Keybinds => unreachable!(),
-            };
-            let n = devices.len();
-            if n == 0 {
-                text_centered(
-                    pm,
-                    &cx.fonts.regular,
-                    13.0,
-                    px + pw / 2.0,
-                    top + view_h / 2.0,
-                    th.c[8],
-                    a,
-                    "No audio devices found",
-                );
-            } else {
-                let content = n as f32 * 56.0 + (n.saturating_sub(1) as f32) * 8.0;
+                let (kind, devices, current) = match page {
+                    SetPage::AudioOut => (0u8, &cx.dash.audio.sinks, &cx.dash.audio.default_sink),
+                    SetPage::AudioIn => {
+                        (1u8, &cx.dash.audio.sources, &cx.dash.audio.default_source)
+                    }
+                    SetPage::CursorTheme
+                    | SetPage::IconTheme
+                    | SetPage::GtkTheme
+                    | SetPage::DefaultApp(_)
+                    | SetPage::AudioProfile
+                    | SetPage::AppVolume
+                    | SetPage::Bluetooth
+                    | SetPage::Keybinds => unreachable!(),
+                };
+                let n = devices.len();
+                if n == 0 {
+                    text_centered(
+                        pm,
+                        &cx.fonts.regular,
+                        13.0,
+                        px + pw / 2.0,
+                        top + view_h / 2.0,
+                        th.c[8],
+                        a,
+                        "No audio devices found",
+                    );
+                } else {
+                    let content = n as f32 * 56.0 + (n.saturating_sub(1) as f32) * 8.0;
+                    let max_scroll = (content - view_h).max(0.0);
+                    let shown = if interactive {
+                        self.dash_scroll = self.dash_scroll.clamp(0.0, max_scroll);
+                        self.dash_scroll_a.set(self.dash_scroll);
+                        self.settings_scroll_shown =
+                            self.dash_scroll_a.value().clamp(0.0, max_scroll);
+                        self.settings_scroll_shown
+                    } else {
+                        scroll_in.clamp(0.0, max_scroll)
+                    };
+                    let mut y = top - shown;
+                    for (i, dev) in devices.iter().enumerate() {
+                        let h = 56.0;
+                        if y + h > top - 4.0 && y < top + view_h {
+                            let hy = y.max(top);
+                            let hb = (y + h).min(top + view_h);
+                            let sel = !current.is_empty() && dev.name == *current;
+                            let hov = cx.hover == Some(Act::SetAudioDevice(kind, i as u16));
+                            let bg = if sel {
+                                rgba(accent, 0.17 * a)
+                            } else if hov {
+                                rgba([255, 255, 255], 0.09 * a)
+                            } else {
+                                rgba([255, 255, 255], 0.05 * a)
+                            };
+                            fill_rrect(pm, px, y, pw, h, 12.0, bg);
+                            if interactive && cx.dash.set_focus == Some(i) {
+                                stroke_rrect(
+                                    pm,
+                                    px + 0.5,
+                                    y + 0.5,
+                                    pw - 1.0,
+                                    h - 1.0,
+                                    12.0,
+                                    1.5,
+                                    rgba(accent, a * 0.9),
+                                );
+                            }
+                            let label = if dev.desc.is_empty() {
+                                dev.name.as_str()
+                            } else {
+                                dev.desc.as_str()
+                            };
+                            let room = if sel { pw - 32.0 - 36.0 } else { pw - 32.0 };
+                            let shown = elide(&cx.fonts.regular, 13.0, label, room.max(20.0));
+                            draw_text(
+                                pm,
+                                &cx.fonts.regular,
+                                13.0,
+                                px + 16.0,
+                                y + 21.0,
+                                th.c[15],
+                                a,
+                                &shown,
+                            );
+                            let sub = elide(&cx.fonts.regular, 11.0, &dev.name, room.max(20.0));
+                            draw_text(
+                                pm,
+                                &cx.fonts.regular,
+                                11.0,
+                                px + 16.0,
+                                y + 39.0,
+                                th.c[8],
+                                a * 0.95,
+                                &sub,
+                            );
+                            if sel {
+                                let kx = px + pw - 24.0;
+                                let ky = y + 28.0;
+                                fill_circle(pm, kx, ky, 9.0, rgba(accent, a));
+                                line(pm, kx - 3.5, ky, kx - 1.0, ky + 2.5, 1.8, rgba(th.c[0], a));
+                                line(
+                                    pm,
+                                    kx - 1.0,
+                                    ky + 2.5,
+                                    kx + 4.0,
+                                    ky - 3.0,
+                                    1.8,
+                                    rgba(th.c[0], a),
+                                );
+                            }
+                            if hb > hy {
+                                hits.push(Hit {
+                                    x: px,
+                                    y: hy,
+                                    w: pw,
+                                    h: hb - hy,
+                                    act: Act::SetAudioDevice(kind, i as u16),
+                                });
+                            }
+                        }
+                        y += h + 8.0;
+                    }
+                }
+                return;
+            }
+
+            if page == SetPage::AudioProfile {
+                let mut items: Vec<(
+                    u8,
+                    u16,
+                    &crate::audio::AudioCard,
+                    &crate::audio::AudioProfile,
+                )> = Vec::new();
+                for (ci, card) in cx.dash.audio.cards.iter().enumerate() {
+                    for (pi, p) in card.profiles.iter().enumerate() {
+                        if p.available || p.name == card.active {
+                            items.push((ci as u8, pi as u16, card, p));
+                        }
+                    }
+                }
+                let n = items.len();
+                if n == 0 {
+                    text_centered(
+                        pm,
+                        &cx.fonts.regular,
+                        13.0,
+                        px + pw / 2.0,
+                        top + view_h / 2.0,
+                        th.c[8],
+                        a,
+                        "No audio profiles found",
+                    );
+                } else {
+                    let content = n as f32 * 56.0 + (n.saturating_sub(1) as f32) * 8.0;
+                    let max_scroll = (content - view_h).max(0.0);
+                    let shown = if interactive {
+                        self.dash_scroll = self.dash_scroll.clamp(0.0, max_scroll);
+                        self.dash_scroll_a.set(self.dash_scroll);
+                        self.settings_scroll_shown =
+                            self.dash_scroll_a.value().clamp(0.0, max_scroll);
+                        self.settings_scroll_shown
+                    } else {
+                        scroll_in.clamp(0.0, max_scroll)
+                    };
+                    let mut y = top - shown;
+                    for (i, (ci, pi, card, prof)) in items.iter().enumerate() {
+                        let h = 56.0;
+                        if y + h > top - 4.0 && y < top + view_h {
+                            let hy = y.max(top);
+                            let hb = (y + h).min(top + view_h);
+                            let sel = prof.name == card.active;
+                            let hov = cx.hover == Some(Act::SetCardProfile(*ci, *pi));
+                            let bg = if sel {
+                                rgba(accent, 0.17 * a)
+                            } else if hov {
+                                rgba([255, 255, 255], 0.09 * a)
+                            } else {
+                                rgba([255, 255, 255], 0.05 * a)
+                            };
+                            fill_rrect(pm, px, y, pw, h, 12.0, bg);
+                            if interactive && cx.dash.set_focus == Some(i) {
+                                stroke_rrect(
+                                    pm,
+                                    px + 0.5,
+                                    y + 0.5,
+                                    pw - 1.0,
+                                    h - 1.0,
+                                    12.0,
+                                    1.5,
+                                    rgba(accent, a * 0.9),
+                                );
+                            }
+                            let label = if prof.desc.is_empty() {
+                                prof.name.as_str()
+                            } else {
+                                prof.desc.as_str()
+                            };
+                            let room = if sel { pw - 32.0 - 36.0 } else { pw - 32.0 };
+                            let shown = elide(&cx.fonts.regular, 13.0, label, room.max(20.0));
+                            draw_text(
+                                pm,
+                                &cx.fonts.regular,
+                                13.0,
+                                px + 16.0,
+                                y + 21.0,
+                                th.c[15],
+                                a,
+                                &shown,
+                            );
+                            let card_label = if card.desc.is_empty() {
+                                card.name.as_str()
+                            } else {
+                                card.desc.as_str()
+                            };
+                            let sub = format!("{card_label} · {}", prof.name);
+                            let sub = elide(&cx.fonts.regular, 11.0, &sub, room.max(20.0));
+                            draw_text(
+                                pm,
+                                &cx.fonts.regular,
+                                11.0,
+                                px + 16.0,
+                                y + 39.0,
+                                th.c[8],
+                                a * 0.95,
+                                &sub,
+                            );
+                            if sel {
+                                let kx = px + pw - 24.0;
+                                let ky = y + 28.0;
+                                fill_circle(pm, kx, ky, 9.0, rgba(accent, a));
+                                line(pm, kx - 3.5, ky, kx - 1.0, ky + 2.5, 1.8, rgba(th.c[0], a));
+                                line(
+                                    pm,
+                                    kx - 1.0,
+                                    ky + 2.5,
+                                    kx + 4.0,
+                                    ky - 3.0,
+                                    1.8,
+                                    rgba(th.c[0], a),
+                                );
+                            }
+                            if hb > hy {
+                                hits.push(Hit {
+                                    x: px,
+                                    y: hy,
+                                    w: pw,
+                                    h: hb - hy,
+                                    act: Act::SetCardProfile(*ci, *pi),
+                                });
+                            }
+                        }
+                        y += h + 8.0;
+                    }
+                }
+                return;
+            }
+
+            if page == SetPage::AppVolume {
+                let apps = &cx.dash.audio.apps;
+                let n = apps.len();
+                if n == 0 {
+                    text_centered(
+                        pm,
+                        &cx.fonts.regular,
+                        13.0,
+                        px + pw / 2.0,
+                        top + view_h / 2.0,
+                        th.c[8],
+                        a,
+                        "No apps are playing audio",
+                    );
+                } else {
+                    let content = n as f32 * 64.0 + (n.saturating_sub(1) as f32) * 8.0;
+                    let max_scroll = (content - view_h).max(0.0);
+                    let shown = if interactive {
+                        self.dash_scroll = self.dash_scroll.clamp(0.0, max_scroll);
+                        self.dash_scroll_a.set(self.dash_scroll);
+                        self.settings_scroll_shown =
+                            self.dash_scroll_a.value().clamp(0.0, max_scroll);
+                        self.settings_scroll_shown
+                    } else {
+                        scroll_in.clamp(0.0, max_scroll)
+                    };
+                    let mut y = top - shown;
+                    for (i, app) in apps.iter().enumerate() {
+                        let h = 64.0;
+                        if y + h > top - 4.0 && y < top + view_h {
+                            let hy = y.max(top);
+                            let hb = (y + h).min(top + view_h);
+                            let hov = cx.hover == Some(Act::AppVolume(app.id));
+                            let bg = if hov {
+                                rgba([255, 255, 255], 0.08 * a)
+                            } else {
+                                rgba([255, 255, 255], 0.05 * a)
+                            };
+                            fill_rrect(pm, px, y, pw, h, 12.0, bg);
+                            if interactive && cx.dash.set_focus == Some(i) {
+                                stroke_rrect(
+                                    pm,
+                                    px + 0.5,
+                                    y + 0.5,
+                                    pw - 1.0,
+                                    h - 1.0,
+                                    12.0,
+                                    1.5,
+                                    rgba(accent, a * 0.9),
+                                );
+                            }
+                            let label = elide(&cx.fonts.regular, 13.0, &app.name, pw - 32.0 - 70.0);
+                            draw_text(
+                                pm,
+                                &cx.fonts.regular,
+                                13.0,
+                                px + 16.0,
+                                y + 21.0,
+                                th.c[15],
+                                a,
+                                &label,
+                            );
+                            let val = if app.muted {
+                                "Muted".to_string()
+                            } else {
+                                format!("{}%", (app.volume * 100.0).round() as i32)
+                            };
+                            let vw = text_width(&cx.fonts.bold, 12.0, &val);
+                            Self::bold(
+                                pm,
+                                cx,
+                                12.0,
+                                px + pw - 16.0 - vw,
+                                y + 21.0,
+                                th.c[15],
+                                a,
+                                &val,
+                            );
+                            let tx = px + 16.0;
+                            let tw = (pw - 32.0).max(10.0);
+                            let ty = y + 38.0;
+                            fill_rrect(pm, tx, ty, tw, 8.0, 4.0, rgba([255, 255, 255], 0.12 * a));
+                            let level = app.volume.clamp(0.0, 1.0);
+                            if level > 0.0 {
+                                fill_rrect(
+                                    pm,
+                                    tx,
+                                    ty,
+                                    (tw * level).max(8.0),
+                                    8.0,
+                                    4.0,
+                                    rgba(if app.muted { th.c[8] } else { th.c[2] }, a),
+                                );
+                            }
+                            let kx = (tx + tw * level).clamp(tx + 4.0, tx + tw - 4.0);
+                            fill_circle(pm, kx, ty + 4.0, 6.0, rgba([255, 255, 255], a));
+                            if hb > hy {
+                                hits.push(Hit {
+                                    x: px,
+                                    y: hy,
+                                    w: pw,
+                                    h: hb - hy,
+                                    act: Act::AppVolume(app.id),
+                                });
+                            }
+                        }
+                        y += h + 8.0;
+                    }
+                }
+                return;
+            }
+
+            if page == SetPage::Bluetooth {
+                let scanning = cx.dash.bt_scanning;
+                let devices = &cx.dash.bt_devices;
+                let n = devices.len();
+                let device_content = if n > 0 {
+                    n as f32 * 56.0 + (n.saturating_sub(1) as f32) * 8.0
+                } else {
+                    24.0
+                };
+                let content = 44.0 + 8.0 + device_content;
                 let max_scroll = (content - view_h).max(0.0);
                 let shown = if interactive {
                     self.dash_scroll = self.dash_scroll.clamp(0.0, max_scroll);
@@ -6028,99 +6637,186 @@ impl Island {
                     scroll_in.clamp(0.0, max_scroll)
                 };
                 let mut y = top - shown;
-                for (i, dev) in devices.iter().enumerate() {
-                    let h = 56.0;
-                    if y + h > top - 4.0 && y < top + view_h {
-                        let hy = y.max(top);
-                        let hb = (y + h).min(top + view_h);
-                        let sel = !current.is_empty() && dev.name == *current;
-                        let hov = cx.hover == Some(Act::SetAudioDevice(kind, i as u16));
-                        let bg = if sel {
-                            rgba(accent, 0.17 * a)
-                        } else if hov {
-                            rgba([255, 255, 255], 0.09 * a)
-                        } else {
-                            rgba([255, 255, 255], 0.05 * a)
-                        };
-                        fill_rrect(pm, px, y, pw, h, 12.0, bg);
-                        if interactive && cx.dash.set_focus == Some(i) {
-                            stroke_rrect(pm, px + 0.5, y + 0.5, pw - 1.0, h - 1.0, 12.0, 1.5, rgba(accent, a * 0.9));
-                        }
-                        let label = if dev.desc.is_empty() {
-                            dev.name.as_str()
-                        } else {
-                            dev.desc.as_str()
-                        };
-                        let room = if sel { pw - 32.0 - 36.0 } else { pw - 32.0 };
-                        let shown = elide(&cx.fonts.regular, 13.0, label, room.max(20.0));
-                        draw_text(
+                let scan_hov = cx.hover == Some(Act::BtScanNow);
+                if y + 44.0 > top - 4.0 && y < top + view_h {
+                    let hy = y.max(top);
+                    let hb = (y + 44.0).min(top + view_h);
+                    fill_rrect(
+                        pm,
+                        px,
+                        y,
+                        pw,
+                        44.0,
+                        12.0,
+                        rgba([255, 255, 255], if scan_hov { 0.09 } else { 0.06 } * a),
+                    );
+                    if interactive && cx.dash.set_focus == Some(0) {
+                        stroke_rrect(
                             pm,
-                            &cx.fonts.regular,
-                            13.0,
-                            px + 16.0,
-                            y + 21.0,
-                            th.c[15],
-                            a,
-                            &shown,
+                            px + 0.5,
+                            y + 0.5,
+                            pw - 1.0,
+                            43.0,
+                            12.0,
+                            1.5,
+                            rgba(accent, a * 0.9),
                         );
-                        let sub = elide(&cx.fonts.regular, 11.0, &dev.name, room.max(20.0));
-                        draw_text(
+                    }
+                    draw_text(
+                        pm,
+                        &cx.fonts.regular,
+                        13.0,
+                        px + 16.0,
+                        y + 22.0,
+                        th.c[15],
+                        a,
+                        if scanning {
+                            "Scanning…"
+                        } else {
+                            "Scan for devices"
+                        },
+                    );
+                    if hb > hy {
+                        hits.push(Hit {
+                            x: px,
+                            y: hy,
+                            w: pw,
+                            h: hb - hy,
+                            act: Act::BtScanNow,
+                        });
+                    }
+                }
+                y += 44.0 + 8.0;
+                if n == 0 {
+                    if y + 24.0 > top - 4.0 && y < top + view_h {
+                        text_centered(
                             pm,
                             &cx.fonts.regular,
-                            11.0,
-                            px + 16.0,
-                            y + 39.0,
+                            12.0,
+                            px + pw / 2.0,
+                            y + 12.0,
                             th.c[8],
-                            a * 0.95,
-                            &sub,
+                            a,
+                            if scanning {
+                                "Searching for Bluetooth devices…"
+                            } else {
+                                "No Bluetooth devices found"
+                            },
                         );
-                        if sel {
-                            let kx = px + pw - 24.0;
-                            let ky = y + 28.0;
-                            fill_circle(pm, kx, ky, 9.0, rgba(accent, a));
-                            line(pm, kx - 3.5, ky, kx - 1.0, ky + 2.5, 1.8, rgba(th.c[0], a));
-                            line(pm, kx - 1.0, ky + 2.5, kx + 4.0, ky - 3.0, 1.8, rgba(th.c[0], a));
-                        }
-                        if hb > hy {
-                            hits.push(Hit {
-                                x: px,
-                                y: hy,
-                                w: pw,
-                                h: hb - hy,
-                                act: Act::SetAudioDevice(kind, i as u16),
-                            });
-                        }
                     }
-                    y += h + 8.0;
+                } else {
+                    for (i, dev) in devices.iter().enumerate() {
+                        let h = 56.0;
+                        if y + h > top - 4.0 && y < top + view_h {
+                            let hy = y.max(top);
+                            let hb = (y + h).min(top + view_h);
+                            let hov = cx.hover == Some(Act::BtDevice(i as u16));
+                            let bg = if dev.connected {
+                                rgba(accent, 0.17 * a)
+                            } else if hov {
+                                rgba([255, 255, 255], 0.09 * a)
+                            } else {
+                                rgba([255, 255, 255], 0.05 * a)
+                            };
+                            fill_rrect(pm, px, y, pw, h, 12.0, bg);
+                            if interactive && cx.dash.set_focus == Some(1 + i) {
+                                stroke_rrect(
+                                    pm,
+                                    px + 0.5,
+                                    y + 0.5,
+                                    pw - 1.0,
+                                    h - 1.0,
+                                    12.0,
+                                    1.5,
+                                    rgba(accent, a * 0.9),
+                                );
+                            }
+                            let label = elide(&cx.fonts.regular, 13.0, &dev.name, pw - 32.0 - 80.0);
+                            draw_text(
+                                pm,
+                                &cx.fonts.regular,
+                                13.0,
+                                px + 16.0,
+                                y + 21.0,
+                                th.c[15],
+                                a,
+                                &label,
+                            );
+                            let mut sub = if dev.connected {
+                                "Connected".to_string()
+                            } else if dev.paired {
+                                "Paired".to_string()
+                            } else {
+                                "Available".to_string()
+                            };
+                            if let Some(b) = dev.battery {
+                                sub.push_str(&format!(" · {b}%"));
+                            }
+                            draw_text(
+                                pm,
+                                &cx.fonts.regular,
+                                11.0,
+                                px + 16.0,
+                                y + 39.0,
+                                th.c[8],
+                                a * 0.95,
+                                &sub,
+                            );
+                            let val = if dev.connected {
+                                "Disconnect"
+                            } else if dev.paired {
+                                "Connect"
+                            } else {
+                                "Pair"
+                            };
+                            let vw = text_width(&cx.fonts.regular, 11.0, val);
+                            draw_text(
+                                pm,
+                                &cx.fonts.regular,
+                                11.0,
+                                px + pw - 16.0 - vw,
+                                y + 21.0,
+                                if dev.connected { th.c[2] } else { th.c[8] },
+                                a,
+                                val,
+                            );
+                            if hb > hy {
+                                hits.push(Hit {
+                                    x: px,
+                                    y: hy,
+                                    w: pw,
+                                    h: hb - hy,
+                                    act: Act::BtDevice(i as u16),
+                                });
+                            }
+                        }
+                        y += h + 8.0;
+                    }
                 }
-            }
-            return;
+                return;
             }
 
-        if page == SetPage::AudioProfile {
-            let mut items: Vec<(u8, u16, &crate::audio::AudioCard, &crate::audio::AudioProfile)> =
-                Vec::new();
-            for (ci, card) in cx.dash.audio.cards.iter().enumerate() {
-                for (pi, p) in card.profiles.iter().enumerate() {
-                    if p.available || p.name == card.active {
-                        items.push((ci as u8, pi as u16, card, p));
-                    }
+            if page == SetPage::Keybinds {
+                let binds = &cx.dash.keybinds;
+                let n = binds.len();
+                if n == 0 {
+                    text_centered(
+                        pm,
+                        &cx.fonts.regular,
+                        13.0,
+                        px + pw / 2.0,
+                        top + view_h / 2.0,
+                        th.c[8],
+                        a,
+                        "No keybinds found in keybinds.lua",
+                    );
+                    return;
                 }
-            }
-            let n = items.len();
-            if n == 0 {
-                text_centered(
-                    pm,
-                    &cx.fonts.regular,
-                    13.0,
-                    px + pw / 2.0,
-                    top + view_h / 2.0,
-                    th.c[8],
-                    a,
-                    "No audio profiles found",
-                );
-            } else {
-                let content = n as f32 * 56.0 + (n.saturating_sub(1) as f32) * 8.0;
+                let add_h = match cx.dash.keybind_add {
+                    Some(crate::dash::KeybindAdd::Cmd { .. }) => 58.0,
+                    _ => 44.0,
+                };
+                let content = add_h + 8.0 + n as f32 * 58.0 + (n.saturating_sub(1) as f32) * 8.0;
                 let max_scroll = (content - view_h).max(0.0);
                 let shown = if interactive {
                     self.dash_scroll = self.dash_scroll.clamp(0.0, max_scroll);
@@ -6131,145 +6827,176 @@ impl Island {
                     scroll_in.clamp(0.0, max_scroll)
                 };
                 let mut y = top - shown;
-                for (i, (ci, pi, card, prof)) in items.iter().enumerate() {
-                    let h = 56.0;
-                    if y + h > top - 4.0 && y < top + view_h {
-                        let hy = y.max(top);
-                        let hb = (y + h).min(top + view_h);
-                        let sel = prof.name == card.active;
-                        let hov = cx.hover == Some(Act::SetCardProfile(*ci, *pi));
-                        let bg = if sel {
-                            rgba(accent, 0.17 * a)
-                        } else if hov {
-                            rgba([255, 255, 255], 0.09 * a)
-                        } else {
-                            rgba([255, 255, 255], 0.05 * a)
-                        };
-                        fill_rrect(pm, px, y, pw, h, 12.0, bg);
-                        if interactive && cx.dash.set_focus == Some(i) {
-                            stroke_rrect(pm, px + 0.5, y + 0.5, pw - 1.0, h - 1.0, 12.0, 1.5, rgba(accent, a * 0.9));
+                if y + add_h > top - 4.0 && y < top + view_h {
+                    let hy = y.max(top);
+                    let hb = (y + add_h).min(top + view_h);
+                    let hov = cx.hover == Some(Act::BindAdd);
+                    let active = cx.dash.keybind_add.is_some();
+                    let bg = if active {
+                        rgba(accent, 0.16 * a)
+                    } else if hov {
+                        rgba([255, 255, 255], 0.09 * a)
+                    } else {
+                        rgba([255, 255, 255], 0.06 * a)
+                    };
+                    fill_rrect(pm, px, y, pw, add_h, 12.0, bg);
+                    if interactive && cx.dash.set_focus == Some(0) {
+                        stroke_rrect(
+                            pm,
+                            px + 0.5,
+                            y + 0.5,
+                            pw - 1.0,
+                            add_h - 1.0,
+                            12.0,
+                            1.5,
+                            rgba(accent, a * 0.9),
+                        );
+                    }
+                    match &cx.dash.keybind_add {
+                        None => {
+                            Self::bold(
+                                pm,
+                                cx,
+                                13.0,
+                                px + 16.0,
+                                y + 26.0,
+                                accent,
+                                a,
+                                "+ Add keybind",
+                            );
                         }
-                        let label = if prof.desc.is_empty() { prof.name.as_str() } else { prof.desc.as_str() };
-                        let room = if sel { pw - 32.0 - 36.0 } else { pw - 32.0 };
-                        let shown = elide(&cx.fonts.regular, 13.0, label, room.max(20.0));
-                        draw_text(pm, &cx.fonts.regular, 13.0, px + 16.0, y + 21.0, th.c[15], a, &shown);
-                        let card_label = if card.desc.is_empty() { card.name.as_str() } else { card.desc.as_str() };
-                        let sub = format!("{card_label} · {}", prof.name);
-                        let sub = elide(&cx.fonts.regular, 11.0, &sub, room.max(20.0));
-                        draw_text(pm, &cx.fonts.regular, 11.0, px + 16.0, y + 39.0, th.c[8], a * 0.95, &sub);
-                        if sel {
-                            let kx = px + pw - 24.0;
-                            let ky = y + 28.0;
-                            fill_circle(pm, kx, ky, 9.0, rgba(accent, a));
-                            line(pm, kx - 3.5, ky, kx - 1.0, ky + 2.5, 1.8, rgba(th.c[0], a));
-                            line(pm, kx - 1.0, ky + 2.5, kx + 4.0, ky - 3.0, 1.8, rgba(th.c[0], a));
+                        Some(crate::dash::KeybindAdd::Key) => {
+                            Self::bold(
+                                pm,
+                                cx,
+                                13.0,
+                                px + 16.0,
+                                y + 26.0,
+                                accent,
+                                a,
+                                "Press shortcut… (Esc to cancel)",
+                            );
                         }
-                        if hb > hy {
-                            hits.push(Hit { x: px, y: hy, w: pw, h: hb - hy, act: Act::SetCardProfile(*ci, *pi) });
+                        Some(crate::dash::KeybindAdd::Cmd { key, buf, edit }) => {
+                            let k = elide(&cx.fonts.bold, 12.0, key, pw - 32.0);
+                            Self::bold(pm, cx, 12.0, px + 16.0, y + 20.0, th.c[15], a, &k);
+                            if buf.is_empty() {
+                                draw_text(
+                                    pm,
+                                    &cx.fonts.regular,
+                                    11.5,
+                                    px + 16.0,
+                                    y + 44.0,
+                                    th.c[8],
+                                    a * 0.9,
+                                    "Command to run… (Enter saves, Esc cancels)",
+                                );
+                                line(
+                                    pm,
+                                    px + 15.5,
+                                    y + 33.0,
+                                    px + 15.5,
+                                    y + 47.0,
+                                    1.2,
+                                    rgba(th.c[15], a * 0.8),
+                                );
+                            } else {
+                                let chars: Vec<char> = buf.chars().collect();
+                                let cursor = edit.cursor.min(chars.len());
+                                let max_w = pw - 32.0;
+                                let (start, end) = crate::input::visible_range(
+                                    &chars,
+                                    cursor,
+                                    &cx.fonts.regular,
+                                    11.5,
+                                    max_w,
+                                );
+                                if let Some((sa, sb)) = edit.selection(buf) {
+                                    let va = sa.max(start);
+                                    let vb = sb.min(end);
+                                    if vb > va {
+                                        let sx = px
+                                            + 16.0
+                                            + crate::input::width_range(
+                                                &chars,
+                                                start,
+                                                va,
+                                                &cx.fonts.regular,
+                                                11.5,
+                                            );
+                                        let sw = crate::input::width_range(
+                                            &chars,
+                                            va,
+                                            vb,
+                                            &cx.fonts.regular,
+                                            11.5,
+                                        );
+                                        fill_rect(
+                                            pm,
+                                            sx,
+                                            y + 32.0,
+                                            sw,
+                                            15.0,
+                                            rgba(th.c[4], 0.32 * a),
+                                        );
+                                    }
+                                }
+                                let shown: String = chars[start..end].iter().collect();
+                                draw_text(
+                                    pm,
+                                    &cx.fonts.regular,
+                                    11.5,
+                                    px + 16.0,
+                                    y + 44.0,
+                                    th.c[15],
+                                    a,
+                                    &shown,
+                                );
+                                let cxp = px
+                                    + 16.0
+                                    + crate::input::width_range(
+                                        &chars,
+                                        start,
+                                        cursor,
+                                        &cx.fonts.regular,
+                                        11.5,
+                                    );
+                                line(
+                                    pm,
+                                    cxp + 0.5,
+                                    y + 33.0,
+                                    cxp + 0.5,
+                                    y + 47.0,
+                                    1.2,
+                                    rgba(th.c[15], a * 0.8),
+                                );
+                            }
                         }
                     }
-                    y += h + 8.0;
-                }
-            }
-            return;
-        }
-
-        if page == SetPage::AppVolume {
-            let apps = &cx.dash.audio.apps;
-            let n = apps.len();
-            if n == 0 {
-                text_centered(pm, &cx.fonts.regular, 13.0, px + pw / 2.0, top + view_h / 2.0, th.c[8], a, "No apps are playing audio");
-            } else {
-                let content = n as f32 * 64.0 + (n.saturating_sub(1) as f32) * 8.0;
-                let max_scroll = (content - view_h).max(0.0);
-                let shown = if interactive {
-                    self.dash_scroll = self.dash_scroll.clamp(0.0, max_scroll);
-                    self.dash_scroll_a.set(self.dash_scroll);
-                    self.settings_scroll_shown = self.dash_scroll_a.value().clamp(0.0, max_scroll);
-                    self.settings_scroll_shown
-                } else {
-                    scroll_in.clamp(0.0, max_scroll)
-                };
-                let mut y = top - shown;
-                for (i, app) in apps.iter().enumerate() {
-                    let h = 64.0;
-                    if y + h > top - 4.0 && y < top + view_h {
-                        let hy = y.max(top);
-                        let hb = (y + h).min(top + view_h);
-                        let hov = cx.hover == Some(Act::AppVolume(app.id));
-                        let bg = if hov { rgba([255, 255, 255], 0.08 * a) } else { rgba([255, 255, 255], 0.05 * a) };
-                        fill_rrect(pm, px, y, pw, h, 12.0, bg);
-                        if interactive && cx.dash.set_focus == Some(i) {
-                            stroke_rrect(pm, px + 0.5, y + 0.5, pw - 1.0, h - 1.0, 12.0, 1.5, rgba(accent, a * 0.9));
-                        }
-                        let label = elide(&cx.fonts.regular, 13.0, &app.name, pw - 32.0 - 70.0);
-                        draw_text(pm, &cx.fonts.regular, 13.0, px + 16.0, y + 21.0, th.c[15], a, &label);
-                        let val = if app.muted { "Muted".to_string() } else { format!("{}%", (app.volume * 100.0).round() as i32) };
-                        let vw = text_width(&cx.fonts.bold, 12.0, &val);
-                        Self::bold(pm, cx, 12.0, px + pw - 16.0 - vw, y + 21.0, th.c[15], a, &val);
-                        let tx = px + 16.0;
-                        let tw = (pw - 32.0).max(10.0);
-                        let ty = y + 38.0;
-                        fill_rrect(pm, tx, ty, tw, 8.0, 4.0, rgba([255, 255, 255], 0.12 * a));
-                        let level = app.volume.clamp(0.0, 1.0);
-                        if level > 0.0 {
-                            fill_rrect(pm, tx, ty, (tw * level).max(8.0), 8.0, 4.0, rgba(if app.muted { th.c[8] } else { th.c[2] }, a));
-                        }
-                        let kx = (tx + tw * level).clamp(tx + 4.0, tx + tw - 4.0);
-                        fill_circle(pm, kx, ty + 4.0, 6.0, rgba([255, 255, 255], a));
-                        if hb > hy {
-                            hits.push(Hit { x: px, y: hy, w: pw, h: hb - hy, act: Act::AppVolume(app.id) });
-                        }
+                    if interactive && !active && hb > hy {
+                        hits.push(Hit {
+                            x: px,
+                            y: hy,
+                            w: pw,
+                            h: hb - hy,
+                            act: Act::BindAdd,
+                        });
                     }
-                    y += h + 8.0;
                 }
-            }
-            return;
-        }
-
-        if page == SetPage::Bluetooth {
-            let scanning = cx.dash.bt_scanning;
-            let devices = &cx.dash.bt_devices;
-            let n = devices.len();
-            let device_content = if n > 0 { n as f32 * 56.0 + (n.saturating_sub(1) as f32) * 8.0 } else { 24.0 };
-            let content = 44.0 + 8.0 + device_content;
-            let max_scroll = (content - view_h).max(0.0);
-            let shown = if interactive {
-                self.dash_scroll = self.dash_scroll.clamp(0.0, max_scroll);
-                self.dash_scroll_a.set(self.dash_scroll);
-                self.settings_scroll_shown = self.dash_scroll_a.value().clamp(0.0, max_scroll);
-                self.settings_scroll_shown
-            } else {
-                scroll_in.clamp(0.0, max_scroll)
-            };
-            let mut y = top - shown;
-            let scan_hov = cx.hover == Some(Act::BtScanNow);
-            if y + 44.0 > top - 4.0 && y < top + view_h {
-                let hy = y.max(top);
-                let hb = (y + 44.0).min(top + view_h);
-                fill_rrect(pm, px, y, pw, 44.0, 12.0, rgba([255, 255, 255], if scan_hov { 0.09 } else { 0.06 } * a));
-                if interactive && cx.dash.set_focus == Some(0) {
-                    stroke_rrect(pm, px + 0.5, y + 0.5, pw - 1.0, 43.0, 12.0, 1.5, rgba(accent, a * 0.9));
-                }
-                draw_text(pm, &cx.fonts.regular, 13.0, px + 16.0, y + 22.0, th.c[15], a, if scanning { "Scanning…" } else { "Scan for devices" });
-                if hb > hy {
-                    hits.push(Hit { x: px, y: hy, w: pw, h: hb - hy, act: Act::BtScanNow });
-                }
-            }
-            y += 44.0 + 8.0;
-            if n == 0 {
-                if y + 24.0 > top - 4.0 && y < top + view_h {
-                    text_centered(pm, &cx.fonts.regular, 12.0, px + pw / 2.0, y + 12.0, th.c[8], a, if scanning { "Searching for Bluetooth devices…" } else { "No Bluetooth devices found" });
-                }
-            } else {
-                for (i, dev) in devices.iter().enumerate() {
-                    let h = 56.0;
+                y += add_h + 8.0;
+                let capturing = cx.dash.keybind_key;
+                let cmd_editing = cx.dash.keybind_cmd.as_ref().map(|(i, _, _)| *i);
+                for (i, b) in binds.iter().enumerate() {
+                    let h = 58.0;
                     if y + h > top - 4.0 && y < top + view_h {
                         let hy = y.max(top);
                         let hb = (y + h).min(top + view_h);
-                        let hov = cx.hover == Some(Act::BtDevice(i as u16));
-                        let bg = if dev.connected {
-                            rgba(accent, 0.17 * a)
+                        let hov = cx.hover == Some(Act::BindKey(i as u16))
+                            || cx.hover == Some(Act::BindCmd(i as u16));
+                        let armed = capturing == Some(i);
+                        let editing = cmd_editing == Some(i) && b.command.is_some();
+                        let bg = if armed || editing {
+                            rgba(accent, 0.16 * a)
                         } else if hov {
                             rgba([255, 255, 255], 0.09 * a)
                         } else {
@@ -6277,320 +7004,147 @@ impl Island {
                         };
                         fill_rrect(pm, px, y, pw, h, 12.0, bg);
                         if interactive && cx.dash.set_focus == Some(1 + i) {
-                            stroke_rrect(pm, px + 0.5, y + 0.5, pw - 1.0, h - 1.0, 12.0, 1.5, rgba(accent, a * 0.9));
+                            stroke_rrect(
+                                pm,
+                                px + 0.5,
+                                y + 0.5,
+                                pw - 1.0,
+                                h - 1.0,
+                                12.0,
+                                1.5,
+                                rgba(accent, a * 0.9),
+                            );
                         }
-                        let label = elide(&cx.fonts.regular, 13.0, &dev.name, pw - 32.0 - 80.0);
-                        draw_text(pm, &cx.fonts.regular, 13.0, px + 16.0, y + 21.0, th.c[15], a, &label);
-                        let mut sub = if dev.connected {
-                            "Connected".to_string()
-                        } else if dev.paired {
-                            "Paired".to_string()
+                        if armed {
+                            Self::bold(
+                                pm,
+                                cx,
+                                12.0,
+                                px + 16.0,
+                                y + 20.0,
+                                accent,
+                                a,
+                                "Press keys… (Esc to cancel)",
+                            );
                         } else {
-                            "Available".to_string()
-                        };
-                        if let Some(b) = dev.battery {
-                            sub.push_str(&format!(" · {b}%"));
+                            let key = elide(&cx.fonts.bold, 12.0, &b.key, pw - 32.0);
+                            Self::bold(pm, cx, 12.0, px + 16.0, y + 20.0, th.c[15], a, &key);
                         }
-                        draw_text(pm, &cx.fonts.regular, 11.0, px + 16.0, y + 39.0, th.c[8], a * 0.95, &sub);
-                        let val = if dev.connected { "Disconnect" } else if dev.paired { "Connect" } else { "Pair" };
-                        let vw = text_width(&cx.fonts.regular, 11.0, val);
-                        draw_text(pm, &cx.fonts.regular, 11.0, px + pw - 16.0 - vw, y + 21.0, if dev.connected { th.c[2] } else { th.c[8] }, a, val);
-                        if hb > hy {
-                            hits.push(Hit { x: px, y: hy, w: pw, h: hb - hy, act: Act::BtDevice(i as u16) });
+                        if editing {
+                            if let Some((_, buf, edit)) = &cx.dash.keybind_cmd {
+                                let chars: Vec<char> = buf.chars().collect();
+                                let cursor = edit.cursor.min(chars.len());
+                                let max_w = pw - 32.0;
+                                let (start, end) = crate::input::visible_range(
+                                    &chars,
+                                    cursor,
+                                    &cx.fonts.regular,
+                                    11.5,
+                                    max_w,
+                                );
+                                if let Some((sa, sb)) = edit.selection(buf) {
+                                    let va = sa.max(start);
+                                    let vb = sb.min(end);
+                                    if vb > va {
+                                        let sx = px
+                                            + 16.0
+                                            + crate::input::width_range(
+                                                &chars,
+                                                start,
+                                                va,
+                                                &cx.fonts.regular,
+                                                11.5,
+                                            );
+                                        let sw = crate::input::width_range(
+                                            &chars,
+                                            va,
+                                            vb,
+                                            &cx.fonts.regular,
+                                            11.5,
+                                        );
+                                        fill_rect(
+                                            pm,
+                                            sx,
+                                            y + 32.0,
+                                            sw,
+                                            15.0,
+                                            rgba(th.c[4], 0.32 * a),
+                                        );
+                                    }
+                                }
+                                let shown: String = chars[start..end].iter().collect();
+                                draw_text(
+                                    pm,
+                                    &cx.fonts.regular,
+                                    11.5,
+                                    px + 16.0,
+                                    y + 44.0,
+                                    th.c[15],
+                                    a,
+                                    &shown,
+                                );
+                                let cxp = px
+                                    + 16.0
+                                    + crate::input::width_range(
+                                        &chars,
+                                        start,
+                                        cursor,
+                                        &cx.fonts.regular,
+                                        11.5,
+                                    );
+                                line(
+                                    pm,
+                                    cxp + 0.5,
+                                    y + 33.0,
+                                    cxp + 0.5,
+                                    y + 47.0,
+                                    1.2,
+                                    rgba(th.c[15], a * 0.8),
+                                );
+                            }
+                        } else {
+                            let sub = elide(&cx.fonts.regular, 11.0, &b.action, pw - 32.0);
+                            draw_text(
+                                pm,
+                                &cx.fonts.regular,
+                                11.0,
+                                px + 16.0,
+                                y + 42.0,
+                                th.c[8],
+                                a * 0.95,
+                                &sub,
+                            );
+                        }
+                        if interactive && hb > hy {
+                            let mid = y + h / 2.0;
+                            let top_end = mid.min(hb);
+                            if top_end > hy {
+                                hits.push(Hit {
+                                    x: px,
+                                    y: hy,
+                                    w: pw,
+                                    h: top_end - hy,
+                                    act: Act::BindKey(i as u16),
+                                });
+                            }
+                            if b.command.is_some() {
+                                let bot_start = mid.max(hy);
+                                if hb > bot_start {
+                                    hits.push(Hit {
+                                        x: px,
+                                        y: bot_start,
+                                        w: pw,
+                                        h: hb - bot_start,
+                                        act: Act::BindCmd(i as u16),
+                                    });
+                                }
+                            }
                         }
                     }
                     y += h + 8.0;
                 }
-            }
-            return;
-        }
-
-        if page == SetPage::Keybinds {
-            let binds = &cx.dash.keybinds;
-            let n = binds.len();
-            if n == 0 {
-                text_centered(
-                    pm,
-                    &cx.fonts.regular,
-                    13.0,
-                    px + pw / 2.0,
-                    top + view_h / 2.0,
-                    th.c[8],
-                    a,
-                    "No keybinds found in keybinds.lua",
-                );
                 return;
             }
-            let add_h = match cx.dash.keybind_add {
-                Some(crate::dash::KeybindAdd::Cmd { .. }) => 58.0,
-                _ => 44.0,
-            };
-            let content = add_h + 8.0 + n as f32 * 58.0 + (n.saturating_sub(1) as f32) * 8.0;
-            let max_scroll = (content - view_h).max(0.0);
-            let shown = if interactive {
-                self.dash_scroll = self.dash_scroll.clamp(0.0, max_scroll);
-                self.dash_scroll_a.set(self.dash_scroll);
-                self.settings_scroll_shown = self.dash_scroll_a.value().clamp(0.0, max_scroll);
-                self.settings_scroll_shown
-            } else {
-                scroll_in.clamp(0.0, max_scroll)
-            };
-            let mut y = top - shown;
-            if y + add_h > top - 4.0 && y < top + view_h {
-                let hy = y.max(top);
-                let hb = (y + add_h).min(top + view_h);
-                let hov = cx.hover == Some(Act::BindAdd);
-                let active = cx.dash.keybind_add.is_some();
-                let bg = if active {
-                    rgba(accent, 0.16 * a)
-                } else if hov {
-                    rgba([255, 255, 255], 0.09 * a)
-                } else {
-                    rgba([255, 255, 255], 0.06 * a)
-                };
-                fill_rrect(pm, px, y, pw, add_h, 12.0, bg);
-                if interactive && cx.dash.set_focus == Some(0) {
-                    stroke_rrect(pm, px + 0.5, y + 0.5, pw - 1.0, add_h - 1.0, 12.0, 1.5, rgba(accent, a * 0.9));
-                }
-                match &cx.dash.keybind_add {
-                    None => {
-                        Self::bold(pm, cx, 13.0, px + 16.0, y + 26.0, accent, a, "+ Add keybind");
-                    }
-                    Some(crate::dash::KeybindAdd::Key) => {
-                        Self::bold(pm, cx, 13.0, px + 16.0, y + 26.0, accent, a, "Press shortcut… (Esc to cancel)");
-                    }
-                    Some(crate::dash::KeybindAdd::Cmd { key, buf, edit }) => {
-                        let k = elide(&cx.fonts.bold, 12.0, key, pw - 32.0);
-                        Self::bold(pm, cx, 12.0, px + 16.0, y + 20.0, th.c[15], a, &k);
-                        if buf.is_empty() {
-                            draw_text(
-                                pm,
-                                &cx.fonts.regular,
-                                11.5,
-                                px + 16.0,
-                                y + 44.0,
-                                th.c[8],
-                                a * 0.9,
-                                "Command to run… (Enter saves, Esc cancels)",
-                            );
-                            line(
-                                pm,
-                                px + 15.5,
-                                y + 33.0,
-                                px + 15.5,
-                                y + 47.0,
-                                1.2,
-                                rgba(th.c[15], a * 0.8),
-                            );
-                        } else {
-                            let chars: Vec<char> = buf.chars().collect();
-                            let cursor = edit.cursor.min(chars.len());
-                            let max_w = pw - 32.0;
-                            let (start, end) = crate::input::visible_range(
-                                &chars,
-                                cursor,
-                                &cx.fonts.regular,
-                                11.5,
-                                max_w,
-                            );
-                            if let Some((sa, sb)) = edit.selection(buf) {
-                                let va = sa.max(start);
-                                let vb = sb.min(end);
-                                if vb > va {
-                                    let sx = px + 16.0
-                                        + crate::input::width_range(
-                                            &chars,
-                                            start,
-                                            va,
-                                            &cx.fonts.regular,
-                                            11.5,
-                                        );
-                                    let sw = crate::input::width_range(
-                                        &chars,
-                                        va,
-                                        vb,
-                                        &cx.fonts.regular,
-                                        11.5,
-                                    );
-                                    fill_rect(pm, sx, y + 32.0, sw, 15.0, rgba(th.c[4], 0.32 * a));
-                                }
-                            }
-                            let shown: String = chars[start..end].iter().collect();
-                            draw_text(
-                                pm,
-                                &cx.fonts.regular,
-                                11.5,
-                                px + 16.0,
-                                y + 44.0,
-                                th.c[15],
-                                a,
-                                &shown,
-                            );
-                            let cxp = px + 16.0
-                                + crate::input::width_range(
-                                    &chars,
-                                    start,
-                                    cursor,
-                                    &cx.fonts.regular,
-                                    11.5,
-                                );
-                            line(
-                                pm,
-                                cxp + 0.5,
-                                y + 33.0,
-                                cxp + 0.5,
-                                y + 47.0,
-                                1.2,
-                                rgba(th.c[15], a * 0.8),
-                            );
-                        }
-                    }
-                }
-                if interactive && !active && hb > hy {
-                    hits.push(Hit {
-                        x: px,
-                        y: hy,
-                        w: pw,
-                        h: hb - hy,
-                        act: Act::BindAdd,
-                    });
-                }
-            }
-            y += add_h + 8.0;
-            let capturing = cx.dash.keybind_key;
-            let cmd_editing = cx.dash.keybind_cmd.as_ref().map(|(i, _, _)| *i);
-            for (i, b) in binds.iter().enumerate() {
-                let h = 58.0;
-                if y + h > top - 4.0 && y < top + view_h {
-                    let hy = y.max(top);
-                    let hb = (y + h).min(top + view_h);
-                    let hov = cx.hover == Some(Act::BindKey(i as u16))
-                        || cx.hover == Some(Act::BindCmd(i as u16));
-                    let armed = capturing == Some(i);
-                    let editing = cmd_editing == Some(i) && b.command.is_some();
-                    let bg = if armed || editing {
-                        rgba(accent, 0.16 * a)
-                    } else if hov {
-                        rgba([255, 255, 255], 0.09 * a)
-                    } else {
-                        rgba([255, 255, 255], 0.05 * a)
-                    };
-                    fill_rrect(pm, px, y, pw, h, 12.0, bg);
-                    if interactive && cx.dash.set_focus == Some(1 + i) {
-                        stroke_rrect(pm, px + 0.5, y + 0.5, pw - 1.0, h - 1.0, 12.0, 1.5, rgba(accent, a * 0.9));
-                    }
-                    if armed {
-                        Self::bold(pm, cx, 12.0, px + 16.0, y + 20.0, accent, a, "Press keys… (Esc to cancel)");
-                    } else {
-                        let key = elide(&cx.fonts.bold, 12.0, &b.key, pw - 32.0);
-                        Self::bold(pm, cx, 12.0, px + 16.0, y + 20.0, th.c[15], a, &key);
-                    }
-                    if editing {
-                        if let Some((_, buf, edit)) = &cx.dash.keybind_cmd {
-                            let chars: Vec<char> = buf.chars().collect();
-                            let cursor = edit.cursor.min(chars.len());
-                            let max_w = pw - 32.0;
-                            let (start, end) = crate::input::visible_range(
-                                &chars,
-                                cursor,
-                                &cx.fonts.regular,
-                                11.5,
-                                max_w,
-                            );
-                            if let Some((sa, sb)) = edit.selection(buf) {
-                                let va = sa.max(start);
-                                let vb = sb.min(end);
-                                if vb > va {
-                                    let sx = px + 16.0
-                                        + crate::input::width_range(
-                                            &chars,
-                                            start,
-                                            va,
-                                            &cx.fonts.regular,
-                                            11.5,
-                                        );
-                                    let sw = crate::input::width_range(
-                                        &chars,
-                                        va,
-                                        vb,
-                                        &cx.fonts.regular,
-                                        11.5,
-                                    );
-                                    fill_rect(pm, sx, y + 32.0, sw, 15.0, rgba(th.c[4], 0.32 * a));
-                                }
-                            }
-                            let shown: String = chars[start..end].iter().collect();
-                            draw_text(
-                                pm,
-                                &cx.fonts.regular,
-                                11.5,
-                                px + 16.0,
-                                y + 44.0,
-                                th.c[15],
-                                a,
-                                &shown,
-                            );
-                            let cxp = px + 16.0
-                                + crate::input::width_range(
-                                    &chars,
-                                    start,
-                                    cursor,
-                                    &cx.fonts.regular,
-                                    11.5,
-                                );
-                            line(
-                                pm,
-                                cxp + 0.5,
-                                y + 33.0,
-                                cxp + 0.5,
-                                y + 47.0,
-                                1.2,
-                                rgba(th.c[15], a * 0.8),
-                            );
-                        }
-                    } else {
-                        let sub = elide(&cx.fonts.regular, 11.0, &b.action, pw - 32.0);
-                        draw_text(
-                            pm,
-                            &cx.fonts.regular,
-                            11.0,
-                            px + 16.0,
-                            y + 42.0,
-                            th.c[8],
-                            a * 0.95,
-                            &sub,
-                        );
-                    }
-                    if interactive && hb > hy {
-                        let mid = y + h / 2.0;
-                        let top_end = mid.min(hb);
-                        if top_end > hy {
-                            hits.push(Hit {
-                                x: px,
-                                y: hy,
-                                w: pw,
-                                h: top_end - hy,
-                                act: Act::BindKey(i as u16),
-                            });
-                        }
-                        if b.command.is_some() {
-                            let bot_start = mid.max(hy);
-                            if hb > bot_start {
-                                hits.push(Hit {
-                                    x: px,
-                                    y: bot_start,
-                                    w: pw,
-                                    h: hb - bot_start,
-                                    act: Act::BindCmd(i as u16),
-                                });
-                            }
-                        }
-                    }
-                }
-                y += h + 8.0;
-            }
-            return;
-        }
         }
 
         // rows (drawn before the header cover so scrolled rows slide under it)
@@ -6628,8 +7182,7 @@ impl Island {
                 row.kind,
                 crate::config::RowKind::Section | crate::config::RowKind::Info
             );
-            let focused =
-                interactive && focusable && cx.dash.set_focus == Some(focus_i);
+            let focused = interactive && focusable && cx.dash.set_focus == Some(focus_i);
             if focusable {
                 focus_i += 1;
             }
@@ -6653,7 +7206,6 @@ impl Island {
             }
             y += h + 8.0;
         }
-
     }
 
     /// Search input drawn at the right of the Settings content header.
@@ -6674,14 +7226,29 @@ impl Island {
         let y = iy + 17.0;
         let editing = cx.dash.set_search_edit;
         let hov = cx.hover == Some(Act::SettingsSearch);
-        let bg = if editing { 0.10 } else if hov { 0.08 } else { 0.06 };
+        let bg = if editing {
+            0.10
+        } else if hov {
+            0.08
+        } else {
+            0.06
+        };
         fill_rrect(pm, x, y, w, h, 10.0, rgba([255, 255, 255], bg * a));
         let (bc, ba) = if editing {
             (th.c[4], a * 0.85)
         } else {
             ([255, 255, 255], a * 0.12)
         };
-        stroke_rrect(pm, x + 0.5, y + 0.5, w - 1.0, h - 1.0, 10.0, 1.0, rgba(bc, ba));
+        stroke_rrect(
+            pm,
+            x + 0.5,
+            y + 0.5,
+            w - 1.0,
+            h - 1.0,
+            10.0,
+            1.0,
+            rgba(bc, ba),
+        );
         let ic = rgba(th.c[8], a);
         arc_stroke(pm, x + 16.0, y + 14.0, 4.0, 0.0, 360.0, 1.5, ic);
         line(pm, x + 19.0, y + 17.0, x + 22.0, y + 20.0, 1.5, ic);
@@ -6699,15 +7266,7 @@ impl Island {
                 "Search settings",
             );
             if editing {
-                line(
-                    pm,
-                    tx,
-                    y + 8.0,
-                    tx,
-                    y + 22.0,
-                    1.2,
-                    rgba(th.c[15], a * 0.8),
-                );
+                line(pm, tx, y + 8.0, tx, y + 22.0, 1.2, rgba(th.c[15], a * 0.8));
             }
         } else {
             let chars: Vec<char> = cx.dash.set_search.chars().collect();
@@ -6910,637 +7469,619 @@ impl Island {
         let th = cx.theme;
         let green = th.c[2];
         let hint = row.hint;
-                match row.kind {
-                    crate::config::RowKind::Section => {
-                        Self::bold(pm, cx, 10.0, px + 2.0, y + 8.0, th.c[8], a, row.label);
-                    }
-                    crate::config::RowKind::Toggle => {
-                        let hov = cx.hover == Some(Act::SetToggle(row.id));
-                        let bg = if hov { 0.09 } else { 0.05 };
-                        fill_rrect(pm, px, y, pw, h, 12.0, rgba([255, 255, 255], bg * a));
-                        let ty = if hint.is_empty() { y + h / 2.0 } else { y + 20.0 };
-                        draw_text(
-                            pm,
-                            &cx.fonts.regular,
-                            13.0,
-                            px + 16.0,
-                            ty,
-                            th.c[15],
-                            a,
-                            row.label,
-                        );
-                        if !hint.is_empty() {
-                            let max_w = (pw - 16.0 - 16.0 - 58.0).max(20.0);
-                            let shown = elide(&cx.fonts.regular, 11.0, hint, max_w);
-                            draw_text(
-                                pm,
-                                &cx.fonts.regular,
-                                11.0,
-                                px + 16.0,
-                                y + 38.0,
-                                th.c[8],
-                                a * 0.95,
-                                &shown,
-                            );
-                        }
-                        let knob = match row.id {
-                            crate::config::T_WIFI => self.toggles[0].value(),
-                            crate::config::T_BT => self.toggles[1].value(),
-                            crate::config::T_AIRPLANE => self.toggles[3].value(),
-                            crate::config::T_GTK => self.toggles[4].value(),
-                            crate::config::T_MIC_MUTE => self.toggles[5].value(),
-                            crate::config::T_ANIM => self.toggles[6].value(),
-                            crate::config::T_BLUR => self.toggles[7].value(),
-                            crate::config::T_NATURAL_SCROLL => self.toggles[8].value(),
-                            crate::config::T_TAP_CLICK => self.toggles[9].value(),
-                            crate::config::T_NTP => self.toggles[10].value(),
-                            crate::config::T_MUTE => self.knob_mute.value(),
-                            id => self
-                                .knob_set
-                                .get(id as usize)
-                                .map(|t| t.value())
-                                .unwrap_or(0.0),
-                        };
-                        draw_toggle(pm, px + pw - 16.0 - 38.0, y + (h - 22.0) / 2.0, knob, green, a);
-                        if hb > hy {
-                            hits.push(Hit {
-                                x: px,
-                                y: hy,
-                                w: pw,
-                                h: hb - hy,
-                                act: Act::SetToggle(row.id),
-                            });
-                        }
-                    }
-                    crate::config::RowKind::Choice => {
-                        let hov = cx.hover == Some(Act::SetChoice(row.id));
-                        let bg = if hov { 0.09 } else { 0.05 };
-                        fill_rrect(pm, px, y, pw, h, 12.0, rgba([255, 255, 255], bg * a));
-                        let ty = if hint.is_empty() { y + h / 2.0 } else { y + 20.0 };
-                        draw_text(
-                            pm,
-                            &cx.fonts.regular,
-                            13.0,
-                            px + 16.0,
-                            ty,
-                            th.c[15],
-                            a,
-                            row.label,
-                        );
-                        if !hint.is_empty() {
-                            let max_w = (pw - 16.0 - 16.0 - 150.0).max(20.0);
-                            let shown = elide(&cx.fonts.regular, 11.0, hint, max_w);
-                            draw_text(
-                                pm,
-                                &cx.fonts.regular,
-                                11.0,
-                                px + 16.0,
-                                y + 38.0,
-                                th.c[8],
-                                a * 0.95,
-                                &shown,
-                            );
-                        }
-                        let val = crate::config::choice_get(cx.cfg, row.id);
-                        let vw = text_width(&cx.fonts.bold, 12.0, &val);
-                        let bw = vw + 28.0;
-                        let bx = px + pw - 16.0 - bw;
-                        let by = y + (h - 24.0) / 2.0;
-                        fill_rrect(
-                            pm,
-                            bx,
-                            by,
-                            bw,
-                            24.0,
-                            12.0,
-                            rgba([255, 255, 255], 0.08 * a),
-                        );
-                        stroke_rrect(
-                            pm,
-                            bx + 0.5,
-                            by + 0.5,
-                            bw - 1.0,
-                            23.0,
-                            12.0,
-                            1.0,
-                            rgba([255, 255, 255], 0.12 * a),
-                        );
-                        Self::bold(pm, cx, 12.0, bx + 10.0, by + 12.0, th.c[15], a, &val);
-                        chevron(pm, bx + bw - 9.0, by + 12.0, 3.0, false, rgba(th.c[8], a));
-                        if hb > hy {
-                            hits.push(Hit {
-                                x: px,
-                                y: hy,
-                                w: pw,
-                                h: hb - hy,
-                                act: Act::SetChoice(row.id),
-                            });
-                        }
-                    }
-                    crate::config::RowKind::Text => {
-                        let hov = cx.hover == Some(Act::SetText(row.id));
-                        let bg = if hov { 0.09 } else { 0.05 };
-                        fill_rrect(pm, px, y, pw, 58.0, 12.0, rgba([255, 255, 255], bg * a));
-                        draw_text(
-                            pm,
-                            &cx.fonts.regular,
-                            11.0,
-                            px + 16.0,
-                            y + 12.0,
-                            th.c[8],
-                            a,
-                            row.label,
-                        );
-                        let bx = px + 16.0;
-                        let bw = pw - 32.0;
-                        let by = y + 22.0;
-                        fill_rrect(pm, bx, by, bw, 28.0, 8.0, rgba([255, 255, 255], 0.08 * a));
-                        let editing = cx.dash.set_edit == Some(row.id);
-                        let border = if editing { th.c[4] } else { [255, 255, 255] };
-                        let ba = if editing { a } else { 0.12 * a };
-                        stroke_rrect(
-                            pm,
-                            bx + 0.5,
-                            by + 0.5,
-                            bw - 1.0,
-                            27.0,
-                            8.0,
-                            1.0,
-                            rgba(border, ba),
-                        );
-                        let tx = bx + 10.0;
-                        let max_w = bw - 20.0;
-                        if editing {
-                            let chars: Vec<char> = cx.dash.set_buf.chars().collect();
-                            let cursor = cx.dash.set_buf_edit.cursor.min(chars.len());
-                            let (start, end) = crate::input::visible_range(
-                                &chars,
-                                cursor,
-                                &cx.fonts.regular,
-                                12.0,
-                                max_w,
-                            );
-                            if let Some((sa, sb)) = cx.dash.set_buf_edit.selection(&cx.dash.set_buf) {
-                                let va = sa.max(start);
-                                let vb = sb.min(end);
-                                if vb > va {
-                                    let sx = tx
-                                        + crate::input::width_range(
-                                            &chars,
-                                            start,
-                                            va,
-                                            &cx.fonts.regular,
-                                            12.0,
-                                        );
-                                    let sw = crate::input::width_range(
-                                        &chars,
-                                        va,
-                                        vb,
-                                        &cx.fonts.regular,
-                                        12.0,
-                                    );
-                                    fill_rect(pm, sx, by + 7.0, sw, 14.0, rgba(th.c[4], 0.32 * a));
-                                }
-                            }
-                            let shown: String = chars[start..end].iter().collect();
-                            draw_text(
-                                pm,
-                                &cx.fonts.regular,
-                                12.0,
-                                tx,
-                                by + 14.0,
-                                th.c[15],
-                                a,
-                                &shown,
-                            );
-                            let cxp = tx
+        match row.kind {
+            crate::config::RowKind::Section => {
+                Self::bold(pm, cx, 10.0, px + 2.0, y + 8.0, th.c[8], a, row.label);
+            }
+            crate::config::RowKind::Toggle => {
+                let hov = cx.hover == Some(Act::SetToggle(row.id));
+                let bg = if hov { 0.09 } else { 0.05 };
+                fill_rrect(pm, px, y, pw, h, 12.0, rgba([255, 255, 255], bg * a));
+                let ty = if hint.is_empty() {
+                    y + h / 2.0
+                } else {
+                    y + 20.0
+                };
+                draw_text(
+                    pm,
+                    &cx.fonts.regular,
+                    13.0,
+                    px + 16.0,
+                    ty,
+                    th.c[15],
+                    a,
+                    row.label,
+                );
+                if !hint.is_empty() {
+                    let max_w = (pw - 16.0 - 16.0 - 58.0).max(20.0);
+                    let shown = elide(&cx.fonts.regular, 11.0, hint, max_w);
+                    draw_text(
+                        pm,
+                        &cx.fonts.regular,
+                        11.0,
+                        px + 16.0,
+                        y + 38.0,
+                        th.c[8],
+                        a * 0.95,
+                        &shown,
+                    );
+                }
+                let knob = match row.id {
+                    crate::config::T_WIFI => self.toggles[0].value(),
+                    crate::config::T_BT => self.toggles[1].value(),
+                    crate::config::T_AIRPLANE => self.toggles[3].value(),
+                    crate::config::T_GTK => self.toggles[4].value(),
+                    crate::config::T_MIC_MUTE => self.toggles[5].value(),
+                    crate::config::T_ANIM => self.toggles[6].value(),
+                    crate::config::T_BLUR => self.toggles[7].value(),
+                    crate::config::T_NATURAL_SCROLL => self.toggles[8].value(),
+                    crate::config::T_TAP_CLICK => self.toggles[9].value(),
+                    crate::config::T_NTP => self.toggles[10].value(),
+                    crate::config::T_MUTE => self.knob_mute.value(),
+                    id => self
+                        .knob_set
+                        .get(id as usize)
+                        .map(|t| t.value())
+                        .unwrap_or(0.0),
+                };
+                draw_toggle(
+                    pm,
+                    px + pw - 16.0 - 38.0,
+                    y + (h - 22.0) / 2.0,
+                    knob,
+                    green,
+                    a,
+                );
+                if hb > hy {
+                    hits.push(Hit {
+                        x: px,
+                        y: hy,
+                        w: pw,
+                        h: hb - hy,
+                        act: Act::SetToggle(row.id),
+                    });
+                }
+            }
+            crate::config::RowKind::Choice => {
+                let hov = cx.hover == Some(Act::SetChoice(row.id));
+                let bg = if hov { 0.09 } else { 0.05 };
+                fill_rrect(pm, px, y, pw, h, 12.0, rgba([255, 255, 255], bg * a));
+                let ty = if hint.is_empty() {
+                    y + h / 2.0
+                } else {
+                    y + 20.0
+                };
+                draw_text(
+                    pm,
+                    &cx.fonts.regular,
+                    13.0,
+                    px + 16.0,
+                    ty,
+                    th.c[15],
+                    a,
+                    row.label,
+                );
+                if !hint.is_empty() {
+                    let max_w = (pw - 16.0 - 16.0 - 150.0).max(20.0);
+                    let shown = elide(&cx.fonts.regular, 11.0, hint, max_w);
+                    draw_text(
+                        pm,
+                        &cx.fonts.regular,
+                        11.0,
+                        px + 16.0,
+                        y + 38.0,
+                        th.c[8],
+                        a * 0.95,
+                        &shown,
+                    );
+                }
+                let val = crate::config::choice_get(cx.cfg, row.id);
+                let vw = text_width(&cx.fonts.bold, 12.0, &val);
+                let bw = vw + 28.0;
+                let bx = px + pw - 16.0 - bw;
+                let by = y + (h - 24.0) / 2.0;
+                fill_rrect(pm, bx, by, bw, 24.0, 12.0, rgba([255, 255, 255], 0.08 * a));
+                stroke_rrect(
+                    pm,
+                    bx + 0.5,
+                    by + 0.5,
+                    bw - 1.0,
+                    23.0,
+                    12.0,
+                    1.0,
+                    rgba([255, 255, 255], 0.12 * a),
+                );
+                Self::bold(pm, cx, 12.0, bx + 10.0, by + 12.0, th.c[15], a, &val);
+                chevron(pm, bx + bw - 9.0, by + 12.0, 3.0, false, rgba(th.c[8], a));
+                if hb > hy {
+                    hits.push(Hit {
+                        x: px,
+                        y: hy,
+                        w: pw,
+                        h: hb - hy,
+                        act: Act::SetChoice(row.id),
+                    });
+                }
+            }
+            crate::config::RowKind::Text => {
+                let hov = cx.hover == Some(Act::SetText(row.id));
+                let bg = if hov { 0.09 } else { 0.05 };
+                fill_rrect(pm, px, y, pw, 58.0, 12.0, rgba([255, 255, 255], bg * a));
+                draw_text(
+                    pm,
+                    &cx.fonts.regular,
+                    11.0,
+                    px + 16.0,
+                    y + 12.0,
+                    th.c[8],
+                    a,
+                    row.label,
+                );
+                let bx = px + 16.0;
+                let bw = pw - 32.0;
+                let by = y + 22.0;
+                fill_rrect(pm, bx, by, bw, 28.0, 8.0, rgba([255, 255, 255], 0.08 * a));
+                let editing = cx.dash.set_edit == Some(row.id);
+                let border = if editing { th.c[4] } else { [255, 255, 255] };
+                let ba = if editing { a } else { 0.12 * a };
+                stroke_rrect(
+                    pm,
+                    bx + 0.5,
+                    by + 0.5,
+                    bw - 1.0,
+                    27.0,
+                    8.0,
+                    1.0,
+                    rgba(border, ba),
+                );
+                let tx = bx + 10.0;
+                let max_w = bw - 20.0;
+                if editing {
+                    let chars: Vec<char> = cx.dash.set_buf.chars().collect();
+                    let cursor = cx.dash.set_buf_edit.cursor.min(chars.len());
+                    let (start, end) =
+                        crate::input::visible_range(&chars, cursor, &cx.fonts.regular, 12.0, max_w);
+                    if let Some((sa, sb)) = cx.dash.set_buf_edit.selection(&cx.dash.set_buf) {
+                        let va = sa.max(start);
+                        let vb = sb.min(end);
+                        if vb > va {
+                            let sx = tx
                                 + crate::input::width_range(
                                     &chars,
                                     start,
-                                    cursor,
+                                    va,
                                     &cx.fonts.regular,
                                     12.0,
                                 );
-                            line(
-                                pm,
-                                cxp + 0.5,
-                                by + 7.0,
-                                cxp + 0.5,
-                                by + 21.0,
-                                1.2,
-                                rgba(th.c[15], a * 0.8),
-                            );
-                        } else if row.id == crate::config::X_THEME_INSTALL {
-                            let (text, col) = if cx.dash.theme_install_busy {
-                                ("Installing…".to_string(), th.c[4])
-                            } else if !cx.dash.theme_install_status.is_empty() {
-                                let col = if cx.dash.theme_install_status.starts_with("Failed") {
-                                    th.c[1]
-                                } else if cx.dash.theme_install_status.starts_with("Installed") {
-                                    th.c[2]
-                                } else {
-                                    th.c[8]
-                                };
-                                (cx.dash.theme_install_status.clone(), col)
-                            } else {
-                                (
-                                    "Path or URL to a theme archive (.zip / .tar.gz)".to_string(),
-                                    th.c[8],
-                                )
-                            };
-                            let shown = elide(&cx.fonts.regular, 12.0, &text, max_w);
-                            draw_text(
-                                pm,
-                                &cx.fonts.regular,
-                                12.0,
-                                tx,
-                                by + 14.0,
-                                col,
-                                a,
-                                &shown,
-                            );
+                            let sw =
+                                crate::input::width_range(&chars, va, vb, &cx.fonts.regular, 12.0);
+                            fill_rect(pm, sx, by + 7.0, sw, 14.0, rgba(th.c[4], 0.32 * a));
+                        }
+                    }
+                    let shown: String = chars[start..end].iter().collect();
+                    draw_text(
+                        pm,
+                        &cx.fonts.regular,
+                        12.0,
+                        tx,
+                        by + 14.0,
+                        th.c[15],
+                        a,
+                        &shown,
+                    );
+                    let cxp = tx
+                        + crate::input::width_range(&chars, start, cursor, &cx.fonts.regular, 12.0);
+                    line(
+                        pm,
+                        cxp + 0.5,
+                        by + 7.0,
+                        cxp + 0.5,
+                        by + 21.0,
+                        1.2,
+                        rgba(th.c[15], a * 0.8),
+                    );
+                } else if row.id == crate::config::X_THEME_INSTALL {
+                    let (text, col) = if cx.dash.theme_install_busy {
+                        ("Installing…".to_string(), th.c[4])
+                    } else if !cx.dash.theme_install_status.is_empty() {
+                        let col = if cx.dash.theme_install_status.starts_with("Failed") {
+                            th.c[1]
+                        } else if cx.dash.theme_install_status.starts_with("Installed") {
+                            th.c[2]
                         } else {
-                            let val = crate::config::text_get(cx.cfg, row.id);
-                            let shown = elide_start(&cx.fonts.regular, 12.0, &val, max_w);
-                            draw_text(
-                                pm,
-                                &cx.fonts.regular,
-                                12.0,
-                                tx,
-                                by + 14.0,
-                                th.c[15],
-                                a,
-                                &shown,
-                            );
-                        }
-                        if hb > hy {
-                            hits.push(Hit {
-                                x: px,
-                                y: hy,
-                                w: pw,
-                                h: hb - hy,
-                                act: Act::SetText(row.id),
-                            });
-                        }
-                    }
-                    crate::config::RowKind::Slider => {
-                        let (kind, dmin, dmax, unit) = match row.id {
-                            crate::config::S_BRIGHT => (0u8, 0.0, 100.0, "%"),
-                            crate::config::S_VOLUME => (1u8, 0.0, 100.0, "%"),
-                            crate::config::S_GAPS => (2u8, 0.0, crate::hypr::GAPS_MAX, " px"),
-                            crate::config::S_ROUNDING => {
-                                (3u8, 0.0, crate::hypr::ROUNDING_MAX, " px")
-                            }
-                            crate::config::S_MIC_VOLUME => (4u8, 0.0, 100.0, "%"),
-                            crate::config::S_CURSOR => (5u8, crate::sys::CURSOR_MIN, crate::sys::CURSOR_MAX, " px"),
-                            crate::config::S_ACTIVE_OPACITY => (6u8, 50.0, 100.0, "%"),
-                            crate::config::S_INACTIVE_OPACITY => (7u8, 20.0, 100.0, "%"),
-                            crate::config::S_BORDER => (8u8, 0.0, crate::hypr::BORDER_MAX, " px"),
-                            crate::config::S_POINTER_SENS => (
-                                9u8,
-                                crate::hypr::SENSITIVITY_MIN,
-                                crate::hypr::SENSITIVITY_MAX,
-                                "",
-                            ),
-                            crate::config::S_REPEAT_RATE => (
-                                10u8,
-                                crate::hypr::REPEAT_RATE_MIN,
-                                crate::hypr::REPEAT_RATE_MAX,
-                                " Hz",
-                            ),
-                            crate::config::S_REPEAT_DELAY => (
-                                11u8,
-                                crate::hypr::REPEAT_DELAY_MIN,
-                                crate::hypr::REPEAT_DELAY_MAX,
-                                " ms",
-                            ),
-                            _ => (1u8, 0.0, 100.0, "%"),
+                            th.c[8]
                         };
-                        let hov = cx.hover == Some(Act::Slider(kind));
-                        let bg = if hov { 0.09 } else { 0.05 };
-                        fill_rrect(pm, px, y, pw, h, 12.0, rgba([255, 255, 255], bg * a));
-                        let level = match kind {
-                            0 => self.sl_bright.value(),
-                            1 => self.sl_vol.value(),
-                            2 => self.sl_gaps.value(),
-                            3 => self.sl_rounding.value(),
-                            4 => self.sl_mic.value(),
-                            5 => self.sl_cursor.value(),
-                            6 => self.sl_active_opacity.value(),
-                            7 => self.sl_inactive_opacity.value(),
-                            8 => self.sl_border.value(),
-                            9 => self.sl_sensitivity.value(),
-                            10 => self.sl_repeat_rate.value(),
-                            _ => self.sl_repeat_delay.value(),
-                        };
-                        let level = level.clamp(0.0, 1.0);
-                        draw_text(
-                            pm,
-                            &cx.fonts.regular,
-                            13.0,
-                            px + 16.0,
-                            y + 20.0,
-                            th.c[15],
-                            a,
-                            row.label,
-                        );
-                        let muted_here = (kind == 1 && cx.muted)
-                            || (kind == 4 && cx.dash.audio.mic_muted);
-                        let val = if muted_here {
-                            "Muted".to_string()
-                        } else if kind == 9 {
-                            format!("{:+.2}", dmin + level * (dmax - dmin))
-                        } else {
-                            format!(
-                                "{}{}",
-                                (dmin + level * (dmax - dmin)).round() as i32,
-                                unit
-                            )
-                        };
-                        let vw = text_width(&cx.fonts.bold, 12.0, &val);
-                        Self::bold(pm, cx, 12.0, px + pw - 16.0 - vw, y + 20.0, th.c[15], a, &val);
-                        let tx = px + 16.0;
-                        let tw = (pw - 32.0).max(10.0);
-                        let ty = y + 36.0;
-                        let bar_h = 8.0;
-                        fill_rrect(
-                            pm,
-                            tx,
-                            ty,
-                            tw,
-                            bar_h,
-                            bar_h / 2.0,
-                            rgba([255, 255, 255], 0.12 * a),
-                        );
-                        if level > 0.0 {
-                            let fill = (tw * level).max(bar_h);
-                            let fill_col = if muted_here { th.c[8] } else { th.c[2] };
-                            fill_rrect(
-                                pm,
-                                tx,
-                                ty,
-                                fill,
-                                bar_h,
-                                bar_h / 2.0,
-                                rgba(fill_col, a),
-                            );
-                        }
-                        let kx = (tx + tw * level).clamp(tx + 4.0, tx + tw - 4.0);
-                        fill_circle(pm, kx, ty + bar_h / 2.0, 6.0, rgba([255, 255, 255], a));
-                        if hb > hy {
-                            hits.push(Hit {
-                                x: tx - 4.0,
-                                y: hy,
-                                w: tw + 8.0,
-                                h: hb - hy,
-                                act: Act::Slider(kind),
-                            });
-                        }
-                    }
-                    crate::config::RowKind::Action => {
-                        let hov = cx.hover == Some(Act::SetAction(row.id));
-                        let armed = cx.dash.set_armed == Some(row.id);
-                        let bg = if armed {
-                            rgba(th.c[1], 0.14 * a)
-                        } else {
-                            rgba([255, 255, 255], if hov { 0.09 } else { 0.05 } * a)
-                        };
-                        fill_rrect(pm, px, y, pw, h, 12.0, bg);
-                        let ty = if hint.is_empty() { y + h / 2.0 } else { y + 20.0 };
-                        // The right-side value + chevron are single-line controls: centre them
-                        // against the full row even when the left side has title + hint.
-                        let ry = y + h / 2.0;
-                        draw_text(
-                            pm,
-                            &cx.fonts.regular,
-                            13.0,
-                            px + 16.0,
-                            ty,
-                            th.c[15],
-                            a,
-                            row.label,
-                        );
-                        let mut val = match row.id {
-                            crate::config::A_WIFI => {
-                                if cx.dash.wifi_enabled {
-                                    cx.dash.wifi_ssid.clone()
-                                } else {
-                                    "Off".to_string()
-                                }
-                            }
-                            crate::config::A_BT => {
-                                if cx.dash.bt_powered {
-                                    cx.dash.bt_summary()
-                                } else {
-                                    "Off".to_string()
-                                }
-                            }
-                            crate::config::A_WIFI_DISC => {
-                                if cx.dash.wifi_enabled
-                                    && !cx.dash.wifi_ssid.is_empty()
-                                    && cx.dash.wifi_ssid != "Disconnected"
-                                {
-                                    cx.dash.wifi_ssid.clone()
-                                } else {
-                                    "Not connected".to_string()
-                                }
-                            }
-                            crate::config::A_AUDIO_OUT => cx.dash.audio.default_sink_desc(),
-                            crate::config::A_AUDIO_IN => cx.dash.audio.default_source_desc(),
-                            crate::config::A_CURSOR_THEME => cx.dash.cursor_theme.clone(),
-                            crate::config::A_ICON_THEME => cx.dash.icon_theme.clone(),
-                            crate::config::A_GTK_THEME => cx.dash.gtk_theme.clone(),
-                            crate::config::A_DEFAULT_BROWSER => default_app_label(cx, 0),
-                            crate::config::A_FILE_MANAGER => default_app_label(cx, 1),
-                            crate::config::A_TERMINAL => default_app_label(cx, 2),
-                            crate::config::A_IMAGE_VIEWER => default_app_label(cx, 3),
-                            crate::config::A_AUDIO_PROFILE => cx.dash.audio.active_profile_desc(),
-                            crate::config::A_CHECK_UPDATES => {
-                                if cx.dash.update_checking {
-                                    "Checking…".to_string()
-                                } else {
-                                    String::new()
-                                }
-                            }
-                            crate::config::A_UPDATE_SYSTEM => {
-                                if cx.dash.update_running {
-                                    "Running…".to_string()
-                                } else if cx.dash.update_auth {
-                                    "Password needed".to_string()
-                                } else if cx.dash.update_status.starts_with("Update failed") {
-                                    "Failed".to_string()
-                                } else {
-                                    String::new()
-                                }
-                            }
-                            crate::config::A_APP_VOLUME => {
-                                let n = cx.dash.audio.apps.len();
-                                if n == 0 {
-                                    "None".to_string()
-                                } else if n == 1 {
-                                    "1 app".to_string()
-                                } else {
-                                    format!("{n} apps")
-                                }
-                            }
-                            crate::config::A_CLEAR_NOTIF => {
-                                if cx.notifs.is_empty() {
-                                    String::new()
-                                } else {
-                                    format!("{} stored", cx.notifs.len())
-                                }
-                            }
-                            _ => String::new(),
-                        };
-                        if armed {
-                            val = "Click again to confirm".to_string();
-                        }
-                        let chev_x = px + pw - 16.0;
-                        let mut right_edge = chev_x - 8.0;
-                        if !val.is_empty() {
-                            let shown = elide(&cx.fonts.regular, 12.0, &val, 190.0);
-                            let vw = text_width(&cx.fonts.regular, 12.0, &shown);
-                            draw_text(
-                                pm,
-                                &cx.fonts.regular,
-                                12.0,
-                                chev_x - 12.0 - vw,
-                                ry,
-                                if armed { th.c[1] } else { th.c[8] },
-                                a,
-                                &shown,
-                            );
-                            right_edge = (chev_x - 12.0 - vw - 12.0).max(px + 16.0);
-                        }
-                        chevron(pm, chev_x, ry, 3.5, false, rgba(th.c[8], a));
-                        if !hint.is_empty() {
-                            let max_w = (right_edge - (px + 16.0)).max(20.0);
-                            let shown = elide(&cx.fonts.regular, 11.0, hint, max_w);
-                            draw_text(
-                                pm,
-                                &cx.fonts.regular,
-                                11.0,
-                                px + 16.0,
-                                y + 38.0,
-                                th.c[8],
-                                a * 0.95,
-                                &shown,
-                            );
-                        }
-                        if hb > hy {
-                            hits.push(Hit {
-                                x: px,
-                                y: hy,
-                                w: pw,
-                                h: hb - hy,
-                                act: Act::SetAction(row.id),
-                            });
-                        }
-                    }
-                    crate::config::RowKind::Info => {
-                        fill_rrect(pm, px, y, pw, h, 12.0, rgba([255, 255, 255], 0.05 * a));
-                        let ty = y + h / 2.0;
-                        draw_text(
-                            pm,
-                            &cx.fonts.regular,
-                            13.0,
-                            px + 16.0,
-                            ty,
-                            th.c[15],
-                            a,
-                            row.label,
-                        );
-                        let (val, vcol) = match row.id {
-                            crate::config::I_BATTERY => match cx.batt {
-                                Some(b) => {
-                                    let v = if let Some(m) = b.mins_left {
-                                        format!("{}% / {}h {:02}m left", b.pct, m / 60, m % 60)
-                                    } else if b.charging {
-                                        format!("{}% / Charging", b.pct)
-                                    } else {
-                                        format!("{}%", b.pct)
-                                    };
-                                    (v, th.c[8])
-                                }
-                                None => ("No battery".to_string(), th.c[8]),
-                            },
-                            crate::config::I_BATTERY_HEALTH => match cx.batt {
-                                Some(b) if b.design_wh > 0.0 => (
-                                    format!(
-                                        "{}% · {:.1} / {:.1} Wh",
-                                        b.health_pct, b.full_wh, b.design_wh
-                                    ),
-                                    th.c[8],
-                                ),
-                                _ => ("No battery".to_string(), th.c[8]),
-                            },
-                            crate::config::I_BATTERY_CYCLES => match cx.batt.and_then(|b| b.cycles) {
-                                Some(c) => (c.to_string(), th.c[8]),
-                                None => ("N/A".to_string(), th.c[8]),
-                            },
-                            crate::config::I_NETWORK => (cx.dash.net_summary.clone(), th.c[8]),
-                            crate::config::I_HOST => (cx.dash.sys_info.host.clone(), th.c[8]),
-                            crate::config::I_KERNEL => (cx.dash.sys_info.kernel.clone(), th.c[8]),
-                            crate::config::I_HYPR => (cx.dash.sys_info.hyprland.clone(), th.c[8]),
-                            crate::config::I_IP => (cx.dash.sys_info.ips.clone(), th.c[8]),
-                            crate::config::I_UPTIME => (cx.dash.sys_info.uptime.clone(), th.c[8]),
-                            crate::config::I_TIMEZONE => (cx.dash.timezone.clone(), th.c[8]),
-                            crate::config::I_UPDATES => {
-                                let d = cx.dash;
-                                if d.update_auth {
-                                    ("Password needed".to_string(), th.c[4])
-                                } else if d.update_running {
-                                    let v = if d.update_progress.is_empty() {
-                                        "Updating…".to_string()
-                                    } else {
-                                        d.update_progress.clone()
-                                    };
-                                    (v, th.c[4])
-                                } else if d.update_checking {
-                                    ("Checking…".to_string(), th.c[8])
-                                } else if !d.update_status.is_empty() {
-                                    let col = if d.update_status.starts_with("Update failed")
-                                        || d.update_status.starts_with("Check failed")
-                                    {
-                                        th.c[1]
-                                    } else {
-                                        th.c[8]
-                                    };
-                                    (d.update_status.clone(), col)
-                                } else if d.update_count > 0 {
-                                    (format!("{} available", d.update_count), th.c[4])
-                                } else {
-                                    ("Up to date".to_string(), th.c[2])
-                                }
-                            }
-                            id if id >= crate::config::I_DEP_BASE => {
-                                let idx = (id - crate::config::I_DEP_BASE) as usize;
-                                match cx.dash.sys_info.deps.get(idx) {
-                                    Some((_, true)) => ("available".to_string(), th.c[2]),
-                                    Some((_, false)) => ("missing".to_string(), th.c[1]),
-                                    None => (String::new(), th.c[8]),
-                                }
-                            }
-                            _ => (String::new(), th.c[8]),
-                        };
-                        if !val.is_empty() {
-                            let label_w = text_width(&cx.fonts.regular, 13.0, row.label);
-                            let max_w = (pw - 16.0 - 16.0 - label_w - 20.0).max(40.0);
-                            let shown = elide(&cx.fonts.regular, 12.0, &val, max_w);
-                            let vw = text_width(&cx.fonts.regular, 12.0, &shown);
-                            draw_text(
-                                pm,
-                                &cx.fonts.regular,
-                                12.0,
-                                px + pw - 16.0 - vw,
-                                ty,
-                                vcol,
-                                a,
-                                &shown,
-                            );
-                        }
-                    }
+                        (cx.dash.theme_install_status.clone(), col)
+                    } else {
+                        (
+                            "Path or URL to a theme archive (.zip / .tar.gz)".to_string(),
+                            th.c[8],
+                        )
+                    };
+                    let shown = elide(&cx.fonts.regular, 12.0, &text, max_w);
+                    draw_text(pm, &cx.fonts.regular, 12.0, tx, by + 14.0, col, a, &shown);
+                } else {
+                    let val = crate::config::text_get(cx.cfg, row.id);
+                    let shown = elide_start(&cx.fonts.regular, 12.0, &val, max_w);
+                    draw_text(
+                        pm,
+                        &cx.fonts.regular,
+                        12.0,
+                        tx,
+                        by + 14.0,
+                        th.c[15],
+                        a,
+                        &shown,
+                    );
                 }
+                if hb > hy {
+                    hits.push(Hit {
+                        x: px,
+                        y: hy,
+                        w: pw,
+                        h: hb - hy,
+                        act: Act::SetText(row.id),
+                    });
+                }
+            }
+            crate::config::RowKind::Slider => {
+                let (kind, dmin, dmax, unit) = match row.id {
+                    crate::config::S_BRIGHT => (0u8, 0.0, 100.0, "%"),
+                    crate::config::S_VOLUME => (1u8, 0.0, 100.0, "%"),
+                    crate::config::S_GAPS => (2u8, 0.0, crate::hypr::GAPS_MAX, " px"),
+                    crate::config::S_ROUNDING => (3u8, 0.0, crate::hypr::ROUNDING_MAX, " px"),
+                    crate::config::S_MIC_VOLUME => (4u8, 0.0, 100.0, "%"),
+                    crate::config::S_CURSOR => {
+                        (5u8, crate::sys::CURSOR_MIN, crate::sys::CURSOR_MAX, " px")
+                    }
+                    crate::config::S_ACTIVE_OPACITY => (6u8, 50.0, 100.0, "%"),
+                    crate::config::S_INACTIVE_OPACITY => (7u8, 20.0, 100.0, "%"),
+                    crate::config::S_BORDER => (8u8, 0.0, crate::hypr::BORDER_MAX, " px"),
+                    crate::config::S_POINTER_SENS => (
+                        9u8,
+                        crate::hypr::SENSITIVITY_MIN,
+                        crate::hypr::SENSITIVITY_MAX,
+                        "",
+                    ),
+                    crate::config::S_REPEAT_RATE => (
+                        10u8,
+                        crate::hypr::REPEAT_RATE_MIN,
+                        crate::hypr::REPEAT_RATE_MAX,
+                        " Hz",
+                    ),
+                    crate::config::S_REPEAT_DELAY => (
+                        11u8,
+                        crate::hypr::REPEAT_DELAY_MIN,
+                        crate::hypr::REPEAT_DELAY_MAX,
+                        " ms",
+                    ),
+                    _ => (1u8, 0.0, 100.0, "%"),
+                };
+                let hov = cx.hover == Some(Act::Slider(kind));
+                let bg = if hov { 0.09 } else { 0.05 };
+                fill_rrect(pm, px, y, pw, h, 12.0, rgba([255, 255, 255], bg * a));
+                let level = match kind {
+                    0 => self.sl_bright.value(),
+                    1 => self.sl_vol.value(),
+                    2 => self.sl_gaps.value(),
+                    3 => self.sl_rounding.value(),
+                    4 => self.sl_mic.value(),
+                    5 => self.sl_cursor.value(),
+                    6 => self.sl_active_opacity.value(),
+                    7 => self.sl_inactive_opacity.value(),
+                    8 => self.sl_border.value(),
+                    9 => self.sl_sensitivity.value(),
+                    10 => self.sl_repeat_rate.value(),
+                    _ => self.sl_repeat_delay.value(),
+                };
+                let level = level.clamp(0.0, 1.0);
+                draw_text(
+                    pm,
+                    &cx.fonts.regular,
+                    13.0,
+                    px + 16.0,
+                    y + 20.0,
+                    th.c[15],
+                    a,
+                    row.label,
+                );
+                let muted_here = (kind == 1 && cx.muted) || (kind == 4 && cx.dash.audio.mic_muted);
+                let val = if muted_here {
+                    "Muted".to_string()
+                } else if kind == 9 {
+                    format!("{:+.2}", dmin + level * (dmax - dmin))
+                } else {
+                    format!("{}{}", (dmin + level * (dmax - dmin)).round() as i32, unit)
+                };
+                let vw = text_width(&cx.fonts.bold, 12.0, &val);
+                Self::bold(
+                    pm,
+                    cx,
+                    12.0,
+                    px + pw - 16.0 - vw,
+                    y + 20.0,
+                    th.c[15],
+                    a,
+                    &val,
+                );
+                let tx = px + 16.0;
+                let tw = (pw - 32.0).max(10.0);
+                let ty = y + 36.0;
+                let bar_h = 8.0;
+                fill_rrect(
+                    pm,
+                    tx,
+                    ty,
+                    tw,
+                    bar_h,
+                    bar_h / 2.0,
+                    rgba([255, 255, 255], 0.12 * a),
+                );
+                if level > 0.0 {
+                    let fill = (tw * level).max(bar_h);
+                    let fill_col = if muted_here { th.c[8] } else { th.c[2] };
+                    fill_rrect(pm, tx, ty, fill, bar_h, bar_h / 2.0, rgba(fill_col, a));
+                }
+                let kx = (tx + tw * level).clamp(tx + 4.0, tx + tw - 4.0);
+                fill_circle(pm, kx, ty + bar_h / 2.0, 6.0, rgba([255, 255, 255], a));
+                if hb > hy {
+                    hits.push(Hit {
+                        x: tx - 4.0,
+                        y: hy,
+                        w: tw + 8.0,
+                        h: hb - hy,
+                        act: Act::Slider(kind),
+                    });
+                }
+            }
+            crate::config::RowKind::Action => {
+                let hov = cx.hover == Some(Act::SetAction(row.id));
+                let armed = cx.dash.set_armed == Some(row.id);
+                let bg = if armed {
+                    rgba(th.c[1], 0.14 * a)
+                } else {
+                    rgba([255, 255, 255], if hov { 0.09 } else { 0.05 } * a)
+                };
+                fill_rrect(pm, px, y, pw, h, 12.0, bg);
+                let ty = if hint.is_empty() {
+                    y + h / 2.0
+                } else {
+                    y + 20.0
+                };
+                // The right-side value + chevron are single-line controls: centre them
+                // against the full row even when the left side has title + hint.
+                let ry = y + h / 2.0;
+                draw_text(
+                    pm,
+                    &cx.fonts.regular,
+                    13.0,
+                    px + 16.0,
+                    ty,
+                    th.c[15],
+                    a,
+                    row.label,
+                );
+                let mut val = match row.id {
+                    crate::config::A_WIFI => {
+                        if cx.dash.wifi_enabled {
+                            cx.dash.wifi_ssid.clone()
+                        } else {
+                            "Off".to_string()
+                        }
+                    }
+                    crate::config::A_BT => {
+                        if cx.dash.bt_powered {
+                            cx.dash.bt_summary()
+                        } else {
+                            "Off".to_string()
+                        }
+                    }
+                    crate::config::A_WIFI_DISC => {
+                        if cx.dash.wifi_enabled
+                            && !cx.dash.wifi_ssid.is_empty()
+                            && cx.dash.wifi_ssid != "Disconnected"
+                        {
+                            cx.dash.wifi_ssid.clone()
+                        } else {
+                            "Not connected".to_string()
+                        }
+                    }
+                    crate::config::A_AUDIO_OUT => cx.dash.audio.default_sink_desc(),
+                    crate::config::A_AUDIO_IN => cx.dash.audio.default_source_desc(),
+                    crate::config::A_CURSOR_THEME => cx.dash.cursor_theme.clone(),
+                    crate::config::A_ICON_THEME => cx.dash.icon_theme.clone(),
+                    crate::config::A_GTK_THEME => cx.dash.gtk_theme.clone(),
+                    crate::config::A_DEFAULT_BROWSER => default_app_label(cx, 0),
+                    crate::config::A_FILE_MANAGER => default_app_label(cx, 1),
+                    crate::config::A_TERMINAL => default_app_label(cx, 2),
+                    crate::config::A_IMAGE_VIEWER => default_app_label(cx, 3),
+                    crate::config::A_AUDIO_PROFILE => cx.dash.audio.active_profile_desc(),
+                    crate::config::A_CHECK_UPDATES => {
+                        if cx.dash.update_checking {
+                            "Checking…".to_string()
+                        } else {
+                            String::new()
+                        }
+                    }
+                    crate::config::A_UPDATE_SYSTEM => {
+                        if cx.dash.update_running {
+                            "Running…".to_string()
+                        } else if cx.dash.update_auth {
+                            "Password needed".to_string()
+                        } else if cx.dash.update_status.starts_with("Update failed") {
+                            "Failed".to_string()
+                        } else {
+                            String::new()
+                        }
+                    }
+                    crate::config::A_APP_VOLUME => {
+                        let n = cx.dash.audio.apps.len();
+                        if n == 0 {
+                            "None".to_string()
+                        } else if n == 1 {
+                            "1 app".to_string()
+                        } else {
+                            format!("{n} apps")
+                        }
+                    }
+                    crate::config::A_CLEAR_NOTIF => {
+                        if cx.notifs.is_empty() {
+                            String::new()
+                        } else {
+                            format!("{} stored", cx.notifs.len())
+                        }
+                    }
+                    _ => String::new(),
+                };
+                if armed {
+                    val = "Click again to confirm".to_string();
+                }
+                let chev_x = px + pw - 16.0;
+                let mut right_edge = chev_x - 8.0;
+                if !val.is_empty() {
+                    let shown = elide(&cx.fonts.regular, 12.0, &val, 190.0);
+                    let vw = text_width(&cx.fonts.regular, 12.0, &shown);
+                    draw_text(
+                        pm,
+                        &cx.fonts.regular,
+                        12.0,
+                        chev_x - 12.0 - vw,
+                        ry,
+                        if armed { th.c[1] } else { th.c[8] },
+                        a,
+                        &shown,
+                    );
+                    right_edge = (chev_x - 12.0 - vw - 12.0).max(px + 16.0);
+                }
+                chevron(pm, chev_x, ry, 3.5, false, rgba(th.c[8], a));
+                if !hint.is_empty() {
+                    let max_w = (right_edge - (px + 16.0)).max(20.0);
+                    let shown = elide(&cx.fonts.regular, 11.0, hint, max_w);
+                    draw_text(
+                        pm,
+                        &cx.fonts.regular,
+                        11.0,
+                        px + 16.0,
+                        y + 38.0,
+                        th.c[8],
+                        a * 0.95,
+                        &shown,
+                    );
+                }
+                if hb > hy {
+                    hits.push(Hit {
+                        x: px,
+                        y: hy,
+                        w: pw,
+                        h: hb - hy,
+                        act: Act::SetAction(row.id),
+                    });
+                }
+            }
+            crate::config::RowKind::Info => {
+                fill_rrect(pm, px, y, pw, h, 12.0, rgba([255, 255, 255], 0.05 * a));
+                let ty = y + h / 2.0;
+                draw_text(
+                    pm,
+                    &cx.fonts.regular,
+                    13.0,
+                    px + 16.0,
+                    ty,
+                    th.c[15],
+                    a,
+                    row.label,
+                );
+                let (val, vcol) = match row.id {
+                    crate::config::I_BATTERY => match cx.batt {
+                        Some(b) => {
+                            let v = if let Some(m) = b.mins_left {
+                                format!("{}% / {}h {:02}m left", b.pct, m / 60, m % 60)
+                            } else if b.charging {
+                                format!("{}% / Charging", b.pct)
+                            } else {
+                                format!("{}%", b.pct)
+                            };
+                            (v, th.c[8])
+                        }
+                        None => ("No battery".to_string(), th.c[8]),
+                    },
+                    crate::config::I_BATTERY_HEALTH => match cx.batt {
+                        Some(b) if b.design_wh > 0.0 => (
+                            format!(
+                                "{}% · {:.1} / {:.1} Wh",
+                                b.health_pct, b.full_wh, b.design_wh
+                            ),
+                            th.c[8],
+                        ),
+                        _ => ("No battery".to_string(), th.c[8]),
+                    },
+                    crate::config::I_BATTERY_CYCLES => match cx.batt.and_then(|b| b.cycles) {
+                        Some(c) => (c.to_string(), th.c[8]),
+                        None => ("N/A".to_string(), th.c[8]),
+                    },
+                    crate::config::I_NETWORK => (cx.dash.net_summary.clone(), th.c[8]),
+                    crate::config::I_HOST => (cx.dash.sys_info.host.clone(), th.c[8]),
+                    crate::config::I_KERNEL => (cx.dash.sys_info.kernel.clone(), th.c[8]),
+                    crate::config::I_HYPR => (cx.dash.sys_info.hyprland.clone(), th.c[8]),
+                    crate::config::I_IP => (cx.dash.sys_info.ips.clone(), th.c[8]),
+                    crate::config::I_UPTIME => (cx.dash.sys_info.uptime.clone(), th.c[8]),
+                    crate::config::I_TIMEZONE => (cx.dash.timezone.clone(), th.c[8]),
+                    crate::config::I_UPDATES => {
+                        let d = cx.dash;
+                        if d.update_auth {
+                            ("Password needed".to_string(), th.c[4])
+                        } else if d.update_running {
+                            let v = if d.update_progress.is_empty() {
+                                "Updating…".to_string()
+                            } else {
+                                d.update_progress.clone()
+                            };
+                            (v, th.c[4])
+                        } else if d.update_checking {
+                            ("Checking…".to_string(), th.c[8])
+                        } else if !d.update_status.is_empty() {
+                            let col = if d.update_status.starts_with("Update failed")
+                                || d.update_status.starts_with("Check failed")
+                            {
+                                th.c[1]
+                            } else {
+                                th.c[8]
+                            };
+                            (d.update_status.clone(), col)
+                        } else if d.update_count > 0 {
+                            (format!("{} available", d.update_count), th.c[4])
+                        } else {
+                            ("Up to date".to_string(), th.c[2])
+                        }
+                    }
+                    id if id >= crate::config::I_DEP_BASE => {
+                        let idx = (id - crate::config::I_DEP_BASE) as usize;
+                        match cx.dash.sys_info.deps.get(idx) {
+                            Some((_, true)) => ("available".to_string(), th.c[2]),
+                            Some((_, false)) => ("missing".to_string(), th.c[1]),
+                            None => (String::new(), th.c[8]),
+                        }
+                    }
+                    _ => (String::new(), th.c[8]),
+                };
+                if !val.is_empty() {
+                    let label_w = text_width(&cx.fonts.regular, 13.0, row.label);
+                    let max_w = (pw - 16.0 - 16.0 - label_w - 20.0).max(40.0);
+                    let shown = elide(&cx.fonts.regular, 12.0, &val, max_w);
+                    let vw = text_width(&cx.fonts.regular, 12.0, &shown);
+                    draw_text(
+                        pm,
+                        &cx.fonts.regular,
+                        12.0,
+                        px + pw - 16.0 - vw,
+                        ty,
+                        vcol,
+                        a,
+                        &shown,
+                    );
+                }
+            }
+        }
     }
 
     /// Draw the solid header cover plus the view title/subtitle for one pane.
@@ -7575,7 +8116,16 @@ impl Island {
             chevron(pm, bx, by, 4.5, true, rgba(th.c[15], a));
         }
         Self::bold(pm, cx, 20.0, text_x, iy + 34.0, th.c[15], a, title);
-        draw_text(pm, &cx.fonts.regular, 12.0, text_x, iy + 58.0, th.c[8], a, desc);
+        draw_text(
+            pm,
+            &cx.fonts.regular,
+            12.0,
+            text_x,
+            iy + 58.0,
+            th.c[8],
+            a,
+            desc,
+        );
         line(
             pm,
             text_x,
@@ -7587,7 +8137,6 @@ impl Island {
         );
     }
 }
-
 
 fn default_app_label(cx: &Ctx, kind: usize) -> String {
     let id = &cx.dash.default_apps[kind];
@@ -7614,31 +8163,28 @@ fn settings_view_text(view: SettingsView) -> (&'static str, &'static str) {
     if let Some(page) = view.page {
         use crate::dash::SetPage;
         match page {
-            SetPage::AudioOut => (
-                "Output device",
-                "Choose the default speaker or headphones.",
-            ),
+            SetPage::AudioOut => ("Output device", "Choose the default speaker or headphones."),
             SetPage::AudioIn => (
                 "Input device",
                 "Choose the default microphone or capture source.",
             ),
-            SetPage::CursorTheme => (
-                "Cursor theme",
-                "Choose the pointer theme for the desktop.",
-            ),
-            SetPage::IconTheme => (
-                "Icon theme",
-                "Choose the icon theme for applications.",
-            ),
-            SetPage::GtkTheme => (
-                "GTK theme",
-                "Choose the GTK theme for applications.",
-            ),
+            SetPage::CursorTheme => ("Cursor theme", "Choose the pointer theme for the desktop."),
+            SetPage::IconTheme => ("Icon theme", "Choose the icon theme for applications."),
+            SetPage::GtkTheme => ("GTK theme", "Choose the GTK theme for applications."),
             SetPage::DefaultApp(kind) => match kind {
-                0 => ("Default browser", "Choose the application used to open web links."),
-                1 => ("File manager", "Choose the application used to open folders."),
+                0 => (
+                    "Default browser",
+                    "Choose the application used to open web links.",
+                ),
+                1 => (
+                    "File manager",
+                    "Choose the application used to open folders.",
+                ),
                 2 => ("Terminal", "Choose the application used to open terminals."),
-                _ => ("Image viewer", "Choose the application used to open images."),
+                _ => (
+                    "Image viewer",
+                    "Choose the application used to open images.",
+                ),
             },
             SetPage::AudioProfile => (
                 "Audio profile",
@@ -7658,20 +8204,14 @@ fn settings_view_text(view: SettingsView) -> (&'static str, &'static str) {
             ),
         }
     } else {
-        let cat = &crate::config::CATEGORIES
-            [view.cat.min(crate::config::CATEGORIES.len().saturating_sub(1))];
+        let cat = &crate::config::CATEGORIES[view
+            .cat
+            .min(crate::config::CATEGORIES.len().saturating_sub(1))];
         (cat.name, cat.desc)
     }
 }
 
-fn draw_update_bubble(
-    pm: &mut Pixmap,
-    cx: &Ctx,
-    x: f32,
-    y: f32,
-    t: f32,
-    hits: &mut Vec<Hit>,
-) {
+fn draw_update_bubble(pm: &mut Pixmap, cx: &Ctx, x: f32, y: f32, t: f32, hits: &mut Vec<Hit>) {
     let th = cx.theme;
     let a = t.clamp(0.0, 1.0);
     let (mx, my) = (x + 16.0, y + 16.0);
@@ -8141,22 +8681,8 @@ fn heart(pm: &mut Pixmap, cx: f32, cy: f32, size: f32, filled: bool, color: Colo
     );
     pb.cubic_to(px(-0.1), py(-1.0), px(0.0), py(-0.9), px(0.0), py(-0.7));
     pb.cubic_to(px(0.0), py(-0.9), px(0.1), py(-1.0), px(0.25), py(-1.0));
-    pb.cubic_to(
-        px(0.55),
-        py(-1.0),
-        px(1.0),
-        py(-0.85),
-        px(1.0),
-        py(-0.45),
-    );
-    pb.cubic_to(
-        px(1.0),
-        py(-0.05),
-        px(0.55),
-        py(0.35),
-        px(0.0),
-        py(0.75),
-    );
+    pb.cubic_to(px(0.55), py(-1.0), px(1.0), py(-0.85), px(1.0), py(-0.45));
+    pb.cubic_to(px(1.0), py(-0.05), px(0.55), py(0.35), px(0.0), py(0.75));
     pb.close();
     let Some(path) = pb.finish() else { return };
     let mut paint = Paint::default();
@@ -8302,7 +8828,16 @@ pub(crate) fn draw_art(
 
 // ---------- OSD / power / launcher icon helpers ----------
 
-pub(crate) fn arc_stroke(pm: &mut Pixmap, cx: f32, cy: f32, r: f32, a0: f32, a1: f32, w: f32, color: Color) {
+pub(crate) fn arc_stroke(
+    pm: &mut Pixmap,
+    cx: f32,
+    cy: f32,
+    r: f32,
+    a0: f32,
+    a1: f32,
+    w: f32,
+    color: Color,
+) {
     let steps = (((a1 - a0).abs() / 8.0).ceil() as i32).max(2);
     let mut pb = PathBuilder::new();
     for i in 0..=steps {
@@ -8546,7 +9081,15 @@ fn cat_icon(pm: &mut Pixmap, kind: crate::config::CatIcon, cx: f32, cy: f32, s: 
             arc_stroke(pm, cx, cy - 1.0, h * 0.8, 180.0, 360.0, 1.6, c);
             line(pm, cx - h * 0.8, cy - 1.0, cx - h, cy + h * 0.75, 1.6, c);
             line(pm, cx + h * 0.8, cy - 1.0, cx + h, cy + h * 0.75, 1.6, c);
-            line(pm, cx - h * 1.2, cy + h * 0.75, cx + h * 1.2, cy + h * 0.75, 1.6, c);
+            line(
+                pm,
+                cx - h * 1.2,
+                cy + h * 0.75,
+                cx + h * 1.2,
+                cy + h * 0.75,
+                1.6,
+                c,
+            );
             fill_circle(pm, cx, cy + h * 1.05, h * 0.18, c);
         }
         CatIcon::Appearance => {
@@ -8574,9 +9117,26 @@ fn cat_icon(pm: &mut Pixmap, kind: crate::config::CatIcon, cx: f32, cy: f32, s: 
             draw_speaker(pm, cx, cy, 0.6, false, c);
         }
         CatIcon::Desktop => {
-            stroke_rrect(pm, cx - h * 1.05, cy - h * 0.8, s * 1.05, h * 1.1, h * 0.2, 1.6, c);
+            stroke_rrect(
+                pm,
+                cx - h * 1.05,
+                cy - h * 0.8,
+                s * 1.05,
+                h * 1.1,
+                h * 0.2,
+                1.6,
+                c,
+            );
             line(pm, cx, cy + h * 0.3, cx, cy + h * 0.85, 1.6, c);
-            line(pm, cx - h * 0.55, cy + h * 0.85, cx + h * 0.55, cy + h * 0.85, 1.6, c);
+            line(
+                pm,
+                cx - h * 0.55,
+                cy + h * 0.85,
+                cx + h * 0.55,
+                cy + h * 0.85,
+                1.6,
+                c,
+            );
         }
         CatIcon::System => {
             arc_stroke(pm, cx, cy + 1.0, h * 0.8, -55.0, 235.0, 1.6, c);
@@ -9239,7 +9799,10 @@ mod tests {
         // halfway down the shoulder the panel still reaches outside the rect
         let inside = (ax - f * 0.05) as u32;
         let outside = (ax - f * 0.9) as u32;
-        assert!(pm.pixel(inside, y).unwrap().alpha() > 200, "flare was wiped");
+        assert!(
+            pm.pixel(inside, y).unwrap().alpha() > 200,
+            "flare was wiped"
+        );
         assert_eq!(pm.pixel(outside, y).unwrap().alpha(), 0);
         // and the body is untouched
         assert_eq!(pm.pixel(ax as u32 + 2, y).unwrap().alpha(), 255);
@@ -9543,7 +10106,10 @@ mod tests {
         }
         let (ax, ay, aw, ah) = isl.rect();
         let flare = crate::appearance::flare(preset, aw, ah);
-        assert!(ax - flare > 4.0, "left shoulder reaches the buffer edge: ax={ax} flare={flare}");
+        assert!(
+            ax - flare > 4.0,
+            "left shoulder reaches the buffer edge: ax={ax} flare={flare}"
+        );
         assert!(
             ax + aw + flare < SURF_W as f32 - 4.0,
             "right shoulder reaches the buffer edge: right={} flare={flare}",
@@ -9555,8 +10121,14 @@ mod tests {
         let alpha = |x: f32, y: f32| pm.pixel((x * gs) as u32, (y * gs) as u32).unwrap().alpha();
         assert_eq!(alpha(ax - flare - 2.0, 0.0), 0, "left shoulder tip clipped");
         assert_eq!(alpha(0.0, 0.0), 0, "top row fills the whole surface");
-        assert!(alpha(ax - flare * 0.5, 0.0) > 128, "left shoulder tip not painted");
-        assert!(alpha(ax + aw + flare * 0.5, 0.0) > 128, "right shoulder tip not painted");
+        assert!(
+            alpha(ax - flare * 0.5, 0.0) > 128,
+            "left shoulder tip not painted"
+        );
+        assert!(
+            alpha(ax + aw + flare * 0.5, 0.0) > 128,
+            "right shoulder tip not painted"
+        );
         assert_eq!(
             alpha(SURF_W as f32 - 1.0, 0.0),
             0,
@@ -9564,17 +10136,23 @@ mod tests {
         );
         // Below the shoulder the side is the panel edge, so just outside it is transparent.
         let below = (crate::appearance::CURVED_NOTCH_FLARE_Y + 20.0).min(ah - 1.0);
-        assert!(alpha(ax - 2.0, below) < 50, "left side still flared below the shoulder");
+        assert!(
+            alpha(ax - 2.0, below) < 50,
+            "left side still flared below the shoulder"
+        );
         assert!(alpha(ax + 2.0, below) > 128, "left panel side not painted");
-        assert!(alpha(ax + aw + 2.0, below) < 50, "right side still flared below the shoulder");
-        assert!(alpha(ax + aw - 2.0, below) > 128, "right panel side not painted");
+        assert!(
+            alpha(ax + aw + 2.0, below) < 50,
+            "right side still flared below the shoulder"
+        );
+        assert!(
+            alpha(ax + aw - 2.0, below) > 128,
+            "right panel side not painted"
+        );
         // Surface constants hold the widest non-calendar row plus the flare as well.
         let lyric_max = 1000.0_f32;
         assert!(lyric_max + 2.0 * crate::appearance::CURVED_NOTCH_FLARE_X < SURF_W as f32);
     }
-
-
-
 
     #[test]
     fn settings_navigation_transitions_the_content_pane_not_the_window() {
@@ -9601,7 +10179,10 @@ mod tests {
         }
         assert!(isl.settings_prev.is_some());
         assert_eq!(isl.settings_dir, 1.0);
-        assert!(isl.animating(), "the pane transition must keep drawing frames");
+        assert!(
+            isl.animating(),
+            "the pane transition must keep drawing frames"
+        );
         {
             let cx = fx.ctx();
             for _ in 0..25 {
@@ -9610,7 +10191,10 @@ mod tests {
             }
             isl.retarget(&cx);
         }
-        assert!(isl.settings_prev.is_none(), "the outgoing pane is dropped when done");
+        assert!(
+            isl.settings_prev.is_none(),
+            "the outgoing pane is dropped when done"
+        );
         // drill-in / back directions
         fx.dash.set_cat = 8;
         fx.dash.set_page = Some(crate::dash::SetPage::AudioOut);
@@ -9628,7 +10212,6 @@ mod tests {
         }
         assert_eq!(isl.settings_dir, -1.0);
     }
-
 
     #[test]
     fn keybinds_page_renders_bind_hits() {
@@ -9683,16 +10266,24 @@ mod tests {
         }
         let (ax, ay, _aw, ah) = isl.rect();
         // The inset rounded rail carries the lighter tint ...
-        let rail = pm.pixel((ax + 100.0) as u32, (ay + ah - 20.0) as u32).unwrap();
+        let rail = pm
+            .pixel((ax + 100.0) as u32, (ay + ah - 20.0) as u32)
+            .unwrap();
         assert!(rail.red() > 10, "sidebar rail tint missing: {rail:?}");
         // ... while the panel margin below/left of the rail stays the plain panel black.
-        let below = pm.pixel((ax + 100.0) as u32, (ay + ah - 5.0) as u32).unwrap();
+        let below = pm
+            .pixel((ax + 100.0) as u32, (ay + ah - 5.0) as u32)
+            .unwrap();
         let left = pm.pixel((ax + 5.0) as u32, (ay + ah / 2.0) as u32).unwrap();
-        assert!(below.red() < 10, "rail should not touch the panel bottom: {below:?}");
-        assert!(left.red() < 10, "rail should stay inset from the panel left: {left:?}");
+        assert!(
+            below.red() < 10,
+            "rail should not touch the panel bottom: {below:?}"
+        );
+        assert!(
+            left.red() < 10,
+            "rail should stay inset from the panel left: {left:?}"
+        );
     }
-
-
 
     #[test]
     fn settings_subpages_have_an_in_header_back_button() {
@@ -9716,27 +10307,48 @@ mod tests {
         );
     }
 
-
-
     #[test]
     fn every_settings_page_and_subpage_renders_without_panicking() {
         let _g = crate::gfx::lock_render();
         crate::gfx::set_gscale(1.0);
         let mut fx = Fx::new(crate::appearance::Appearance::Classic);
         fx.dash.audio = crate::audio::AudioState {
-            sinks: vec![crate::audio::AudioDevice { name: "sink".into(), desc: "Speakers".into() }],
-            sources: vec![crate::audio::AudioDevice { name: "mic".into(), desc: "Microphone".into() }],
+            sinks: vec![crate::audio::AudioDevice {
+                name: "sink".into(),
+                desc: "Speakers".into(),
+            }],
+            sources: vec![crate::audio::AudioDevice {
+                name: "mic".into(),
+                desc: "Microphone".into(),
+            }],
             cards: vec![crate::audio::AudioCard {
                 name: "card".into(),
                 desc: "Built-in Audio".into(),
                 active: "output:analog-stereo".into(),
                 profiles: vec![
-                    crate::audio::AudioProfile { name: "off".into(), desc: "Off".into(), available: true },
-                    crate::audio::AudioProfile { name: "output:analog-stereo".into(), desc: "Analog Stereo Output".into(), available: true },
-                    crate::audio::AudioProfile { name: "output:hdmi".into(), desc: "HDMI".into(), available: false },
+                    crate::audio::AudioProfile {
+                        name: "off".into(),
+                        desc: "Off".into(),
+                        available: true,
+                    },
+                    crate::audio::AudioProfile {
+                        name: "output:analog-stereo".into(),
+                        desc: "Analog Stereo Output".into(),
+                        available: true,
+                    },
+                    crate::audio::AudioProfile {
+                        name: "output:hdmi".into(),
+                        desc: "HDMI".into(),
+                        available: false,
+                    },
                 ],
             }],
-            apps: vec![crate::audio::AudioApp { id: 55, name: "foot".into(), volume: 0.5, muted: false }],
+            apps: vec![crate::audio::AudioApp {
+                id: 55,
+                name: "foot".into(),
+                volume: 0.5,
+                muted: false,
+            }],
             default_sink: "sink".into(),
             default_source: "mic".into(),
             mic_muted: false,
@@ -9750,7 +10362,7 @@ mod tests {
             paired: true,
             trusted: true,
             battery: Some(80),
-            }];
+        }];
         fx.dash.bt_powered = true;
         fx.dash.cursor_themes = vec!["Bibata".into(), "default".into()];
         fx.dash.icon_themes = vec!["Adwaita".into(), "Papirus".into()];
@@ -9767,7 +10379,10 @@ mod tests {
             hyprland: "Hyprland 0.57.2".into(),
             ips: "192.168.1.2".into(),
             uptime: "1h 2m".into(),
-            deps: crate::config::DEP_TOOLS.iter().map(|t| (t.to_string(), true)).collect(),
+            deps: crate::config::DEP_TOOLS
+                .iter()
+                .map(|t| (t.to_string(), true))
+                .collect(),
         };
         let mut isl = Island::new();
         let mut pm = Pixmap::new(SURF_W, SURF_H).unwrap();
@@ -9841,14 +10456,16 @@ mod tests {
         fx.dash.set_page = None;
         fx.dash.set_cat = 11;
         let hits = render(&fx, &mut isl, &mut pm);
-        assert!(hits.iter().any(|h| h.act == Act::OpenUpdates), "update bubble hit missing");
+        assert!(
+            hits.iter().any(|h| h.act == Act::OpenUpdates),
+            "update bubble hit missing"
+        );
         assert!(isl.update_bubble.is_some());
         isl.set_state(St::Updates, &fx.now);
         let hits = render(&fx, &mut isl, &mut pm);
         assert!(hits.iter().any(|h| h.act == Act::UpdateRun));
         assert!(hits.iter().any(|h| h.act == Act::UpdateClose));
     }
-
 
     fn bar_frames(
         island: &mut Island,
@@ -9898,7 +10515,11 @@ mod tests {
         // The strip surface is only BAR_H tall and opaque edge to edge.
         assert_eq!(bar_pm.height(), crate::appearance::BAR_H as u32);
         for x in [1, 10, 700, 1200, 1398] {
-            assert_eq!(px(&bar_pm, x, 10)[3], 255, "bar background missing at x={x}");
+            assert_eq!(
+                px(&bar_pm, x, 10)[3],
+                255,
+                "bar background missing at x={x}"
+            );
         }
         // No white bottom hairline: the last bar row is the same near-black as the strip.
         assert_eq!(&px(&bar_pm, 700, 35)[..3], &[6, 6, 8]);
@@ -9925,6 +10546,31 @@ mod tests {
     }
 
     #[test]
+    fn snapshot_frames_render_for_every_appearance() {
+        let _g = crate::gfx::lock_render();
+        crate::gfx::set_gscale(1.0);
+        for preset in [
+            crate::appearance::Appearance::Classic,
+            crate::appearance::Appearance::Notch,
+            crate::appearance::Appearance::CurvedNotch,
+            crate::appearance::Appearance::Bar,
+            crate::appearance::Appearance::Floating,
+        ] {
+            let mut fx = Fx::new(preset);
+            fx.cfg.appearance = preset;
+            let mut isl = Island::new();
+            isl.set_state(St::Idle, &fx.now);
+            let mut ti = isl.clone();
+            let cx = fx.ctx();
+            let (pm, rect, _r) = ti
+                .snapshot_frame(&cx, 1400.0, St::Idle)
+                .expect("snapshot frame");
+            assert!(pm.width() > 0 && pm.height() > 0, "{preset:?}");
+            assert!(rect.2 > 0.0 && rect.3 > 0.0, "{preset:?}");
+        }
+    }
+
+    #[test]
     fn floating_bar_draws_rounded_sides_clock_tab_and_outline() {
         let _g = crate::gfx::lock_render();
         crate::gfx::set_gscale(1.0);
@@ -9937,19 +10583,36 @@ mod tests {
         assert_eq!(bar_pm.height(), crate::appearance::BAR_H as u32);
         // Transparent rounded side margins; dark translucent fill inside the capsule.
         for x in [1u32, (w as u32) - 2] {
-            assert_eq!(px(&bar_pm, x, 10)[3], 0, "side margin should be transparent at x={x}");
+            assert_eq!(
+                px(&bar_pm, x, 10)[3],
+                0,
+                "side margin should be transparent at x={x}"
+            );
         }
         for x in [60u32, 400, 700, 1100, 1340] {
             let p = px(&bar_pm, x, 6);
             assert!(p[3] >= 210, "floating background missing at x={x}: {p:?}");
-            assert!(p[0] < 40 && p[1] < 40 && p[2] < 60, "floating fill should be dark at x={x}: {p:?}");
+            assert!(
+                p[0] < 40 && p[1] < 40 && p[2] < 60,
+                "floating fill should be dark at x={x}: {p:?}"
+            );
         }
         // Raised center clock tab: its bottom edge is higher than the side pills.
-        assert_eq!(px(&bar_pm, 700, 33)[3], 0, "center tab lifts the bottom edge");
-        assert!(px(&bar_pm, 200, 33)[3] > 0, "side pill extends lower than the center tab");
+        assert_eq!(
+            px(&bar_pm, 700, 33)[3],
+            0,
+            "center tab lifts the bottom edge"
+        );
+        assert!(
+            px(&bar_pm, 200, 33)[3] > 0,
+            "side pill extends lower than the center tab"
+        );
         // Light outline on the lower edge of the side pill.
         let edge = px(&bar_pm, 200, 34);
-        assert!(edge[3] > 80 && edge[2] > edge[0], "outline missing: {edge:?}");
+        assert!(
+            edge[3] > 80 && edge[2] > edge[0],
+            "outline missing: {edge:?}"
+        );
         // Resting states stay in the bar modules; panel surface is empty.
         assert_eq!(px(&panel_pm, 700, 6)[3], 0);
         assert_eq!(px(&panel_pm, 700, 100)[3], 0);
@@ -10007,7 +10670,10 @@ mod tests {
         // Panel body opaque inside its local rect, transparent just outside; bar strip intact.
         assert_eq!(px(&bar_pm, 700, 9)[3], 255);
         assert_eq!(px(&pm, (rx + 4.0) as u32, (ry + rh / 2.0) as u32)[3], 255);
-        assert_eq!(px(&pm, (rx - 4.0).max(1.0) as u32, (ry + rh / 2.0) as u32)[3], 0);
+        assert_eq!(
+            px(&pm, (rx - 4.0).max(1.0) as u32, (ry + rh / 2.0) as u32)[3],
+            0
+        );
         // Curved-notch attached popup: the top flares out past the panel rect through concave
         // shoulders, while the body side below the shoulder and the bottom corner stay rounded.
         assert_eq!(
@@ -10042,8 +10708,7 @@ mod tests {
         let n_sh_fx = crate::appearance::bar_shoulder(nrw, nrh).0;
         let nroom = ((w - nrw) / 2.0).max(0.0);
         let nmargin = (8.0 + n_sh_fx).min(nroom).max(0.0);
-        let want_nx =
-            (bell_cx - nrw / 2.0).clamp(nmargin, (w - nrw - nmargin).max(nmargin));
+        let want_nx = (bell_cx - nrw / 2.0).clamp(nmargin, (w - nrw - nmargin).max(nmargin));
         assert!(
             (nrx - want_nx.round()).abs() < 0.6,
             "notifications should open under bell: x={nrx}, want={want_nx}, bell={bell_cx}"
@@ -10129,11 +10794,17 @@ mod tests {
         isl.set_state(St::Dashboard, &fx.now);
         let cx = fx.ctx();
         isl.retarget(&cx);
-        assert!(isl.w.done() && isl.h.done(), "bar panel should open at full size");
+        assert!(
+            isl.w.done() && isl.h.done(),
+            "bar panel should open at full size"
+        );
         let target_h = isl.h.to;
         isl.step(1.0 / 60.0);
         let early = isl.content_anim().0;
-        assert!(early > 0.0 && early < 0.5, "panel should still be fading in: {early}");
+        assert!(
+            early > 0.0 && early < 0.5,
+            "panel should still be fading in: {early}"
+        );
         // Bar motion is much quicker than the 400 ms island morph: settled well before 0.4 s.
         for _ in 0..16 {
             isl.step(1.0 / 60.0);
@@ -10148,11 +10819,17 @@ mod tests {
         assert!(isl.morph_dur() < BAR_MORPH);
         let cx = fx.ctx();
         isl.retarget(&cx);
-        assert!((isl.h.to - target_h).abs() < 0.01, "closing must hold panel size");
+        assert!(
+            (isl.h.to - target_h).abs() < 0.01,
+            "closing must hold panel size"
+        );
         for _ in 0..14 {
             isl.step(1.0 / 60.0);
         }
-        assert!(!isl.bar_panel_visible(), "bar panel should be gone after ~180 ms");
+        assert!(
+            !isl.bar_panel_visible(),
+            "bar panel should be gone after ~180 ms"
+        );
     }
 
     #[test]
@@ -10295,7 +10972,10 @@ mod tests {
         let (rx, _, rw, rh) = isl.bar_panel_rect_for(w);
         assert!((rw - crate::start_ui::START_W).abs() < 1.0);
         assert!((rh - crate::start_ui::START_H).abs() < 1.0);
-        assert_eq!(rx, 0.0, "start menu must be flush with the screen's left edge");
+        assert_eq!(
+            rx, 0.0,
+            "start menu must be flush with the screen's left edge"
+        );
         // Flush left: straight left edge and square bottom-left corner (no shoulder/bottom curve),
         // while the right side keeps its curved shoulder + rounded corner.
         assert_eq!(px(&panel_pm, 0, 2)[3], 255, "top-left touches the bar");
@@ -10404,12 +11084,18 @@ mod tests {
         let _ = bar_frames(&mut isl, &fx, w, panel_h, 30);
         let (rx, ry, rw, rh) = isl.bar_panel_rect_for(w);
         assert!((rw - 300.0).abs() < 1.0 && (rh - 60.0).abs() < 1.0);
-        assert!((rx + rw / 2.0 - w / 2.0).abs() < 1.0, "OSD panel stays centred");
+        assert!(
+            (rx + rw / 2.0 - w / 2.0).abs() < 1.0,
+            "OSD panel stays centred"
+        );
         let mut pm = Pixmap::new(w as u32, panel_h as u32).unwrap();
         isl.resize_mask(w as u32, panel_h as u32);
         pm.data_mut().fill(0);
         let _ = isl.render_bar_panel(&mut pm, &fx.ctx(), w, panel_h);
-        assert_eq!(px(&pm, (rx + rw / 2.0) as u32, (ry + rh / 2.0) as u32)[3], 255);
+        assert_eq!(
+            px(&pm, (rx + rw / 2.0) as u32, (ry + rh / 2.0) as u32)[3],
+            255
+        );
         // It is a transient pill: once the state leaves it, the panel collapses away.
         isl.set_state(St::Idle, &fx.now);
         let _ = bar_frames(&mut isl, &fx, w, panel_h, 20);
@@ -10440,7 +11126,10 @@ mod tests {
         assert!((isl.morph_dur() - BAR_SWITCH).abs() < 1e-6);
         let cx = fx.ctx();
         isl.retarget(&cx);
-        assert!(!isl.bar_anchor_x.done(), "anchor should tween between modules");
+        assert!(
+            !isl.bar_anchor_x.done(),
+            "anchor should tween between modules"
+        );
         assert!(!isl.w.done() && !isl.h.done());
         assert!((isl.w.dur - BAR_SWITCH).abs() < 1e-6);
         assert!((isl.w.ease)(0.5) == out_quint(0.5));
@@ -10454,20 +11143,34 @@ mod tests {
             "panel mid-switch should be between the old and new module"
         );
         let (a_in, s_in) = isl.content_anim();
-        assert!(a_in > 0.0 && a_in < 1.0, "incoming content fades in: {a_in}");
+        assert!(
+            a_in > 0.0 && a_in < 1.0,
+            "incoming content fades in: {a_in}"
+        );
         assert!(s_in > 0.94 && s_in < 1.0);
-        let _ = isl.render_bar_panel(&mut Pixmap::new(w as u32, panel_h as u32).unwrap(), &cx, w, panel_h);
+        let _ = isl.render_bar_panel(
+            &mut Pixmap::new(w as u32, panel_h as u32).unwrap(),
+            &cx,
+            w,
+            panel_h,
+        );
 
         for _ in 0..30 {
             isl.step(1.0 / 60.0);
         }
         isl.retarget(&fx.ctx());
         assert!(isl.bar_anchor_x.done());
-        assert!(!isl.animating(), "panel switch should settle within ~300 ms");
+        assert!(
+            !isl.animating(),
+            "panel switch should settle within ~300 ms"
+        );
         assert!(isl.bar_panel_visible());
         let (new_x, _, _, _) = isl.bar_panel_rect_for(w);
         assert!((isl.bar_anchor_x.value() - target_anchor).abs() < 0.01);
-        assert!((new_x - old_x).abs() > 1.0, "new panel lives under its own module");
+        assert!(
+            (new_x - old_x).abs() > 1.0,
+            "new panel lives under its own module"
+        );
         // No collapse/fade-out during a panel-to-panel switch; the shape stays opaque.
         assert!(isl.content_anim().0 >= 0.999);
     }
@@ -10498,7 +11201,11 @@ mod tests {
             .iter()
             .find(|h| h.act == Act::BarLyrics)
             .expect("lyrics module missing");
-        assert!(lyr.w > 260.0, "lyrics pill should use the available bar width: {}", lyr.w);
+        assert!(
+            lyr.w > 260.0,
+            "lyrics pill should use the available bar width: {}",
+            lyr.w
+        );
         // While the backend is searching (loading) the module still shows up.
         fx.lyrics.has = false;
         fx.lyrics.loading = true;
@@ -10567,9 +11274,18 @@ mod tests {
         // Volume opens a compact custom popover (slider + mute), not the Dashboard.
         isl.set_state(St::BarVolume, &fx.now);
         let (hits, _, _) = bar_frames(&mut isl, &fx, w, panel_h, 40);
-        assert!(hits.iter().any(|h| h.act == Act::Slider(1)), "volume slider missing");
-        assert!(hits.iter().any(|h| h.act == Act::Slider(0)), "brightness slider missing");
-        assert!(hits.iter().any(|h| h.act == Act::BarMute), "mute button missing");
+        assert!(
+            hits.iter().any(|h| h.act == Act::Slider(1)),
+            "volume slider missing"
+        );
+        assert!(
+            hits.iter().any(|h| h.act == Act::Slider(0)),
+            "brightness slider missing"
+        );
+        assert!(
+            hits.iter().any(|h| h.act == Act::BarMute),
+            "mute button missing"
+        );
         assert!(!hits.iter().any(|h| h.act == Act::OpenDashboard));
         let (rx, ry, rw, rh) = isl.bar_panel_rect_for(w);
         assert_eq!((rw, rh), (BAR_POP_W, BAR_VOLUME_H));
@@ -10578,7 +11294,10 @@ mod tests {
         let room = ((w - rw) / 2.0).max(0.0);
         let margin = (8.0 + sh_fx).min(room).max(0.0);
         let want_x = (vol_cx - rw / 2.0).clamp(margin, (w - rw - margin).max(margin));
-        assert!((rx - want_x.round()).abs() < 0.6, "volume popover not anchored under icon");
+        assert!(
+            (rx - want_x.round()).abs() < 0.6,
+            "volume popover not anchored under icon"
+        );
         // Opening the same popover from the brightness module anchors it under the sun icon.
         let bright_cx = idle_hits
             .iter()
@@ -10753,7 +11472,10 @@ mod tests {
         let _ = isl.render_bar_panel(&mut pm, &cx, w, panel_h);
         let presence = isl.content_anim().0.clamp(0.0, 1.0);
         let reveal_bottom = ry + rh * presence;
-        assert!(presence > 0.05 && presence < 0.9, "mid-unfold presence={presence}");
+        assert!(
+            presence > 0.05 && presence < 0.9,
+            "mid-unfold presence={presence}"
+        );
         // The top of the notch is already visible while the lower panel is still clipped away.
         assert!(
             px(&pm, (rx + rw / 2.0) as u32, (ry + 2.0) as u32)[3] > 0,
@@ -10850,7 +11572,10 @@ mod tests {
                 found = true;
             }
         }
-        assert!(found, "mid-switch accent pill should be between the workspace labels");
+        assert!(
+            found,
+            "mid-switch accent pill should be between the workspace labels"
+        );
         for _ in 0..24 {
             isl.step(1.0 / 60.0);
         }
@@ -10873,7 +11598,10 @@ mod tests {
             .find(|h| h.act == Act::BarVolume)
             .cloned()
             .expect("volume module");
-        let probe = (vol.x as u32 + 4, (crate::appearance::BAR_H / 2.0 - 9.0) as u32);
+        let probe = (
+            vol.x as u32 + 4,
+            (crate::appearance::BAR_H / 2.0 - 9.0) as u32,
+        );
 
         // Open the volume popover and let it settle: its bar module is lit.
         isl.set_state(St::BarVolume, &fx.now);

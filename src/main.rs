@@ -1,7 +1,7 @@
 mod appearance;
-mod bar_ui;
 mod apps;
 mod audio;
+mod bar_ui;
 mod cal;
 mod cal_ui;
 mod config;
@@ -14,8 +14,8 @@ mod gifpicker;
 mod hypr;
 mod icons;
 mod input;
-mod keybinds;
 mod island;
+mod keybinds;
 mod lyrics;
 mod motion;
 mod mpris;
@@ -29,18 +29,16 @@ mod themes;
 mod thumb;
 mod timeinfo;
 mod timer;
-mod updates;
 mod tray;
 mod tray_ui;
 mod ui;
+mod updates;
 mod vis;
 mod wallpaper;
 mod wallpaper_ui;
 
 use apps::{AppIconMsg, IconReq, Launcher};
 use audio::AudioMsg;
-use themes::{ThemeMsg, ThemeType};
-use updates::UpdateMsg;
 use cal::CalModel;
 use dash::{DView, Dash, Flow, KeybindAdd, SetPage};
 use favorites::Favorites;
@@ -53,8 +51,10 @@ use notif::{Msg, Store};
 use std::io::{Read, Write};
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::time::{Duration, Instant};
+use themes::{ThemeMsg, ThemeType};
 use timer::TimerModel;
 use tray::{TrayCmd, TrayModel, TrayMsg};
+use updates::UpdateMsg;
 use wallpaper::{KeyRes, WallMsg, Wallpaper};
 
 use smithay_client_toolkit::reexports::client::{
@@ -299,6 +299,10 @@ enum TimerEv {
     UpdatePoll(u64),
     /// the outgoing appearance finished retracting into the top edge: swap to the pending one
     PresetSwap(u64),
+    /// the overlay appearance morph reached t=1 and the target layer is configured: finish it
+    OverlayFinish(u64),
+    /// apply a config change that arrived while the overlay morph was running
+    ReapplyConfig,
 }
 
 /// Copy premultiplied RGBA (tiny-skia) into a wl_shm Argb8888 (little endian: B G R A) buffer.
@@ -335,6 +339,43 @@ struct PowerSaverSaved {
     bright: Option<f32>,
     anim: bool,
     blur: bool,
+}
+
+/// Cross-bar appearance morph rendered on the panel layer while both the old and new surfaces
+/// swap geometry underneath. `t` runs 0..1 over the standard 400 ms OutQuint appearance morph;
+/// old/new natural frames are frozen snapshots and the shell shape interpolates between them.
+struct PresetOverlay {
+    to: appearance::Appearance,
+    to_cfg: config::Config,
+    elapsed: f32,
+    old: tiny_skia::Pixmap,
+    new: tiny_skia::Pixmap,
+    old_shape: appearance::ShellShape,
+    new_shape: appearance::ShellShape,
+    old_fill: ([u8; 3], f32),
+    new_fill: ([u8; 3], f32),
+    mask: tiny_skia::Mask,
+    ready: bool,
+    started: bool,
+    finish_scheduled: bool,
+}
+
+fn mix_color(a: [u8; 3], b: [u8; 3], t: f32) -> [u8; 3] {
+    let t = t.clamp(0.0, 1.0);
+    let f = |x: u8, y: u8| (x as f32 + (y as f32 - x as f32) * t).round() as u8;
+    [f(a[0], b[0]), f(a[1], b[1]), f(a[2], b[2])]
+}
+
+fn appearance_fill(preset: appearance::Appearance, fmix: f32) -> ([u8; 3], f32) {
+    if preset.is_bar() {
+        let fmix = fmix.clamp(0.0, 1.0);
+        (
+            mix_color(appearance::NOTCH_BG, appearance::FLOATING_BAR_BG, fmix),
+            1.0 + (appearance::FLOATING_BAR_BG_ALPHA - 1.0) * fmix,
+        )
+    } else {
+        (appearance::NOTCH_BG, 1.0)
+    }
 }
 
 struct App {
@@ -384,6 +425,20 @@ struct App {
     /// True while the pending swap is being applied in `apply_config`.
     preset_swapping: bool,
     preset_swap_gen: u64,
+    /// Cross-bar appearance morph overlay (panel layer repurposed as a temporary full-width
+    /// transition canvas); `None` outside such a transition.
+    preset_overlay: Option<PresetOverlay>,
+    /// True while `apply_config` is applying the target at the end of an overlay morph.
+    preset_overlay_finishing: bool,
+    /// The overlay reached t=1 and applied the target config; keep its final frame on the panel
+    /// layer until the main surface has committed the target appearance.
+    overlay_handoff: bool,
+    /// A config apply arrived mid-overlay; pick it up again once the morph finishes.
+    config_reapply_pending: bool,
+    /// Snap the island to its target geometry on the first draw after an overlay finishes.
+    snap_island_on_draw: bool,
+    /// Which surface the outstanding frame callback belongs to (false = main layer).
+    frame_panel: bool,
     /// Persistent Hyprland workspaces currently applied (1..=n), None = disabled.
     ws_rules: Option<u8>,
     net_tx: smithay_client_toolkit::reexports::calloop::channel::Sender<NetMsg>,
@@ -520,7 +575,8 @@ fn frame_ready(got_callback: bool, frame_pending: bool, dirty: bool, busy: bool)
 impl App {
     /// Something is animating: the next frame must be drawn even without an input event.
     fn busy(&self) -> bool {
-        self.island.animating()
+        self.preset_overlay.is_some()
+            || self.island.animating()
             || (self.island.state == St::Wallpaper && self.wall.animating())
             || (self.island.state == St::GifPicker && self.gif.animating())
     }
@@ -551,8 +607,498 @@ impl App {
         self.draw();
     }
 
+    fn ctx_for<'a>(&'a self, cfg: &'a config::Config, pos_s: f64) -> Ctx<'a> {
+        Ctx {
+            fonts: &self.fonts,
+            theme: &self.theme,
+            cfg,
+            ws_ids: &self.hypr.ids,
+            ws_active: self.hypr.active,
+            ws_name: &self.hypr.active_name,
+            now: self.now,
+            batt: self.batt.as_ref(),
+            notifs: &self.store.list,
+            latest: self.store.latest.as_ref(),
+            music: self.music.as_ref(),
+            liked: self.track_liked(),
+            art: self.art.as_ref(),
+            pos_s,
+            seek_preview: self.seek_drag.map(|d| d.2),
+            vis_phase: self.start.elapsed().as_secs_f32() * 4.0,
+            osd_kind: self.osd_kind,
+            osd_value: self.osd_value,
+            muted: self.muted,
+            power_idx: self.power_idx,
+            power_armed: self.power_armed,
+            launcher: &self.launcher,
+            wall: &self.wall,
+            gif: &self.gif,
+            cal: &self.cal,
+            lyrics: &self.lyrics,
+            vis: &self.vis,
+            tray: &self.tray,
+            tray_hover: self.tray_hover,
+            hover: self.hover_act,
+            timer: &self.timer,
+            timer_rem: self.timer.remaining_now(),
+            dash: &self.dash,
+            bright: self.bright,
+            vol: self.vol,
+        }
+    }
+
+    fn bar_clock_width(&self, cfg: &config::Config) -> f32 {
+        let clock = if cfg.clock_date {
+            format!(
+                "{} {}  {}",
+                timeinfo::WEEKDAYS_SHORT[(self.now.wday as usize) % 7],
+                self.now.date_string(),
+                self.now.time_string()
+            )
+        } else {
+            self.now.time_string()
+        };
+        ui::width(&self.fonts, &ui::BAR_CLOCK, &clock)
+    }
+
+    fn bar_shell(
+        &self,
+        preset: appearance::Appearance,
+        surf_w: f32,
+        bar_h: f32,
+        fmix: f32,
+        clock_w: f32,
+    ) -> appearance::ShellShape {
+        if preset.is_floating() {
+            appearance::ShellShape::floating(surf_w, bar_h, clock_w, fmix)
+                .unwrap_or_else(|| appearance::ShellShape::flat(surf_w, bar_h))
+        } else {
+            appearance::ShellShape::flat(surf_w, bar_h)
+        }
+    }
+
+    /// Capture old/new appearance frames and start the cross-bar overlay morph on the panel
+    /// layer. Returns false when there is nothing to morph (or the surface is too small).
+    fn start_preset_overlay(&mut self, target_cfg: config::Config, target_state: St) -> bool {
+        let from = self.cfg.appearance;
+        let to = target_cfg.appearance;
+        if from == to {
+            return false;
+        }
+        let overlay_w = self.panel_w.max(1.0);
+        let gs = gfx::gscale();
+        let pos_s = self.est_pos_us() as f64 / 1e6;
+        let old_cfg = self.cfg.clone();
+        let old_state = self.island.state;
+        let (old_pm, old_rect_nat, old_r) = {
+            let mut oi = self.island.clone();
+            let cx = self.ctx_for(&old_cfg, pos_s);
+            let Some(v) = oi.snapshot_frame(&cx, overlay_w, old_state) else {
+                return false;
+            };
+            v
+        };
+        let (target_pm, target_rect, target_r) = {
+            let mut ti = self.island.clone();
+            let cx = self.ctx_for(&target_cfg, pos_s);
+            let Some(v) = ti.snapshot_frame(&cx, overlay_w, target_state) else {
+                return false;
+            };
+            v
+        };
+        let old_bar = from.is_bar();
+        let new_bar = to.is_bar();
+        let old_rect = if old_bar {
+            (0.0, 0.0, overlay_w, old_rect_nat.3)
+        } else {
+            let xoff = (overlay_w - SURF_W as f32) * 0.5;
+            (
+                old_rect_nat.0 + xoff,
+                old_rect_nat.1,
+                old_rect_nat.2,
+                old_rect_nat.3,
+            )
+        };
+        let new_rect = if new_bar {
+            (0.0, 0.0, overlay_w, target_rect.3)
+        } else {
+            let xoff = (overlay_w - SURF_W as f32) * 0.5;
+            (
+                target_rect.0 + xoff,
+                target_rect.1,
+                target_rect.2,
+                target_rect.3,
+            )
+        };
+        let old_clock = if self.cfg.bar_clock {
+            self.bar_clock_width(&self.cfg)
+        } else {
+            0.0
+        };
+        let new_clock = if target_cfg.bar_clock {
+            self.bar_clock_width(&target_cfg)
+        } else {
+            0.0
+        };
+        let old_shape = if old_bar {
+            let fmix = if from.is_floating() {
+                self.island.bar_floating()
+            } else {
+                0.0
+            };
+            self.bar_shell(from, overlay_w, old_rect.3, fmix, old_clock)
+        } else {
+            appearance::ShellShape::island(from, old_rect, old_r)
+        };
+        let new_shape = if new_bar {
+            let fmix = if to.is_floating() { 1.0 } else { 0.0 };
+            self.bar_shell(to, overlay_w, new_rect.3, fmix, new_clock)
+        } else {
+            appearance::ShellShape::island(to, new_rect, target_r)
+        };
+        let old_bottom = old_rect.1 + old_rect.3;
+        let new_bottom = new_rect.1 + new_rect.3;
+        let overlay_h = old_bottom
+            .max(new_bottom)
+            .max(24.0)
+            .ceil()
+            .min(SURF_H as f32)
+            .max(1.0);
+        let ow_px = ((overlay_w * gs).ceil() as u32).max(1);
+        let oh_px = ((overlay_h * gs).ceil() as u32).max(1);
+        let Some(mut old_canvas) = tiny_skia::Pixmap::new(ow_px, oh_px) else {
+            return false;
+        };
+        let Some(mut new_canvas) = tiny_skia::Pixmap::new(ow_px, oh_px) else {
+            return false;
+        };
+        old_canvas.data_mut().fill(0);
+        new_canvas.data_mut().fill(0);
+        let old_x = if old_bar {
+            0
+        } else {
+            ((overlay_w - SURF_W as f32) * 0.5 * gs).round() as i32
+        };
+        let new_x = if new_bar {
+            0
+        } else {
+            ((overlay_w - SURF_W as f32) * 0.5 * gs).round() as i32
+        };
+        let img_paint = tiny_skia::PixmapPaint::default();
+        old_canvas.draw_pixmap(
+            old_x,
+            0,
+            old_pm.as_ref(),
+            &img_paint,
+            tiny_skia::Transform::identity(),
+            None,
+        );
+        new_canvas.draw_pixmap(
+            new_x,
+            0,
+            target_pm.as_ref(),
+            &img_paint,
+            tiny_skia::Transform::identity(),
+            None,
+        );
+        let Some(mask) = tiny_skia::Mask::new(ow_px, oh_px) else {
+            return false;
+        };
+        let old_fmix = if old_bar && from.is_floating() {
+            self.island.bar_floating()
+        } else {
+            0.0
+        };
+        let new_fmix = if new_bar && to.is_floating() {
+            1.0
+        } else {
+            0.0
+        };
+        let old_fill = appearance_fill(from, old_fmix);
+        let new_fill = appearance_fill(to, new_fmix);
+        self.preset_overlay = Some(PresetOverlay {
+            to,
+            to_cfg: target_cfg,
+            elapsed: 0.0,
+            old: old_canvas,
+            new: new_canvas,
+            old_shape,
+            new_shape,
+            old_fill,
+            new_fill,
+            mask,
+            ready: false,
+            started: false,
+            finish_scheduled: false,
+        });
+        self.preset_swap_pending = true;
+        self.preset_swap_gen += 1;
+        // Repurpose the panel layer as the full-width transition canvas; it was transparent or
+        // held only dropdown/tray content that this transition's eligibility check excluded.
+        self.panel_pixmap = None;
+        self.panel_pool = None;
+        self.panel_h = 1.0;
+        self.panel_blank = false;
+        if let Ok(region) = Region::new(&self.compositor) {
+            self.panel_layer
+                .wl_surface()
+                .set_input_region(Some(region.wl_region()));
+        }
+        self.panel_layer.set_margin(0, 0, 0, 0);
+        self.panel_layer.set_size(0, overlay_h.ceil() as u32);
+        self.panel_layer.commit();
+        self.panel_configured = false;
+        true
+    }
+
+    fn overlay_panel_ready(&mut self) {
+        let dims = self
+            .panel_pixmap
+            .as_ref()
+            .map(|p| (p.width(), p.height()))
+            .unwrap_or((0, 0));
+        if let Some(ov) = self.preset_overlay.as_mut() {
+            if dims.0 > 0 && dims.1 > 0 {
+                if let Some(m) = tiny_skia::Mask::new(dims.0, dims.1) {
+                    ov.mask = m;
+                }
+            }
+            ov.ready = true;
+        }
+        self.frame_pending = false;
+        self.dirty = true;
+        if self.configured {
+            self.redraw();
+        }
+    }
+
+    /// True when the main layer's configured geometry matches the given appearance.
+    fn layer_geometry_matches(&self, app: appearance::Appearance, bar_height: f32) -> bool {
+        if !self.configured {
+            return false;
+        }
+        if app.is_bar() {
+            let bh = bar_height.clamp(28.0, 56.0);
+            (self.surf_h - bh).abs() < 0.6 && (self.surf_w - self.panel_w).abs() < 1.5
+        } else {
+            (self.surf_w - SURF_W as f32).abs() < 0.5 && (self.surf_h - SURF_H as f32).abs() < 0.5
+        }
+    }
+
+    fn begin_overlay_layers(&mut self) {
+        // Hide the old main surface while keeping its current geometry for the whole transition.
+        // Reconfiguring it to the target geometry this early made the compositor stretch/show
+        // stale main-layer buffers below the overlay (the two translucent boxes artifact). The
+        // target geometry is only applied after the overlay has reached its final frame.
+        let bw = self.pixmap.width() as i32;
+        let bh = self.pixmap.height() as i32;
+        if bw > 0 && bh > 0 {
+            if let Ok((buffer, canvas)) =
+                self.pool
+                    .create_buffer(bw, bh, bw * 4, wl_shm::Format::Argb8888)
+            {
+                canvas.fill(0);
+                let surf = self.layer.wl_surface().clone();
+                let _ = buffer.attach_to(&surf);
+                if let Ok(region) = Region::new(&self.compositor) {
+                    self.layer
+                        .wl_surface()
+                        .set_input_region(Some(region.wl_region()));
+                }
+                self.layer.commit();
+            }
+        }
+        self.prev_dmg = None;
+        self.frame_pending = false;
+        self.frame_panel = true;
+    }
+
+    fn draw_preset_overlay(&mut self, dt: f32) {
+        let Some(mut ov) = self.preset_overlay.take() else {
+            return;
+        };
+        let mut just_started = false;
+        if !ov.started {
+            self.begin_overlay_layers();
+            ov.started = true;
+            just_started = true;
+        }
+        if !just_started {
+            ov.elapsed = (ov.elapsed + dt).min(0.4);
+        }
+        let q = (ov.elapsed / 0.4).clamp(0.0, 1.0);
+        let t = motion::out_quint(q);
+        let done = ov.elapsed >= 0.4;
+        if let Some(ppm) = self.panel_pixmap.as_mut() {
+            ppm.data_mut().fill(0);
+            gfx::reset_content_scale();
+            gfx::reset_local_transform();
+            gfx::reset_scene_scale();
+            let mut shell = appearance::ShellShape::lerp(ov.old_shape, ov.new_shape, t);
+            let old_tab = ov.old_shape.has_tab();
+            let new_tab = ov.new_shape.has_tab();
+            if old_tab != new_tab {
+                // Let the center tab appear only once the shell is at full width (expanding to
+                // Floating), and disappear right after the first frame (shrinking away), so it
+                // never lingers as a small bottom notch or top seam on an intermediate pill.
+                let k = if new_tab {
+                    ((q - 0.75) / 0.25).clamp(0.0, 1.0)
+                } else {
+                    (1.0 - (q / 0.02)).clamp(0.0, 1.0)
+                };
+                shell = shell.scale_tab(k);
+            }
+            if let Some(path) = shell.path() {
+                let fill = mix_color(ov.old_fill.0, ov.new_fill.0, t);
+                let alpha = ov.old_fill.1 + (ov.new_fill.1 - ov.old_fill.1) * t;
+                let mut paint = tiny_skia::Paint::default();
+                paint.set_color(gfx::rgba(fill, alpha));
+                paint.anti_alias = true;
+                ppm.fill_path(&path, &paint, tiny_skia::FillRule::Winding, gfx::tf(), None);
+                ov.mask.clear();
+                ov.mask
+                    .fill_path(&path, tiny_skia::FillRule::Winding, true, gfx::tf());
+                let base = tiny_skia::PixmapPaint::default();
+                // Sequential content fades in raw time: the old content leaves first, the new
+                // content enters only once the OutQuint shell is essentially at its target size
+                // (q=0.72 -> shape t=0.998), so layouts never overlap or clip at the morph edge.
+                let old_a = (1.0 - ((q - 0.25) / 0.45).clamp(0.0, 1.0)).clamp(0.0, 1.0);
+                let new_a = ((q - 0.72) / 0.28).clamp(0.0, 1.0);
+                if old_a > 0.001 {
+                    let mut p = base;
+                    p.opacity = old_a;
+                    ppm.draw_pixmap(
+                        0,
+                        0,
+                        ov.old.as_ref(),
+                        &p,
+                        tiny_skia::Transform::identity(),
+                        Some(&ov.mask),
+                    );
+                }
+                if new_a > 0.001 {
+                    let mut p = base;
+                    p.opacity = new_a;
+                    ppm.draw_pixmap(
+                        0,
+                        0,
+                        ov.new.as_ref(),
+                        &p,
+                        tiny_skia::Transform::identity(),
+                        Some(&ov.mask),
+                    );
+                }
+            }
+        }
+        self.preset_overlay = Some(ov);
+        self.commit_overlay_panel();
+        let need_finish = done;
+        if need_finish {
+            if let Some(ov) = self.preset_overlay.as_mut() {
+                if !ov.finish_scheduled {
+                    ov.finish_scheduled = true;
+                    let g = self.preset_swap_gen;
+                    self.schedule(1, TimerEv::OverlayFinish(g));
+                }
+            }
+        }
+    }
+
+    fn commit_overlay_panel(&mut self) {
+        let (pw, ph) = match self.panel_pixmap.as_ref() {
+            Some(pm) => (pm.width() as i32, pm.height() as i32),
+            None => return,
+        };
+        if pw <= 0 || ph <= 0 {
+            return;
+        }
+        let Some(pool) = self.panel_pool.as_mut() else {
+            return;
+        };
+        let Some(pm) = self.panel_pixmap.as_ref() else {
+            return;
+        };
+        if let Ok((buffer, canvas)) = pool.create_buffer(pw, ph, pw * 4, wl_shm::Format::Argb8888) {
+            let n = (pw as usize) * (ph as usize) * 4;
+            let (dst, src) = (&mut canvas[..n], &pm.data()[..n]);
+            copy_swizzled(dst, src);
+            let surf = self.panel_layer.wl_surface().clone();
+            surf.damage_buffer(0, 0, pw, ph);
+            if !self.frame_pending {
+                self.request_frame();
+            }
+            let _ = buffer.attach_to(&surf);
+            self.panel_layer.commit();
+        }
+        self.dirty = false;
+    }
+
+    fn finish_preset_overlay(&mut self) {
+        let Some(ov) = self.preset_overlay.take() else {
+            return;
+        };
+        self.snap_island_on_draw = true;
+        self.preset_swap_pending = false;
+        self.frame_pending = false;
+        self.frame_panel = false;
+        self.overlay_handoff = true;
+        self.preset_overlay_finishing = true;
+        self.preset_swapping = true;
+        self.apply_config_with(ov.to_cfg);
+        self.preset_swapping = false;
+        self.preset_overlay_finishing = false;
+        self.dirty = true;
+        if self.config_reapply_pending {
+            self.config_reapply_pending = false;
+            if config::get() != self.cfg {
+                self.schedule(1, TimerEv::ReapplyConfig);
+            }
+        }
+    }
+
+    fn hide_overlay_panel(&mut self) {
+        if let (Some(pm), Some(pool)) = (self.panel_pixmap.as_ref(), self.panel_pool.as_mut()) {
+            let (pw, ph) = (pm.width() as i32, pm.height() as i32);
+            if pw > 0 && ph > 0 {
+                if let Ok((buffer, canvas)) =
+                    pool.create_buffer(pw, ph, pw * 4, wl_shm::Format::Argb8888)
+                {
+                    canvas.fill(0);
+                    let surf = self.panel_layer.wl_surface().clone();
+                    let _ = buffer.attach_to(&surf);
+                }
+            }
+        }
+        if let Ok(region) = Region::new(&self.compositor) {
+            self.panel_layer
+                .wl_surface()
+                .set_input_region(Some(region.wl_region()));
+        }
+        let bar_h = self.cfg.bar_height.clamp(28.0, 56.0).ceil() as i32;
+        self.panel_layer.set_margin(bar_h, 0, 0, 0);
+        self.panel_layer.set_size(0, 1);
+        self.panel_layer.commit();
+        self.panel_configured = false;
+        self.panel_h = 1.0;
+        self.panel_pixmap = None;
+        self.panel_pool = None;
+        self.panel_blank = false;
+        self.island.tray_popup_bottom = 0.0;
+        self.island.tray_menu_rect = None;
+        crate::sys::malloc_trim();
+    }
+
     fn request_frame(&mut self) {
-        let surf = self.layer.wl_surface().clone();
+        let use_panel = self
+            .preset_overlay
+            .as_ref()
+            .is_some_and(|o| o.ready && o.started);
+        self.frame_panel = use_panel;
+        let surf = if use_panel {
+            self.panel_layer.wl_surface().clone()
+        } else {
+            self.layer.wl_surface().clone()
+        };
         surf.frame(&self.qh, surf.clone());
         self.frame_pending = true;
     }
@@ -863,7 +1409,10 @@ impl App {
         if let Some(vp) = &self.panel_viewport {
             vp.set_destination(w.round() as i32, h.round() as i32);
         }
-        if self.cfg.appearance.is_bar() || self.panel_pixmap.is_some() {
+        if self.cfg.appearance.is_bar()
+            || self.panel_pixmap.is_some()
+            || self.preset_overlay.is_some()
+        {
             let old_px = self
                 .panel_pixmap
                 .as_ref()
@@ -875,7 +1424,7 @@ impl App {
             if let Some(pm) = tiny_skia::Pixmap::new(pw, ph) {
                 self.panel_pixmap = Some(pm);
             }
-            if self.cfg.appearance.is_bar() {
+            if self.cfg.appearance.is_bar() && self.preset_overlay.is_none() {
                 self.ensure_mask(pw, ph);
             }
             self.reset_panel_pool();
@@ -968,11 +1517,7 @@ impl App {
     fn apply_kb_focus(&mut self) {
         let want = matches!(
             self.island.state,
-            St::Power
-                | St::AppLauncher
-                | St::Wallpaper
-                | St::GifPicker
-                | St::TimerSetup
+            St::Power | St::AppLauncher | St::Wallpaper | St::GifPicker | St::TimerSetup
         ) || (self.island.state == St::OmniCalendar && self.cal.sel_day.is_some())
             || (self.island.state == St::Dashboard
                 && self.dash.view == DView::WifiPassword
@@ -1007,6 +1552,10 @@ impl App {
 
     fn apply_config(&mut self) {
         let c = config::get();
+        self.apply_config_with(c);
+    }
+
+    fn apply_config_with(&mut self, c: config::Config) {
         let appearance_changed = self.cfg.appearance != c.appearance;
         let crosses_bar = self.cfg.appearance.is_bar() != c.appearance.is_bar();
         // A Classic/Notch <-> Top Bar change first retracts the outgoing appearance into the top
@@ -1014,6 +1563,10 @@ impl App {
         // pending, repeated config applies either keep the target or cancel it (reverted / moved
         // back to the current side), and the retract is aborted in the latter case.
         if self.preset_swap_pending && !self.preset_swapping {
+            if self.preset_overlay.is_some() {
+                self.config_reapply_pending = true;
+                return;
+            }
             if crosses_bar {
                 return;
             }
@@ -1022,6 +1575,28 @@ impl App {
             self.island.cancel_preset_exit();
         }
         if appearance_changed && crosses_bar && self.configured && !self.preset_swapping {
+            // Use the overlay morph when neither side has a Top Bar dropdown open (a dropdown
+            // lives on the panel surface, which the overlay repurposes for the transition).
+            let old_bar_panel =
+                self.cfg.appearance.is_bar() && crate::island::bar_panel_state(self.island.state);
+            let target_state = if self.cfg.appearance.is_bar()
+                && !c.appearance.is_bar()
+                && matches!(
+                    self.island.state,
+                    St::BarVolume | St::BarBattery | St::BarNotifs | St::AppLauncher
+                ) {
+                St::Idle
+            } else {
+                self.island.state
+            };
+            let new_bar_panel =
+                c.appearance.is_bar() && crate::island::bar_panel_state(target_state);
+            if !old_bar_panel && !new_bar_panel {
+                if self.start_preset_overlay(c.clone(), target_state) {
+                    self.redraw();
+                    return;
+                }
+            }
             self.preset_swap_pending = true;
             self.preset_swap_gen += 1;
             let gen = self.preset_swap_gen;
@@ -1050,6 +1625,8 @@ impl App {
         } else if appearance_changed {
             if was_bar == now_bar {
                 self.island.set_appearance_look(c.appearance, true);
+            } else if self.preset_overlay_finishing {
+                self.island.set_appearance_look(c.appearance, false);
             } else {
                 self.island.set_appearance_look(c.appearance, false);
                 self.island.start_preset_reveal();
@@ -1067,15 +1644,19 @@ impl App {
                     ) {
                         self.go_resting();
                     }
-                    self.hide_panel_surface();
-                } else {
+                    if !self.preset_overlay_finishing {
+                        self.hide_panel_surface();
+                    }
+                } else if !self.preset_overlay_finishing {
                     self.ensure_panel_alloc();
                 }
                 // Re-home exclusive keyboard focus (bar surface vs panel surface).
                 self.kb_exclusive = false;
-                self.panel_layer.set_keyboard_interactivity(KeyboardInteractivity::None);
+                self.panel_layer
+                    .set_keyboard_interactivity(KeyboardInteractivity::None);
                 self.panel_layer.commit();
-                self.layer.set_keyboard_interactivity(KeyboardInteractivity::None);
+                self.layer
+                    .set_keyboard_interactivity(KeyboardInteractivity::None);
                 self.layer.commit();
                 self.apply_kb_focus();
             }
@@ -1090,9 +1671,13 @@ impl App {
                     // reconfigure the bar surface and move the panel surface's top margin.
                     configure_layer(&self.layer, c.appearance, c.bar_height);
                     self.layer.commit();
-                    if now_bar || was_bar {
-                        self.panel_layer
-                            .set_margin(c.bar_height.clamp(28.0, 56.0).ceil() as i32, 0, 0, 0);
+                    if (now_bar || was_bar) && !self.preset_overlay_finishing {
+                        self.panel_layer.set_margin(
+                            c.bar_height.clamp(28.0, 56.0).ceil() as i32,
+                            0,
+                            0,
+                            0,
+                        );
                         self.panel_layer.commit();
                     }
                     self.configured = false;
@@ -1476,9 +2061,8 @@ impl App {
                 3 => hypr::set_rounding((v * hypr::ROUNDING_MAX).round() as i32),
                 4 => audio::set_mic_volume(self.audio_tx.clone(), v),
                 5 => {
-                    let px = (sys::CURSOR_MIN
-                        + v * (sys::CURSOR_MAX - sys::CURSOR_MIN))
-                        .round() as i32;
+                    let px =
+                        (sys::CURSOR_MIN + v * (sys::CURSOR_MAX - sys::CURSOR_MIN)).round() as i32;
                     let theme = self.dash.cursor_theme.clone();
                     sys::set_cursor_size(px, &theme);
                 }
@@ -1494,13 +2078,13 @@ impl App {
                 }
                 8 => hypr::set_border_size((v * hypr::BORDER_MAX).round() as i32),
                 9 => {
-                    let value = hypr::SENSITIVITY_MIN
-                        + v * (hypr::SENSITIVITY_MAX - hypr::SENSITIVITY_MIN);
+                    let value =
+                        hypr::SENSITIVITY_MIN + v * (hypr::SENSITIVITY_MAX - hypr::SENSITIVITY_MIN);
                     hypr::set_sensitivity(value);
                 }
                 10 => {
-                    let hz = hypr::REPEAT_RATE_MIN
-                        + v * (hypr::REPEAT_RATE_MAX - hypr::REPEAT_RATE_MIN);
+                    let hz =
+                        hypr::REPEAT_RATE_MIN + v * (hypr::REPEAT_RATE_MAX - hypr::REPEAT_RATE_MIN);
                     hypr::set_repeat_rate(hz.round() as i32);
                 }
                 11 => {
@@ -1574,8 +2158,7 @@ impl App {
                             self.dash.cursor_theme = theme.clone();
                             self.refresh_cursor_themes();
                             let px = (sys::CURSOR_MIN
-                                + self.dash.cursor_size
-                                    * (sys::CURSOR_MAX - sys::CURSOR_MIN))
+                                + self.dash.cursor_size * (sys::CURSOR_MAX - sys::CURSOR_MIN))
                                 .round() as i32;
                             sys::set_cursor_theme(&theme, px);
                         }
@@ -1710,7 +2293,13 @@ impl App {
                 let (ctrl, shift) = (self.mods.ctrl, self.mods.shift);
                 let d = &mut self.dash;
                 if d.update_password_edit
-                    .handle(&mut d.update_password, ev.keysym, ev.utf8.as_deref(), ctrl, shift)
+                    .handle(
+                        &mut d.update_password,
+                        ev.keysym,
+                        ev.utf8.as_deref(),
+                        ctrl,
+                        shift,
+                    )
                     .is_some()
                 {
                     self.redraw();
@@ -2465,12 +3054,7 @@ impl App {
                         if let Some(i) = self.dash.set_focus {
                             let acts = self.settings_focus_acts();
                             if let Some(a) = acts.get(i).copied() {
-                                if let Some(hit) = self
-                                    .hits
-                                    .iter()
-                                    .find(|h| h.act == a)
-                                    .copied()
-                                {
+                                if let Some(hit) = self.hits.iter().find(|h| h.act == a).copied() {
                                     self.click(
                                         (hit.x + hit.w / 2.0) as f64,
                                         (hit.y + hit.h / 2.0) as f64,
@@ -2834,10 +3418,10 @@ impl App {
                                 self.dash.ntp_enabled = sys::read_ntp();
                                 self.dash.timezone = sys::read_timezone();
                                 self.dash.sys_info = sys::collect_sys_info();
-                if !self.dash.update_checked && !self.dash.update_checking {
-                    self.dash.update_checking = true;
-                    updates::check(self.update_tx.clone());
-                }
+                                if !self.dash.update_checked && !self.dash.update_checking {
+                                    self.dash.update_checking = true;
+                                    updates::check(self.update_tx.clone());
+                                }
                                 if self.dash.drag.is_none() {
                                     self.refresh_hypr_settings();
                                 }
@@ -2930,6 +3514,14 @@ impl App {
                 if g == self.seek_gen && self.seek_hold.take().is_some() {
                     self.redraw();
                 }
+            }
+            TimerEv::OverlayFinish(g) => {
+                if g == self.preset_swap_gen && self.preset_overlay.is_some() {
+                    self.finish_preset_overlay();
+                }
+            }
+            TimerEv::ReapplyConfig => {
+                self.apply_config();
             }
             TimerEv::PresetSwap(g) => {
                 if g == self.preset_swap_gen && self.preset_swap_pending {
@@ -3289,7 +3881,10 @@ impl App {
             };
         }
         self.go(St::NotificationPill);
-        self.set_deadline(self.cfg.notification_timeout_ms as u64, St::NotificationPill);
+        self.set_deadline(
+            self.cfg.notification_timeout_ms as u64,
+            St::NotificationPill,
+        );
     }
 
     fn after_remove(&mut self) {
@@ -3354,20 +3949,28 @@ impl App {
 
     fn draw(&mut self) {
         if !self.prof.on {
-            return self.draw_inner();
+            self.draw_inner();
+        } else {
+            let t0 = Instant::now();
+            self.draw_inner();
+            let ms = t0.elapsed().as_secs_f64() * 1000.0;
+            self.prof.record(t0, ms);
         }
-        let t0 = Instant::now();
-        self.draw_inner();
-        let ms = t0.elapsed().as_secs_f64() * 1000.0;
-        self.prof.record(t0, ms);
+        if self.overlay_handoff
+            && self.layer_geometry_matches(self.cfg.appearance, self.cfg.bar_height)
+        {
+            // The target surface has committed its first frame under the frozen final overlay
+            // frame; now the overlay can be cleared and shrunk without any visible gap.
+            self.overlay_handoff = false;
+            self.hide_overlay_panel();
+        }
     }
 
     /// Rows (logical px) that everything drawn this frame can reach from the island's top edge:
     /// the island itself, and the tray tooltip / menu, which hang below it. (Classic / Notch.)
     fn full_frame_rows(&self) -> u32 {
         let preset = self.cfg.appearance;
-        let (_, ry, _, h) =
-            appearance::to_screen_rect(preset, self.island.rect(), self.surf_w);
+        let (_, ry, _, h) = appearance::to_screen_rect(preset, self.island.rect(), self.surf_w);
         let (_, _, _, tray_bottom) =
             appearance::to_screen_rect(preset, self.island.tray_bottom_rect(), self.surf_w);
         let bubble_bottom = self
@@ -3415,14 +4018,19 @@ impl App {
     }
 
     fn draw_inner(&mut self) {
-        if !self.configured {
-            return;
-        }
         let t = Instant::now();
         let dt = match self.last_frame {
             Some(l) => t.duration_since(l).as_secs_f32().min(0.05),
             None => 1.0 / 60.0,
         };
+        if self.preset_overlay.as_ref().is_some_and(|o| o.ready) {
+            self.last_frame = Some(t);
+            self.draw_preset_overlay(dt);
+            return;
+        }
+        if !self.configured {
+            return;
+        }
         self.last_frame = Some(t);
         if self.cfg.appearance.is_bar() {
             self.draw_inner_bar(t, dt);
@@ -3479,7 +4087,12 @@ impl App {
             if self.island.settled() {
                 gfx::set_snap(true);
             }
-            self.island.retarget(&cx);
+            if self.snap_island_on_draw {
+                self.snap_island_on_draw = false;
+                self.island.snap_to_target(&cx);
+            } else {
+                self.island.retarget(&cx);
+            }
             self.island.step(dt);
             gfx::set_snap(
                 !(self.island.morphing()
@@ -3548,12 +4161,7 @@ impl App {
             }
             if self.island.tray_menu_visible() {
                 // an open menu catches clicks everywhere (click outside closes it)
-                region.add(
-                    0,
-                    0,
-                    self.surf_w.ceil() as i32,
-                    self.surf_h.ceil() as i32,
-                );
+                region.add(0, 0, self.surf_w.ceil() as i32, self.surf_h.ceil() as i32);
             }
             self.layer
                 .wl_surface()
@@ -3609,8 +4217,6 @@ impl App {
         }
     }
 
-
-
     /// Top Bar frame: renders the fixed bar strip on `self.layer` and (when needed) the
     /// dropdown/popup panel on `self.panel_layer`. The bar surface never resizes after its initial
     /// configure, so opening/closing panels cannot trigger a compositor layer-resize animation or
@@ -3664,7 +4270,12 @@ impl App {
             if self.island.settled() {
                 gfx::set_snap(true);
             }
-            self.island.retarget(&cx);
+            if self.snap_island_on_draw {
+                self.snap_island_on_draw = false;
+                self.island.snap_to_target(&cx);
+            } else {
+                self.island.retarget(&cx);
+            }
             self.island.step(dt);
             gfx::set_snap(
                 !(self.island.morphing()
@@ -3722,12 +4333,9 @@ impl App {
                     let mut became_blank = false;
                     if let Some(ppm) = self.panel_pixmap.as_mut() {
                         ppm.data_mut().fill(0);
-                        let mut ph = self.island.render_bar_panel(
-                            ppm,
-                            &cx,
-                            self.panel_w,
-                            self.panel_h,
-                        );
+                        let mut ph =
+                            self.island
+                                .render_bar_panel(ppm, &cx, self.panel_w, self.panel_h);
                         let off = self.cfg.bar_height;
                         for h in &mut ph {
                             h.y += off;
@@ -3817,9 +4425,9 @@ impl App {
 
         // Commit the bar strip.
         let (bw, bh) = (self.pixmap.width() as i32, self.pixmap.height() as i32);
-        if let Ok((buffer, canvas)) = self
-            .pool
-            .create_buffer(bw, bh, bw * 4, wl_shm::Format::Argb8888)
+        if let Ok((buffer, canvas)) =
+            self.pool
+                .create_buffer(bw, bh, bw * 4, wl_shm::Format::Argb8888)
         {
             let n = (bw as usize) * (bh as usize) * 4;
             let (dst, src) = (&mut canvas[..n], &self.pixmap.data()[..n]);
@@ -3835,8 +4443,16 @@ impl App {
 
         // Commit the panel surface when it was rendered (or cleared to transparent).
         if panel_commit {
-            let pw = self.panel_pixmap.as_ref().map(|p| p.width() as i32).unwrap_or(0);
-            let ph = self.panel_pixmap.as_ref().map(|p| p.height() as i32).unwrap_or(0);
+            let pw = self
+                .panel_pixmap
+                .as_ref()
+                .map(|p| p.width() as i32)
+                .unwrap_or(0);
+            let ph = self
+                .panel_pixmap
+                .as_ref()
+                .map(|p| p.height() as i32)
+                .unwrap_or(0);
             if pw > 0 && ph > 0 {
                 if let (Some(pool), Some(ppm)) =
                     (self.panel_pool.as_mut(), self.panel_pixmap.as_ref())
@@ -4026,20 +4642,25 @@ impl App {
             return;
         }
         let (ctrl, shift) = (self.mods.ctrl, self.mods.shift);
-        let changed = if let Some(KeybindAdd::Cmd { buf, edit, .. }) = self.dash.keybind_add.as_mut()
-        {
-            edit.handle(buf, ev.keysym, ev.utf8.as_deref(), ctrl, shift)
-                .is_some()
-        } else {
-            false
-        };
+        let changed =
+            if let Some(KeybindAdd::Cmd { buf, edit, .. }) = self.dash.keybind_add.as_mut() {
+                edit.handle(buf, ev.keysym, ev.utf8.as_deref(), ctrl, shift)
+                    .is_some()
+            } else {
+                false
+            };
         if changed {
             self.redraw();
         }
     }
 
     fn keybind_capture_key(&mut self, ev: KeyEvent) {
-        if ev.keysym == Keysym::Escape && !self.mods.ctrl && !self.mods.alt && !self.mods.shift && !self.mods.logo {
+        if ev.keysym == Keysym::Escape
+            && !self.mods.ctrl
+            && !self.mods.alt
+            && !self.mods.shift
+            && !self.mods.logo
+        {
             self.dash.keybind_key = None;
             self.apply_kb_focus();
             self.redraw();
@@ -4206,25 +4827,13 @@ impl App {
             }
             Keysym::c | Keysym::C if ctrl => {
                 if let Some((a, b)) = self.search_sel() {
-                    let text: String = self
-                        .dash
-                        .set_search
-                        .chars()
-                        .skip(a)
-                        .take(b - a)
-                        .collect();
+                    let text: String = self.dash.set_search.chars().skip(a).take(b - a).collect();
                     sys::clipboard_set(&text);
                 }
             }
             Keysym::x | Keysym::X if ctrl => {
                 if let Some((a, b)) = self.search_sel() {
-                    let text: String = self
-                        .dash
-                        .set_search
-                        .chars()
-                        .skip(a)
-                        .take(b - a)
-                        .collect();
+                    let text: String = self.dash.set_search.chars().skip(a).take(b - a).collect();
                     sys::clipboard_set(&text);
                     self.search_delete_range(a, b);
                 }
@@ -4431,7 +5040,10 @@ impl App {
                 }
             }
         } else {
-            let cat = self.dash.set_cat.min(config::CATEGORIES.len().saturating_sub(1));
+            let cat = self
+                .dash
+                .set_cat
+                .min(config::CATEGORIES.len().saturating_sub(1));
             for row in config::CATEGORIES[cat].rows {
                 if let Some(a) = Self::row_focus_act(row) {
                     acts.push(a);
@@ -4788,7 +5400,10 @@ impl App {
                 if id == config::T_WIFI {
                     self.dash.wifi_enabled = !self.dash.wifi_enabled;
                     let on = if self.dash.wifi_enabled { "on" } else { "off" };
-                    net::wifi_cmd(self.net_tx.clone(), vec!["radio".into(), "wifi".into(), on.into()]);
+                    net::wifi_cmd(
+                        self.net_tx.clone(),
+                        vec!["radio".into(), "wifi".into(), on.into()],
+                    );
                     self.redraw();
                 } else if id == config::T_BT {
                     self.dash.bt_powered = !self.dash.bt_powered;
@@ -4898,8 +5513,7 @@ impl App {
                     self.dash.set_armed = None;
                     match other {
                         config::A_WIFI => {
-                            let cat = config::category_of_row(other)
-                                .unwrap_or(self.dash.set_cat);
+                            let cat = config::category_of_row(other).unwrap_or(self.dash.set_cat);
                             self.go(St::Dashboard);
                             self.settings_back = Some(cat);
                             self.dash_set_view(DView::Wifi);
@@ -4920,9 +5534,7 @@ impl App {
                         }
                         config::A_WIFI_DISC => {
                             let ssid = self.dash.wifi_ssid.clone();
-                            if self.dash.wifi_enabled
-                                && !ssid.is_empty()
-                                && ssid != "Disconnected"
+                            if self.dash.wifi_enabled && !ssid.is_empty() && ssid != "Disconnected"
                             {
                                 net::wifi_cmd(
                                     self.net_tx.clone(),
@@ -5148,8 +5760,7 @@ impl App {
                         0 => {
                             self.dash.cursor_theme = theme.clone();
                             let px = (sys::CURSOR_MIN
-                                + self.dash.cursor_size
-                                    * (sys::CURSOR_MAX - sys::CURSOR_MIN))
+                                + self.dash.cursor_size * (sys::CURSOR_MAX - sys::CURSOR_MIN))
                                 .round() as i32;
                             sys::set_cursor_theme(&theme, px);
                         }
@@ -5398,9 +6009,7 @@ impl App {
 
     fn tick(&mut self) {
         self.ticks += 1;
-        if let Some(b) =
-            sys::read_brightness().filter(|_| self.dash.drag.map(|d| d.0) != Some(0))
-        {
+        if let Some(b) = sys::read_brightness().filter(|_| self.dash.drag.map(|d| d.0) != Some(0)) {
             if self.bright < 0.0 {
                 self.bright = b;
             } else if (b - self.bright).abs() > 0.01 {
@@ -5745,8 +6354,21 @@ impl CompositorHandler for App {
         _: wl_output::Transform,
     ) {
     }
-    #[allow(unused_variables)]
-    fn frame(&mut self, _: &Connection, _: &QueueHandle<Self>, _: &wl_surface::WlSurface, _: u32) {
+    fn frame(
+        &mut self,
+        _: &Connection,
+        _: &QueueHandle<Self>,
+        surface: &wl_surface::WlSurface,
+        _: u32,
+    ) {
+        let expected = if self.frame_panel {
+            self.panel_layer.wl_surface()
+        } else {
+            self.layer.wl_surface()
+        };
+        if surface.id() != expected.id() {
+            return;
+        }
         // The compositor presented the last commit: the next frame may be drawn now. Pumping
         // here (and not only on buffer release) is what keeps the loop alive: when a release
         // arrives before this callback it finds `frame_pending` set and stands down, so this is
@@ -5801,7 +6423,9 @@ impl LayerShellHandler for App {
             if w > 0 && h > 0 {
                 self.set_panel_surface_size(w as f32, h as f32);
             }
-            if self.cfg.appearance.is_bar() {
+            if self.preset_overlay.is_some() {
+                self.overlay_panel_ready();
+            } else if self.cfg.appearance.is_bar() {
                 self.ensure_panel_alloc();
             }
             self.dirty = true;
@@ -5890,12 +6514,8 @@ impl PointerHandler for App {
             } else {
                 ev.position.1
             };
-            let pos = appearance::to_logical_point(
-                self.cfg.appearance,
-                ev.position.0,
-                py,
-                self.surf_w,
-            );
+            let pos =
+                appearance::to_logical_point(self.cfg.appearance, ev.position.0, py, self.surf_w);
             match ev.kind {
                 PointerEventKind::Enter { .. } | PointerEventKind::Motion { .. } => {
                     self.ptr = pos;
@@ -6140,8 +6760,8 @@ impl PointerHandler for App {
                             vertical.absolute as f32
                         };
                         if d != 0.0 && self.bright >= 0.0 {
-                            let v = (self.bright + if d > 0.0 { -0.05 } else { 0.05 })
-                                .clamp(0.01, 1.0);
+                            let v =
+                                (self.bright + if d > 0.0 { -0.05 } else { 0.05 }).clamp(0.01, 1.0);
                             self.bright = v;
                             sys::run_detached(&format!(
                                 "brightnessctl set {}%",
@@ -6474,8 +7094,13 @@ fn main() {
     let panel_frac = frac_mgr
         .as_ref()
         .map(|m| m.get_fractional_scale(&panel_surface, &qh, ()));
-    let panel_layer =
-        layer_shell.create_layer_surface(&qh, panel_surface, Layer::Top, Some("custom-island"), None);
+    let panel_layer = layer_shell.create_layer_surface(
+        &qh,
+        panel_surface,
+        Layer::Top,
+        Some("custom-island"),
+        None,
+    );
     panel_layer.set_anchor(Anchor::TOP | Anchor::LEFT | Anchor::RIGHT);
     panel_layer.set_size(0, 1);
     panel_layer.set_margin(cfg.bar_height.clamp(28.0, 56.0).ceil() as i32, 0, 0, 0);
@@ -6560,6 +7185,12 @@ fn main() {
         preset_swap_pending: false,
         preset_swapping: false,
         preset_swap_gen: 0,
+        preset_overlay: None,
+        preset_overlay_finishing: false,
+        overlay_handoff: false,
+        config_reapply_pending: false,
+        snap_island_on_draw: false,
+        frame_panel: false,
         ws_rules: None,
         net_tx: ntx2,
         audio_tx: aud_tx,
@@ -6987,5 +7618,4 @@ mod frame_tests {
         assert_eq!(super::App::next_word("hello   world", 5), 13);
         assert_eq!(super::App::prev_word("héllo wörld", 11), 6);
     }
-
 }

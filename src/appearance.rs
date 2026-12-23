@@ -188,6 +188,9 @@ pub const BAR_PANEL_RADIUS: f32 = 20.0;
 pub const NOTCH_BG: [u8; 3] = [6, 6, 8];
 /// Slightly raised neutral card colour used for content cards inside the notch.
 pub const NOTCH_CARD_BG: [u8; 3] = [18, 18, 22];
+/// Floating Bar translucent fill colour and opacity.
+pub const FLOATING_BAR_BG: [u8; 3] = [8, 10, 15];
+pub const FLOATING_BAR_BG_ALPHA: f32 = 0.86;
 
 /// Horizontal inset of the Floating Bar's rounded ends.
 pub fn floating_margin(bar_h: f32) -> f32 {
@@ -226,116 +229,311 @@ pub struct FloatingBarShape {
     pub seams: Option<Path>,
 }
 
+/// A top-attached shell outline in screen/logical coordinates, used by the cross-preset morph
+/// transition. Side pills have independent corner radii and an optional raised center tab
+/// (`tab_top`/`tab_bottom`, `tab_top_half`/`tab_bottom_half`, `tab_step`, `tab_curve`). With the
+/// tab fields flat (`tab_top == top`, `tab_bottom == bottom`, zero halves/steps/curves) it
+/// degenerates to a rounded rectangle / notch shape.
+#[derive(Clone, Copy, Debug)]
+pub struct ShellShape {
+    pub left: f32,
+    pub right: f32,
+    pub top: f32,
+    pub bottom: f32,
+    pub r_tl: f32,
+    pub r_tr: f32,
+    pub r_bl: f32,
+    pub r_br: f32,
+    pub center: f32,
+    pub tab_top: f32,
+    pub tab_bottom: f32,
+    pub tab_top_half: f32,
+    pub tab_bottom_half: f32,
+    pub tab_step: f32,
+    pub tab_curve: f32,
+}
+
+impl ShellShape {
+    /// Flat Top Bar strip: full width, square corners, no center tab.
+    pub fn flat(surf_w: f32, bar_h: f32) -> Self {
+        ShellShape {
+            left: 0.0,
+            right: surf_w,
+            top: 0.0,
+            bottom: bar_h,
+            r_tl: 0.0,
+            r_tr: 0.0,
+            r_bl: 0.0,
+            r_br: 0.0,
+            center: surf_w * 0.5,
+            tab_top: 0.0,
+            tab_bottom: bar_h,
+            tab_top_half: 0.0,
+            tab_bottom_half: 0.0,
+            tab_step: 0.0,
+            tab_curve: 0.0,
+        }
+    }
+
+    /// Shell of a non-bar appearance island rect: Classic rounds all four corners, Notch and
+    /// Curved Notch attach square at the top and round the bottom corners.
+    pub fn island(preset: Appearance, rect: (f32, f32, f32, f32), r: f32) -> Self {
+        let (x, y, w, h) = rect;
+        let rad = r.max(0.0).min(w * 0.5).min(h * 0.5);
+        let (r_tl, r_tr) = match preset {
+            Appearance::Classic | Appearance::Bar | Appearance::Floating => (rad, rad),
+            Appearance::Notch | Appearance::CurvedNotch => (0.0, 0.0),
+        };
+        ShellShape {
+            left: x,
+            right: x + w,
+            top: y,
+            bottom: y + h,
+            r_tl,
+            r_tr,
+            r_bl: rad,
+            r_br: rad,
+            center: x + w * 0.5,
+            tab_top: y,
+            tab_bottom: y + h,
+            tab_top_half: 0.0,
+            tab_bottom_half: 0.0,
+            tab_step: 0.0,
+            tab_curve: 0.0,
+        }
+    }
+
+    /// Floating Bar shell interpolated from the flat Bar rect (`mix = 0`) to the settled
+    /// floating capsule (`mix = 1`).
+    pub fn floating(surf_w: f32, bar_h: f32, clock_w: f32, mix: f32) -> Option<Self> {
+        let mix = mix.clamp(0.0, 1.0);
+        let margin = floating_margin(bar_h) * mix;
+        let left = margin;
+        let right = surf_w - margin;
+        if right - left < 80.0 || bar_h < 10.0 {
+            return None;
+        }
+        let target_top = floating_side_top(bar_h);
+        let target_bottom = floating_side_bottom(bar_h)
+            .min(bar_h - 0.5)
+            .max(target_top + 2.0);
+        let top = target_top * mix;
+        let bottom = bar_h + (target_bottom - bar_h) * mix;
+        let target_r = (target_bottom - target_top) * 0.5;
+        let cap_r = target_r * mix;
+        let cb = bottom - floating_center_depth(bar_h) * mix;
+        let (mut top_half, mut bottom_half) = floating_center_halves(bar_h, clock_w);
+        let target_margin = floating_margin(bar_h);
+        let max_half = ((surf_w - 2.0 * target_margin) * 0.5 - target_r - 14.0).max(10.0);
+        top_half = top_half.min(max_half);
+        bottom_half = bottom_half.min((top_half - 6.0).max(4.0));
+        let step = (bar_h * 0.14).clamp(4.0, 7.0).min(top_half * 0.5) * mix;
+        let bc = (bar_h * 0.34).clamp(8.0, 14.0) * mix;
+        Some(ShellShape {
+            left,
+            right,
+            top,
+            bottom,
+            r_tl: cap_r,
+            r_tr: cap_r,
+            r_bl: cap_r,
+            r_br: cap_r,
+            center: surf_w * 0.5,
+            tab_top: 0.0,
+            tab_bottom: cb,
+            tab_top_half: top_half,
+            tab_bottom_half: bottom_half,
+            tab_step: step,
+            tab_curve: bc,
+        })
+    }
+
+    /// Whether this shell carries the raised center clock tab (Floating Bar style).
+    pub fn has_tab(&self) -> bool {
+        (self.top - self.tab_top).abs() > 0.05
+            || (self.bottom - self.tab_bottom).abs() > 0.05
+            || self.tab_top_half > 0.5
+            || self.tab_bottom_half > 0.5
+            || self.tab_step > 0.5
+            || self.tab_curve > 0.5
+    }
+
+    /// Scale the center-tab deviation from a flat rounded rectangle by `k` (0 = no tab, 1 =
+    /// full tab). Used by the cross-preset morph so the Floating tab does not linger as a small
+    /// bottom notch while the shell is still shrinking/growing.
+    pub fn scale_tab(mut self, k: f32) -> Self {
+        let k = k.clamp(0.0, 1.0);
+        self.tab_top = self.top + (self.tab_top - self.top) * k;
+        self.tab_bottom = self.bottom + (self.tab_bottom - self.bottom) * k;
+        self.tab_top_half *= k;
+        self.tab_bottom_half *= k;
+        self.tab_step *= k;
+        self.tab_curve *= k;
+        self
+    }
+
+    pub fn lerp(a: ShellShape, b: ShellShape, t: f32) -> Self {
+        let l = |x: f32, y: f32| x + (y - x) * t;
+        ShellShape {
+            left: l(a.left, b.left),
+            right: l(a.right, b.right),
+            top: l(a.top, b.top),
+            bottom: l(a.bottom, b.bottom),
+            r_tl: l(a.r_tl, b.r_tl),
+            r_tr: l(a.r_tr, b.r_tr),
+            r_bl: l(a.r_bl, b.r_bl),
+            r_br: l(a.r_br, b.r_br),
+            center: l(a.center, b.center),
+            tab_top: l(a.tab_top, b.tab_top),
+            tab_bottom: l(a.tab_bottom, b.tab_bottom),
+            tab_top_half: l(a.tab_top_half, b.tab_top_half),
+            tab_bottom_half: l(a.tab_bottom_half, b.tab_bottom_half),
+            tab_step: l(a.tab_step, b.tab_step),
+            tab_curve: l(a.tab_curve, b.tab_curve),
+        }
+    }
+
+    pub fn path(&self) -> Option<Path> {
+        let left = self.left;
+        let right = self.right;
+        let top = self.top;
+        let bottom = self.bottom;
+        let w = right - left;
+        let h = bottom - top;
+        if w <= 0.5 || h <= 0.5 {
+            return None;
+        }
+        let cap = h * 0.5;
+        let r_tl = self.r_tl.clamp(0.0, (w * 0.5).min(cap));
+        let r_tr = self.r_tr.clamp(0.0, (w * 0.5).min(cap));
+        let r_bl = self.r_bl.clamp(0.0, (w * 0.5).min(cap));
+        let r_br = self.r_br.clamp(0.0, (w * 0.5).min(cap));
+        let max_half = (w * 0.5 - r_tl.max(r_tr).max(r_bl).max(r_br) - 2.0).max(0.0);
+        let top_half = self.tab_top_half.max(0.0).min(max_half);
+        let bottom_half = self.tab_bottom_half.max(0.0).min(max_half);
+        let center = self
+            .center
+            .clamp(left + top_half + 1.0, right - top_half - 1.0);
+        let (tl, tr) = (center - top_half, center + top_half);
+        let (bl, br) = (center - bottom_half, center + bottom_half);
+        let step = self.tab_step.max(0.0).min(top_half.max(1.0));
+        let bc = self
+            .tab_curve
+            .max(0.0)
+            .min(bottom_half.max(1.0) + r_bl.max(r_br));
+        let tab_top = self.tab_top;
+        let tab_bottom = self.tab_bottom;
+        let k = 0.552_284_75;
+
+        let mut pb = PathBuilder::new();
+        pb.move_to(left + r_tl, top);
+        pb.line_to(tl, top);
+        pb.cubic_to(
+            tl + step * 0.5,
+            top,
+            tl + step * 0.72,
+            tab_top,
+            tl + step,
+            tab_top,
+        );
+        pb.line_to(tr - step, tab_top);
+        pb.cubic_to(tr - step * 0.72, tab_top, tr - step * 0.5, top, tr, top);
+        pb.line_to(right - r_tr, top);
+        pb.cubic_to(
+            right - r_tr + k * r_tr,
+            top,
+            right,
+            top + r_tr - k * r_tr,
+            right,
+            top + r_tr,
+        );
+        pb.line_to(right, bottom - r_br);
+        pb.cubic_to(
+            right,
+            bottom - r_br + k * r_br,
+            right - r_br + k * r_br,
+            bottom,
+            right - r_br,
+            bottom,
+        );
+        pb.line_to(br + bc, bottom);
+        pb.cubic_to(
+            br + bc * 0.62,
+            bottom,
+            br + bc * 0.38,
+            tab_bottom,
+            br,
+            tab_bottom,
+        );
+        pb.line_to(bl, tab_bottom);
+        pb.cubic_to(
+            bl - bc * 0.38,
+            tab_bottom,
+            bl - bc * 0.62,
+            bottom,
+            bl - bc,
+            bottom,
+        );
+        pb.line_to(left + r_bl, bottom);
+        pb.cubic_to(
+            left + r_bl - k * r_bl,
+            bottom,
+            left,
+            bottom - r_bl + k * r_bl,
+            left,
+            bottom - r_bl,
+        );
+        pb.line_to(left, top + r_tl);
+        pb.cubic_to(
+            left,
+            top + r_tl - k * r_tl,
+            left + r_tl - k * r_tl,
+            top,
+            left + r_tl,
+            top,
+        );
+        pb.close();
+        pb.finish()
+    }
+}
+
 /// Floating Bar silhouette: a wide pill with rounded side caps and a raised center clock tab whose
-/// bottom edge sits higher than the wings. The side pills start a couple of pixels below the screen
-/// edge while the center tab is flush with it, like a notch.
-/// Interpolated Floating Bar silhouette for the Bar <-> Floating transition: `mix = 0` is the
-/// flat full-width Top Bar rect, `mix = 1` the settled floating capsule with the center clock
-/// tab. Side margins, rounded caps, clock-tab depth and the curved seams grow smoothly with `mix`.
+/// bottom edge sits higher than the wings, interpolated from the flat Top Bar rect (`mix = 0`) to
+/// the settled capsule (`mix = 1`), plus the two curved seam paths.
 pub fn floating_shape_blend(
     surf_w: f32,
     bar_h: f32,
     clock_w: f32,
     mix: f32,
 ) -> Option<FloatingBarShape> {
-    let mix = mix.clamp(0.0, 1.0);
-    let margin = floating_margin(bar_h) * mix;
-    let left = margin;
-    let right = surf_w - margin;
-    if right - left < 80.0 || bar_h < 10.0 {
-        return None;
-    }
-    let target_top = floating_side_top(bar_h);
-    let target_bottom = floating_side_bottom(bar_h).min(bar_h - 0.5).max(target_top + 2.0);
-    let top = target_top * mix;
-    let bottom = bar_h + (target_bottom - bar_h) * mix;
-    let target_r = (target_bottom - target_top) * 0.5;
-    let cap_r = target_r * mix;
-    let cb = bottom - floating_center_depth(bar_h) * mix;
-    let (mut top_half, mut bottom_half) = floating_center_halves(bar_h, clock_w);
-    let target_margin = floating_margin(bar_h);
-    let max_half = ((surf_w - 2.0 * target_margin) * 0.5 - target_r - 14.0).max(10.0);
-    top_half = top_half.min(max_half);
-    bottom_half = bottom_half.min((top_half - 6.0).max(4.0));
-    let center = surf_w * 0.5;
-    let (tl, tr) = (center - top_half, center + top_half);
-    let (bl, br) = (center - bottom_half, center + bottom_half);
-    let step = (bar_h * 0.14).clamp(4.0, 7.0).min(top_half * 0.5) * mix;
-    let bc = (bar_h * 0.34).clamp(8.0, 14.0) * mix;
-    let k = 0.552_284_75;
-
-    let mut pb = PathBuilder::new();
-    pb.move_to(left + cap_r, top);
-    pb.line_to(tl, top);
-    pb.cubic_to(tl + step * 0.5, top, tl + step * 0.72, 0.0, tl + step, 0.0);
-    pb.line_to(tr - step, 0.0);
-    pb.cubic_to(tr - step * 0.72, 0.0, tr - step * 0.5, top, tr, top);
-    pb.line_to(right - cap_r, top);
-    // right cap: top-right corner, straight side, bottom-right corner
-    pb.cubic_to(
-        right - cap_r + k * cap_r,
-        top,
-        right,
-        top + cap_r - k * cap_r,
-        right,
-        top + cap_r,
-    );
-    pb.line_to(right, bottom - cap_r);
-    pb.cubic_to(
-        right,
-        bottom - cap_r + k * cap_r,
-        right - cap_r + k * cap_r,
-        bottom,
-        right - cap_r,
-        bottom,
-    );
-    // right wing bottom -> center tab bottom
-    pb.line_to(br + bc, bottom);
-    pb.cubic_to(br + bc * 0.62, bottom, br + bc * 0.38, cb, br, cb);
-    pb.line_to(bl, cb);
-    pb.cubic_to(bl - bc * 0.38, cb, bl - bc * 0.62, bottom, bl - bc, bottom);
-    pb.line_to(left + cap_r, bottom);
-    // left cap: bottom-left corner, straight side, top-left corner
-    pb.cubic_to(
-        left + cap_r - k * cap_r,
-        bottom,
-        left,
-        bottom - cap_r + k * cap_r,
-        left,
-        bottom - cap_r,
-    );
-    pb.line_to(left, top + cap_r);
-    pb.cubic_to(
-        left,
-        top + cap_r - k * cap_r,
-        left + cap_r - k * cap_r,
-        top,
-        left + cap_r,
-        top,
-    );
-    pb.close();
-    let fill = pb.finish()?;
-
+    let shell = ShellShape::floating(surf_w, bar_h, clock_w, mix)?;
+    let fill = shell.path()?;
+    let top_half = shell.tab_top_half;
+    let bottom_half = shell.tab_bottom_half;
+    let tl = shell.center - top_half;
+    let tr = shell.center + top_half;
+    let bl = shell.center - bottom_half;
+    let br = shell.center + bottom_half;
     let run = (top_half - bottom_half).max(0.0);
-    let v = (cb - top).max(0.0);
+    let v = (shell.tab_bottom - shell.top).max(0.0);
     let mut sb = PathBuilder::new();
-    sb.move_to(tl, top);
+    sb.move_to(tl, shell.top);
     sb.cubic_to(
         tl + run * 0.55,
-        top + v * 0.16,
+        shell.top + v * 0.16,
         bl - run * 0.55,
-        cb - v * 0.16,
+        shell.tab_bottom - v * 0.16,
         bl,
-        cb,
+        shell.tab_bottom,
     );
-    sb.move_to(tr, top);
+    sb.move_to(tr, shell.top);
     sb.cubic_to(
         tr - run * 0.55,
-        top + v * 0.16,
+        shell.top + v * 0.16,
         br + run * 0.55,
-        cb - v * 0.16,
+        shell.tab_bottom - v * 0.16,
         br,
-        cb,
+        shell.tab_bottom,
     );
     Some(FloatingBarShape {
         fill,
@@ -446,10 +644,7 @@ pub const PLAYER_TOP: f32 = 17.0;
 /// than a tenth of its width on each side.
 pub fn shoulder(w: f32, h: f32) -> (f32, f32) {
     let fy = CURVED_NOTCH_FLARE_Y.min(h * 0.5).max(0.0);
-    let fx = CURVED_NOTCH_FLARE_X
-        .min(w * 0.1)
-        .min(fy * 0.6)
-        .max(0.0);
+    let fx = CURVED_NOTCH_FLARE_X.min(w * 0.1).min(fy * 0.6).max(0.0);
     (fx, fy)
 }
 
@@ -933,9 +1128,7 @@ pub fn draw_morph_surface(
     }
     let border_a = st.border_alpha * classic.clamp(0.0, 1.0) * alpha;
     if border_a > 0.004 {
-        if let Some(p) =
-            morph_clip_path(x + 0.5, y + 0.5, w - 1.0, h - 1.0, r, classic, curved)
-        {
+        if let Some(p) = morph_clip_path(x + 0.5, y + 0.5, w - 1.0, h - 1.0, r, classic, curved) {
             let mut paint = Paint::default();
             paint.set_color(rgba([255, 255, 255], border_a));
             paint.anti_alias = true;
@@ -1287,10 +1480,7 @@ mod tests {
         assert!(!Appearance::Bar.is_floating());
         assert_eq!(Appearance::Floating.exclusive_zone(), 36);
         assert_eq!(Appearance::Floating.top_offset(), 0.0);
-        assert_eq!(
-            serde_json::to_string(&Appearance::Bar).unwrap(),
-            "\"bar\""
-        );
+        assert_eq!(serde_json::to_string(&Appearance::Bar).unwrap(), "\"bar\"");
         // The top bar reserves exactly its own height; the notch reserves the resting pill.
         assert_eq!(Appearance::Bar.exclusive_zone(), 36);
         assert_eq!(Appearance::Notch.exclusive_zone(), 40);
@@ -1376,6 +1566,36 @@ mod tests {
         assert_eq!(look_weights(Appearance::CurvedNotch), (0.0, 1.0));
         assert_eq!(look_weights(Appearance::Bar), (1.0, 0.0));
         assert_eq!(look_weights(Appearance::Floating), (1.0, 0.0));
+    }
+
+    #[test]
+    fn shell_shape_morphs_between_notch_bar_and_classic_floating() {
+        // Notch -> Bar flat: width grows to the full surface and the notch bottom radius vanishes.
+        let notch = ShellShape::island(Appearance::Notch, (630.0, 0.0, 140.0, 40.0), 20.0);
+        let bar = ShellShape::flat(1400.0, 36.0);
+        let mid = ShellShape::lerp(notch, bar, 0.5);
+        assert!(mid.path().is_some());
+        assert!((mid.left - 315.0).abs() < 0.01);
+        assert!((mid.right - 1085.0).abs() < 0.01);
+        assert!(mid.r_bl > 0.0 && mid.r_bl < 20.0);
+        assert!((mid.tab_bottom - 38.0).abs() < 0.01);
+        // Floating -> Classic: rounded caps shrink into the centered Classic pill.
+        let floating = ShellShape::floating(1400.0, 36.0, 180.0, 1.0).unwrap();
+        let classic = ShellShape::island(Appearance::Classic, (630.0, 5.0, 140.0, 40.0), 20.0);
+        let mid = ShellShape::lerp(floating, classic, 0.5);
+        assert!(mid.path().is_some());
+        assert!(mid.left > 300.0 && mid.left < 630.0);
+        assert!((mid.center - 700.0).abs() < 0.01);
+        assert!(mid.tab_bottom > floating.tab_bottom && mid.tab_bottom < classic.tab_bottom);
+        // The floating tab can be flattened while the shell is still an intermediate pill.
+        assert!(floating.has_tab() && !classic.has_tab() && !bar.has_tab());
+        let flat_mid = mid.scale_tab(0.0);
+        assert!(!flat_mid.has_tab());
+        assert!((flat_mid.tab_bottom - flat_mid.bottom).abs() < 0.01);
+        // Pure endpoints keep their geometry.
+        let end = ShellShape::lerp(floating, classic, 1.0);
+        assert_eq!(end.left, classic.left);
+        assert_eq!(end.tab_bottom, classic.tab_bottom);
     }
 
     #[test]
