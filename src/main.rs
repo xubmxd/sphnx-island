@@ -1,5 +1,3 @@
-mod agent;
-mod agent_ui;
 mod appearance;
 mod bar_ui;
 mod apps;
@@ -39,7 +37,6 @@ mod vis;
 mod wallpaper;
 mod wallpaper_ui;
 
-use agent::{AgentCmd, AgentEvent, AgentModel, AgentMsg, Decision};
 use apps::{AppIconMsg, IconReq, Launcher};
 use audio::AudioMsg;
 use themes::{ThemeMsg, ThemeType};
@@ -295,8 +292,6 @@ enum TimerEv {
     LyricsRestart,
     CaretBlink(u64),
     CalUnload(u64),
-    AgentAnim,
-    AgentCaret(u64),
     /// cava died while the visualizer pill was on screen: try it again
     VisRestart(u64),
     /// an optimistic seek target expires and the polled position takes over again
@@ -354,14 +349,6 @@ struct App {
     tray: TrayModel,
     tray_tx: std::sync::mpsc::Sender<TrayCmd>,
     tray_hover: Option<usize>,
-    agent: AgentModel,
-    agent_tx: std::sync::mpsc::Sender<AgentCmd>,
-    agent_input: editor::Editor,
-    agent_caret_on: bool,
-    agent_blink_gen: u64,
-    agent_drag: bool,
-    agent_anim_scheduled: bool,
-    agent_cmd_sent: String,
     lyrics: Lyrics,
     lyrics_child: Option<std::process::Child>,
     lyr_gen: u64,
@@ -709,15 +696,6 @@ impl App {
                 self.timer.sync_fields();
                 self.timer.focus = 0;
             }
-            if s == St::AgentChat {
-                self.agent.visible_on_open();
-                self.island.agent_follow = true;
-                self.agent_start_blink();
-            }
-            if prev == St::AgentChat {
-                self.agent_blink_gen += 1;
-                self.agent_drag = false;
-            }
         }
         let now = self.now;
         self.island.set_state(s, &now);
@@ -995,7 +973,6 @@ impl App {
                 | St::Wallpaper
                 | St::GifPicker
                 | St::TimerSetup
-                | St::AgentChat
         ) || (self.island.state == St::OmniCalendar && self.cal.sel_day.is_some())
             || (self.island.state == St::Dashboard
                 && self.dash.view == DView::WifiPassword
@@ -1187,19 +1164,6 @@ impl App {
         if !c.tray_enabled {
             self.tray.close_menu();
             self.tray.items.clear();
-        }
-        // agent daemon client (detached Python process; the bubble hides when disabled)
-        let _ = self.agent_tx.send(AgentCmd::SetEnabled(c.agent_enabled));
-        let _ = self.agent_tx.send(AgentCmd::SetAuto(c.agent_auto));
-        let _ = self
-            .agent_tx
-            .send(AgentCmd::SetFullAccess(c.agent_full_access));
-        if c.agent_cmd != self.agent_cmd_sent {
-            self.agent_cmd_sent = c.agent_cmd.clone();
-            let _ = self.agent_tx.send(AgentCmd::SetCmd(c.agent_cmd.clone()));
-        }
-        if !c.agent_enabled && self.island.state == St::AgentChat {
-            self.go_resting();
         }
         if saver_changed {
             self.set_power_saver(c.power_saver);
@@ -2067,209 +2031,6 @@ impl App {
         }
     }
 
-    // ---------------- agent chat ----------------
-
-    fn agent_start_blink(&mut self) {
-        self.agent_blink_gen += 1;
-        self.agent_caret_on = true;
-        let g = self.agent_blink_gen;
-        self.schedule(530, TimerEv::AgentCaret(g));
-    }
-
-    fn agent_editor_width(&self) -> f32 {
-        match self.island.agent_input_rect {
-            Some((_, _, w, _)) => (w - 20.0).max(40.0),
-            None => (agent_ui::CHAT_W - 2.0 * 16.0 - 64.0).max(40.0),
-        }
-    }
-
-    fn agent_editor_index(&self, pos: (f64, f64)) -> Option<usize> {
-        let (ex, ey, _, _) = self.island.agent_input_rect?;
-        let w = self.agent_editor_width();
-        let font = &self.fonts.regular;
-        let lines = self.agent_input.layout(font, w);
-        let x = pos.0 as f32 - (ex + 12.0);
-        let y = pos.1 as f32 - (ey + 8.0) + self.agent_input.scroll;
-        Some(self.agent_input.index_at(font, &lines, x, y))
-    }
-
-    fn agent_editor_press(&mut self, pos: (f64, f64)) {
-        let Some(idx) = self.agent_editor_index(pos) else {
-            return;
-        };
-        let near = (pos.0 - self.click_pos.0).abs() < 5.0 && (pos.1 - self.click_pos.1).abs() < 5.0;
-        if near && self.click_t.elapsed() < Duration::from_millis(400) {
-            self.click_n = (self.click_n + 1).min(3);
-        } else {
-            self.click_n = 1;
-        }
-        self.click_t = Instant::now();
-        self.click_pos = pos;
-        match self.click_n {
-            1 => {
-                self.agent_input.move_to(idx, false);
-                self.agent_drag = true;
-            }
-            2 => self.agent_input.select_word_at(idx),
-            _ => self.agent_input.select_paragraph_at(idx),
-        }
-        self.agent_start_blink();
-        self.redraw();
-    }
-
-    fn agent_editor_drag(&mut self, pos: (f64, f64)) {
-        if let Some(idx) = self.agent_editor_index(pos) {
-            self.agent_input.move_to(idx, true);
-            self.redraw();
-        }
-    }
-
-    fn agent_caret_moved(&mut self) {
-        let w = self.agent_editor_width();
-        let vh = agent_ui::INPUT_TEXT_H;
-        self.agent_input.ensure_visible(&self.fonts.regular, w, vh);
-        self.agent_start_blink();
-        self.redraw();
-    }
-
-    fn agent_send(&mut self) {
-        let text = self.agent_input.text();
-        if text.trim().is_empty() {
-            return;
-        }
-        self.agent_input.clear_all();
-        let _ = self.agent_tx.send(AgentCmd::Send(text));
-        self.island.agent_follow = true;
-        self.agent_caret_moved();
-    }
-
-    fn agent_scroll_by(&mut self, d: f32) {
-        let max = self.island.agent_max_scroll;
-        let s = (self.island.agent_scroll + d).clamp(0.0, max);
-        self.island.agent_scroll = s;
-        self.island.agent_follow = max > 0.0 && s >= max - 0.5;
-        self.redraw();
-    }
-
-    fn agent_key(&mut self, ev: KeyEvent) {
-        let (ctrl, shift) = (self.mods.ctrl, self.mods.shift);
-        let w = self.agent_editor_width();
-        let font = &self.fonts.regular;
-        let mut changed = false;
-        match ev.keysym {
-            Keysym::Escape => return self.go_resting(),
-            Keysym::Return | Keysym::KP_Enter => {
-                if shift {
-                    changed = self.agent_input.insert("\n");
-                } else {
-                    return self.agent_send();
-                }
-            }
-            Keysym::Page_Up => {
-                let page = self
-                    .island
-                    .agent_transcript_rect
-                    .map(|(_, _, _, h)| h)
-                    .unwrap_or(80.0);
-                self.agent_scroll_by(-page.max(40.0));
-                return;
-            }
-            Keysym::Page_Down => {
-                let page = self
-                    .island
-                    .agent_transcript_rect
-                    .map(|(_, _, _, h)| h)
-                    .unwrap_or(80.0);
-                self.agent_scroll_by(page.max(40.0));
-                return;
-            }
-            Keysym::Left => self.agent_input.left(ctrl, shift),
-            Keysym::Right => self.agent_input.right(ctrl, shift),
-            Keysym::Up => self.agent_input.vertical(font, w, -1, shift),
-            Keysym::Down => self.agent_input.vertical(font, w, 1, shift),
-            Keysym::Home => self.agent_input.home(font, w, ctrl, shift),
-            Keysym::End => self.agent_input.end(font, w, ctrl, shift),
-            Keysym::BackSpace => changed = self.agent_input.backspace(ctrl),
-            Keysym::Delete => changed = self.agent_input.delete_fwd(ctrl),
-            Keysym::Tab => changed = self.agent_input.insert("    "),
-            Keysym::a | Keysym::A if ctrl => self.agent_input.select_all(),
-            Keysym::c | Keysym::C if ctrl => {
-                let t = self.agent_input.selected_text();
-                if !t.is_empty() {
-                    sys::clipboard_set(&t);
-                    self.agent_input.clip = t;
-                }
-            }
-            Keysym::x | Keysym::X if ctrl => {
-                if let Some(t) = self.agent_input.cut() {
-                    sys::clipboard_set(&t);
-                    self.agent_input.clip = t;
-                    changed = true;
-                }
-            }
-            Keysym::v | Keysym::V if ctrl => {
-                let t = sys::clipboard_get()
-                    .filter(|t| !t.is_empty())
-                    .unwrap_or_else(|| self.agent_input.clip.clone());
-                changed = self.agent_input.paste(&t);
-            }
-            Keysym::z | Keysym::Z if ctrl => {
-                changed = if shift {
-                    self.agent_input.do_redo()
-                } else {
-                    self.agent_input.do_undo()
-                };
-            }
-            Keysym::y | Keysym::Y if ctrl => changed = self.agent_input.do_redo(),
-            _ => {
-                if ctrl {
-                    return;
-                }
-                let Some(t) = &ev.utf8 else { return };
-                let t: String = t.chars().filter(|c| !c.is_control()).collect();
-                if t.is_empty() {
-                    return;
-                }
-                changed = self.agent_input.insert(&t);
-            }
-        }
-        if changed {
-            self.agent_caret_moved();
-        } else {
-            self.redraw();
-        }
-    }
-
-    fn agent_changed(&mut self, appended: bool) {
-        if appended {
-            if self.island.state != St::AgentChat {
-                self.agent.unread = true;
-            }
-        }
-        self.ensure_agent_anim();
-        self.redraw();
-    }
-
-    fn ensure_agent_anim(&mut self) {
-        if self.agent.status.busy() && !self.agent_anim_scheduled {
-            self.agent_anim_scheduled = true;
-            self.schedule(33, TimerEv::AgentAnim);
-        }
-    }
-
-    fn on_agent(&mut self, m: AgentMsg) {
-        let prev_len = self.agent.entries.len();
-        let snapshot = matches!(m, AgentMsg::Snapshot { .. });
-        let content = matches!(
-            &m,
-            AgentMsg::Event(AgentEvent::Entry(_)) | AgentMsg::Event(AgentEvent::Approval(_))
-        );
-        self.agent.apply(m);
-        // a reconnect snapshot only counts as new content when it brings entries we did not have
-        let fresh = content || (snapshot && self.agent.entries.len() > prev_len);
-        self.agent_changed(fresh);
-    }
-
     /// Whether the track currently shown is in the local favorites list.
     fn track_liked(&self) -> bool {
         self.music
@@ -2313,8 +2074,6 @@ impl App {
         };
         let act = if self.island.state == St::OmniCalendar {
             under.filter(|a| !matches!(a, Act::Noop | Act::ToggleCalendar | Act::CalEditor))
-        } else if self.island.state == St::AgentChat {
-            under.filter(|a| !matches!(a, Act::Noop | Act::AgentInput))
         } else if matches!(
             under,
             Some(Act::TrayMenuItem(_) | Act::GifCard(_) | Act::WallCard(_) | Act::WallBack)
@@ -2339,7 +2098,6 @@ impl App {
                         | Act::BarBrightness
                         | Act::BarBattery
                         | Act::BarUpdates
-                        | Act::AgentBubble
                         | Act::TimerExpand
                         | Act::BarMute
                         | Act::Slider(_)
@@ -2370,7 +2128,7 @@ impl App {
         };
         match hit.act {
             Act::Noop | Act::DashClose | Act::TrayMenuBg => CursorIcon::Default,
-            Act::SetText(_) | Act::CalEditor | Act::AgentInput => CursorIcon::Text,
+            Act::SetText(_) | Act::CalEditor => CursorIcon::Text,
             Act::Slider(_) | Act::AppVolume(_) => CursorIcon::Grab,
             _ => CursorIcon::Pointer,
         }
@@ -2579,7 +2337,6 @@ impl App {
 
     fn key(&mut self, ev: KeyEvent) {
         match self.island.state {
-            St::AgentChat => self.agent_key(ev),
             St::OmniCalendar => {
                 if self.cal.sel_day.is_some() {
                     self.cal_key(ev);
@@ -3144,19 +2901,6 @@ impl App {
                     sys::malloc_trim();
                 }
             }
-            TimerEv::AgentAnim => {
-                self.agent_anim_scheduled = false;
-                if self.agent.status.busy() {
-                    self.redraw();
-                }
-            }
-            TimerEv::AgentCaret(g) => {
-                if g == self.agent_blink_gen && self.island.state == St::AgentChat {
-                    self.agent_caret_on = !self.agent_caret_on;
-                    self.redraw();
-                    self.schedule(530, TimerEv::AgentCaret(g));
-                }
-            }
             TimerEv::KeyRepeat(g) => {
                 if g == self.rep_gen && self.kb_exclusive {
                     if let Some(ev) = self.held_key.clone() {
@@ -3657,10 +3401,6 @@ impl App {
             let (bx, _, bw, _) = appearance::to_screen_rect(preset, r, sw);
             x1 = x1.max(bx + bw);
         }
-        if let Some(r) = self.island.agent_bubble {
-            let (bx, _, bw, _) = appearance::to_screen_rect(preset, r, sw);
-            x1 = x1.max(bx + bw);
-        }
         if let Some(r) = self.island.update_bubble {
             let (bx, _, bw, _) = appearance::to_screen_rect(preset, r, sw);
             x0 = x0.min(bx);
@@ -3726,9 +3466,6 @@ impl App {
                 vis: &self.vis,
                 tray: &self.tray,
                 tray_hover: self.tray_hover,
-                agent: &self.agent,
-                agent_input: &self.agent_input,
-                agent_caret: self.agent_caret_on,
                 hover: self.hover_act,
                 timer: &self.timer,
                 timer_rem: self.timer.remaining_now(),
@@ -3783,15 +3520,6 @@ impl App {
                 h.ceil() as i32 + 1,
             );
             if let Some(r) = self.island.timer_bubble {
-                let (bx, by, bw, bh) = appearance::to_screen_rect(preset, r, sw);
-                region.add(
-                    bx.floor() as i32,
-                    by.floor() as i32,
-                    bw.ceil() as i32 + 1,
-                    bh.ceil() as i32 + 1,
-                );
-            }
-            if let Some(r) = self.island.agent_bubble {
                 let (bx, by, bw, bh) = appearance::to_screen_rect(preset, r, sw);
                 region.add(
                     bx.floor() as i32,
@@ -3875,7 +3603,6 @@ impl App {
         self.dirty = false;
 
         self.ensure_dash_anim();
-        self.ensure_agent_anim();
         if self.vis_active() && !self.vis_scheduled {
             self.vis_scheduled = true;
             self.schedule(16, TimerEv::Vis);
@@ -3927,9 +3654,6 @@ impl App {
                 vis: &self.vis,
                 tray: &self.tray,
                 tray_hover: self.tray_hover,
-                agent: &self.agent,
-                agent_input: &self.agent_input,
-                agent_caret: self.agent_caret_on,
                 hover: self.hover_act,
                 timer: &self.timer,
                 timer_rem: self.timer.remaining_now(),
@@ -4010,12 +3734,6 @@ impl App {
                         }
                         panel_hits = ph;
                         panel_commit = true;
-                        if let Some(r) = self.island.agent_input_rect.as_mut() {
-                            r.1 += off;
-                        }
-                        if let Some(r) = self.island.agent_transcript_rect.as_mut() {
-                            r.1 += off;
-                        }
                         if let Some(r) = self.island.left_rect.as_mut() {
                             r.1 += off;
                         }
@@ -4170,7 +3888,6 @@ impl App {
         self.dirty = false;
 
         self.ensure_dash_anim();
-        self.ensure_agent_anim();
         if self.vis_active() && !self.vis_scheduled {
             self.vis_scheduled = true;
             self.schedule(16, TimerEv::Vis);
@@ -4869,50 +4586,6 @@ impl App {
                 }
             }
             Some(Act::CalEditor) => {}
-            Some(Act::AgentBubble) => {
-                if self.island.state == St::AgentChat {
-                    self.go_resting();
-                } else if self.cfg.agent_enabled {
-                    self.go(St::AgentChat);
-                }
-            }
-            Some(Act::AgentClose) => {
-                if self.island.state == St::AgentChat {
-                    self.go_resting();
-                }
-            }
-            Some(Act::AgentSend) => self.agent_send(),
-            Some(Act::AgentCancel) => {
-                let _ = self.agent_tx.send(AgentCmd::Cancel);
-            }
-            Some(Act::AgentApprove) => {
-                if let Some(a) = &self.agent.approval {
-                    let _ = self.agent_tx.send(AgentCmd::Approve {
-                        id: a.id,
-                        decision: Decision::Yes,
-                    });
-                }
-            }
-            Some(Act::AgentReject) => {
-                if let Some(a) = &self.agent.approval {
-                    let _ = self.agent_tx.send(AgentCmd::Approve {
-                        id: a.id,
-                        decision: Decision::No,
-                    });
-                }
-            }
-            Some(Act::AgentAuto) => {
-                if let Some(a) = &self.agent.approval {
-                    let _ = self.agent_tx.send(AgentCmd::Approve {
-                        id: a.id,
-                        decision: Decision::Auto,
-                    });
-                }
-            }
-            Some(Act::AgentClear) => {
-                let _ = self.agent_tx.send(AgentCmd::Clear);
-            }
-            Some(Act::AgentInput) => {}
             // tray presses are handled in `tray_press` (pointer press), not as clicks
             Some(
                 Act::TrayItem(_) | Act::TrayMenuItem(_) | Act::TrayMenuBg | Act::TrayMenuClose,
@@ -6044,36 +5717,6 @@ impl App {
                     self.batt.as_ref().map(|b| b.pct as i32).unwrap_or(-1)
                 )
             }
-            "toggleAgent" => {
-                if self.island.state == St::AgentChat {
-                    self.go_resting();
-                } else if self.cfg.agent_enabled {
-                    self.go(St::AgentChat);
-                }
-            }
-            "openAgent" => {
-                if self.island.state != St::AgentChat && self.cfg.agent_enabled {
-                    self.go(St::AgentChat);
-                }
-            }
-            "closeAgent" => {
-                if self.island.state == St::AgentChat {
-                    self.go_resting();
-                }
-            }
-            "agentDebug" => {
-                return format!(
-                    "state={} connected={} status={:?} entries={} approval={} auto={} full={} unread={}",
-                    self.island.state.name(),
-                    self.agent.connected,
-                    self.agent.status,
-                    self.agent.entries.len(),
-                    self.agent.approval.as_ref().map(|a| a.id).unwrap_or(0),
-                    self.agent.auto,
-                    self.agent.full,
-                    self.agent.unread
-                )
-            }
             other => return format!("unimplemented (later stage): {other}"),
         }
         "ok".into()
@@ -6255,7 +5898,7 @@ impl PointerHandler for App {
                     self.ptr = pos;
                     self.update_hover();
                     // Hover-expand follows the media control, not the whole layer surface: the
-                    // omni pill's clock/calendar, tray/agent bubbles and other regions must not
+                    // omni pill's clock/calendar, tray/update bubbles and other regions must not
                     // open the player. Moving onto the media hit arms it; moving off cancels a
                     // pending expand.
                     let over_media = self.over_media_hit();
@@ -6396,15 +6039,6 @@ impl PointerHandler for App {
                             }
                         }
                     }
-                    if self.island.state == St::AgentChat {
-                        if let Some(h) = hit {
-                            if h.act == Act::AgentInput {
-                                self.agent_editor_press(pos);
-                                self.press = None;
-                                continue;
-                            }
-                        }
-                    }
                     self.press = Some(pos);
                 }
                 PointerEventKind::Motion { .. } => {
@@ -6415,9 +6049,6 @@ impl PointerHandler for App {
                     }
                     if self.edit_drag {
                         self.editor_drag(pos);
-                    }
-                    if self.agent_drag {
-                        self.agent_editor_drag(pos);
                     }
                     if let Some((k, ..)) = self.dash.drag {
                         let v = self.slider_frac(k, pos.0);
@@ -6452,11 +6083,6 @@ impl PointerHandler for App {
                     if button == BTN_LEFT && self.edit_drag =>
                 {
                     self.edit_drag = false;
-                }
-                PointerEventKind::Release { button, .. }
-                    if button == BTN_LEFT && self.agent_drag =>
-                {
-                    self.agent_drag = false;
                 }
                 PointerEventKind::Release { button, .. }
                     if button == BTN_LEFT
@@ -6530,15 +6156,6 @@ impl PointerHandler for App {
                         };
                         if d != 0.0 {
                             sys::volume_step(if d > 0.0 { -3 } else { 3 });
-                        }
-                    } else if self.island.state == St::AgentChat {
-                        let d = if vertical.discrete != 0 {
-                            vertical.discrete as f32 * 48.0
-                        } else {
-                            vertical.absolute as f32
-                        };
-                        if d != 0.0 {
-                            self.agent_scroll_by(d);
                         }
                     } else if matches!(self.island.state, St::Dashboard | St::Settings) {
                         let d = if vertical.discrete != 0 {
@@ -6884,8 +6501,6 @@ fn main() {
     let (ttx, trx) = channel::<TrayMsg>();
     let (tray_cmd_tx, tray_cmd_rx) = std::sync::mpsc::channel::<TrayCmd>();
     let (gtx, grx) = channel::<GifMsg>();
-    let (atx, arx) = channel::<AgentMsg>();
-    let (agent_tx, agent_rx) = std::sync::mpsc::channel::<AgentCmd>();
     let (ictx, icrx) = channel::<AppIconMsg>();
     let (il_tx, il_rx) = std::sync::mpsc::channel::<IconReq>();
     std::thread::spawn(move || {
@@ -6905,8 +6520,6 @@ fn main() {
     });
     timeinfo::set_24h(cfg.clock_24h);
     timeinfo::set_seconds(cfg.clock_seconds);
-    let agent_enabled = cfg.agent_enabled;
-    let agent_cmd = cfg.agent_cmd.clone();
     let mut app = App {
         prof: Prof::new(),
         prev_dmg: None,
@@ -6917,14 +6530,6 @@ fn main() {
         tray: TrayModel::new(),
         tray_tx: tray_cmd_tx,
         tray_hover: None,
-        agent: AgentModel::new(),
-        agent_tx,
-        agent_input: editor::Editor::new(),
-        agent_caret_on: true,
-        agent_blink_gen: 0,
-        agent_drag: false,
-        agent_anim_scheduled: false,
-        agent_cmd_sent: agent_cmd.clone(),
         lyrics: Lyrics::new(),
         lyrics_child: None,
         lyr_gen: 0,
@@ -7166,15 +6771,6 @@ fn main() {
     })
     .expect("tray channel");
     tray::spawn(ttx, tray_cmd_rx);
-
-    // agent daemon client: detached Python process + newline JSON over a UNIX socket
-    lh.insert_source(arx, |ev, _, app| {
-        if let ChanEvent::Msg(m) = ev {
-            app.on_agent(m);
-        }
-    })
-    .expect("agent channel");
-    agent::spawn(atx, agent_rx, agent_enabled, agent_cmd);
 
     // publish the loaded config (islands, 24h clock, lyrics backend, tray polling)
     app.apply_config();

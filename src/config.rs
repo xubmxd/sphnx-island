@@ -77,14 +77,6 @@ pub struct Config {
     pub tray_hidden: Vec<String>,
     pub wallpaper_dir: String,
     pub gif_dir: String,
-    /// show the agent bubble + allow opening the chat window
-    pub agent_enabled: bool,
-    /// start every task with auto-approve (dangerous: arbitrary commands / file writes)
-    pub agent_auto: bool,
-    /// skip approval prompts entirely (still refuses catastrophic commands)
-    pub agent_full_access: bool,
-    /// shell command that starts the Python daemon (must end in --serve)
-    pub agent_cmd: String,
     /// suppress notification popups while still storing history
     pub dnd: bool,
     /// show notification popups when DND is off
@@ -123,11 +115,6 @@ impl Default for Config {
             tray_hidden: vec!["nm-applet".to_string()],
             wallpaper_dir: "~/Pictures/wallpapers".to_string(),
             gif_dir: "~/Pictures/gifs".to_string(),
-            agent_enabled: true,
-            agent_auto: false,
-            agent_full_access: false,
-            agent_cmd: "python3 ~/Desktop/personal/projects/custom-agent/agent.py --serve"
-                .to_string(),
             dnd: false,
             notification_popups: true,
         }
@@ -224,38 +211,34 @@ pub const T_TIMER: u8 = 3;
 pub const T_24H: u8 = 4;
 pub const T_TRAY: u8 = 5;
 pub const T_PYWAL: u8 = 6;
-pub const T_AGENT: u8 = 7;
-pub const T_AGENT_AUTO: u8 = 8;
-pub const T_AGENT_FULL: u8 = 9;
-pub const T_VISUAL: u8 = 10;
-pub const T_DND: u8 = 11;
-pub const T_POPUPS: u8 = 12;
-pub const T_SECONDS: u8 = 13;
-pub const T_MUSIC_HOVER: u8 = 14;
-pub const T_POWER_SAVER: u8 = 15;
-pub const T_CLOCK_DATE: u8 = 16;
-pub const T_UPDATE_BUBBLE: u8 = 17;
-pub const T_BAR_WORKSPACES: u8 = 18;
-pub const T_BAR_MEDIA: u8 = 19;
-pub const T_BAR_LYRICS: u8 = 20;
-pub const T_BAR_CLOCK: u8 = 21;
-pub const T_BAR_VOLUME: u8 = 22;
-pub const T_BAR_BRIGHTNESS: u8 = 23;
-pub const T_BAR_BATTERY: u8 = 24;
-pub const T_BAR_NOTIFICATIONS: u8 = 25;
-pub const T_BAR_SETTINGS: u8 = 26;
-pub const T_BAR_LABELS: u8 = 27;
-pub const T_BAR_START: u8 = 28;
-pub const T_BAR_WS_PERSISTENT: u8 = 29;
-pub const TOGGLES: usize = 30;
+pub const T_VISUAL: u8 = 7;
+pub const T_DND: u8 = 8;
+pub const T_POPUPS: u8 = 9;
+pub const T_SECONDS: u8 = 10;
+pub const T_MUSIC_HOVER: u8 = 11;
+pub const T_POWER_SAVER: u8 = 12;
+pub const T_CLOCK_DATE: u8 = 13;
+pub const T_UPDATE_BUBBLE: u8 = 14;
+pub const T_BAR_WORKSPACES: u8 = 15;
+pub const T_BAR_MEDIA: u8 = 16;
+pub const T_BAR_LYRICS: u8 = 17;
+pub const T_BAR_CLOCK: u8 = 18;
+pub const T_BAR_VOLUME: u8 = 19;
+pub const T_BAR_BRIGHTNESS: u8 = 20;
+pub const T_BAR_BATTERY: u8 = 21;
+pub const T_BAR_NOTIFICATIONS: u8 = 22;
+pub const T_BAR_SETTINGS: u8 = 23;
+pub const T_BAR_LABELS: u8 = 24;
+pub const T_BAR_START: u8 = 25;
+pub const T_BAR_WS_PERSISTENT: u8 = 26;
+pub const TOGGLES: usize = 27;
 /// Live system toggle for NTP (not persisted).
 pub const T_NTP: u8 = 97;
 pub const X_WALLPAPER: u8 = 60;
 pub const X_GIF: u8 = 61;
-pub const X_AGENT_CMD: u8 = 62;
-pub const X_THEME_INSTALL: u8 = 63;
-pub const X_TRAY_HIDDEN: u8 = 64;
-pub const X_TIMER_PRESETS: u8 = 65;
+pub const X_THEME_INSTALL: u8 = 62;
+pub const X_TRAY_HIDDEN: u8 = 63;
+pub const X_TIMER_PRESETS: u8 = 64;
 pub const C_APPEARANCE: u8 = 30;
 pub const C_NOTIF_TIMEOUT: u8 = 31;
 pub const C_BAR_HEIGHT: u8 = 32;
@@ -369,7 +352,6 @@ pub enum CatIcon {
     Appearance,
     Time,
     Tray,
-    Agent,
     Folders,
     Network,
     Sound,
@@ -390,7 +372,7 @@ pub struct Category {
 
 /// The settings window, sidebar top to bottom. The first group configures the island shell, the
 /// second controls the machine itself. Add a row to a category here + its getter/setter below.
-pub const CATEGORIES: [Category; 12] = [
+pub const CATEGORIES: [Category; 11] = [
     Category {
         name: "Islands",
         group: "ISLAND",
@@ -588,33 +570,6 @@ pub const CATEGORIES: [Category; 12] = [
             ),
             r(RowKind::Section, "HIDDEN", 0),
             r(RowKind::Text, "Hidden tray app IDs", X_TRAY_HIDDEN),
-        ],
-    },
-    Category {
-        name: "Agent",
-        group: "ISLAND",
-        icon: CatIcon::Agent,
-        desc: "Assistant bubble, approvals and the agent command.",
-        rows: &[
-            rh(
-                RowKind::Toggle,
-                "Show agent bubble",
-                T_AGENT,
-                "Assistant bubble beside the island",
-            ),
-            rh(
-                RowKind::Toggle,
-                "Auto-approve actions",
-                T_AGENT_AUTO,
-                "Run commands without asking (dangerous)",
-            ),
-            rh(
-                RowKind::Toggle,
-                "Full access (no approvals)",
-                T_AGENT_FULL,
-                "Skip approvals; destructive commands still blocked",
-            ),
-            r(RowKind::Text, "Agent command", X_AGENT_CMD),
         ],
     },
     Category {
@@ -954,9 +909,6 @@ pub fn toggle_value(c: &Config, id: u8) -> bool {
         T_24H => c.clock_24h,
         T_TRAY => c.tray_enabled,
         T_PYWAL => c.pywal,
-        T_AGENT => c.agent_enabled,
-        T_AGENT_AUTO => c.agent_auto,
-        T_AGENT_FULL => c.agent_full_access,
         T_DND => c.dnd,
         T_POPUPS => c.notification_popups,
         T_SECONDS => c.clock_seconds,
@@ -990,9 +942,6 @@ pub fn toggle_set(c: &mut Config, id: u8, v: bool) {
         T_24H => c.clock_24h = v,
         T_TRAY => c.tray_enabled = v,
         T_PYWAL => c.pywal = v,
-        T_AGENT => c.agent_enabled = v,
-        T_AGENT_AUTO => c.agent_auto = v,
-        T_AGENT_FULL => c.agent_full_access = v,
         T_DND => c.dnd = v,
         T_POPUPS => c.notification_popups = v,
         T_SECONDS => c.clock_seconds = v,
@@ -1020,7 +969,6 @@ pub fn text_get(c: &Config, id: u8) -> String {
     match id {
         X_WALLPAPER => c.wallpaper_dir.clone(),
         X_GIF => c.gif_dir.clone(),
-        X_AGENT_CMD => c.agent_cmd.clone(),
         X_TRAY_HIDDEN => c.tray_hidden.join(", "),
         X_TIMER_PRESETS => c
             .timer_presets
@@ -1088,7 +1036,6 @@ pub fn text_set(c: &mut Config, id: u8, v: String) {
     match id {
         X_WALLPAPER => c.wallpaper_dir = v,
         X_GIF => c.gif_dir = v,
-        X_AGENT_CMD => c.agent_cmd = v,
         X_TRAY_HIDDEN => {
             c.tray_hidden = v
                 .split(',')
@@ -1129,9 +1076,6 @@ fn reset_id(c: &mut Config, id: u8) -> bool {
         T_UPDATE_BUBBLE => c.update_bubble = d.update_bubble,
         T_TRAY => c.tray_enabled = d.tray_enabled,
         T_PYWAL => c.pywal = d.pywal,
-        T_AGENT => c.agent_enabled = d.agent_enabled,
-        T_AGENT_AUTO => c.agent_auto = d.agent_auto,
-        T_AGENT_FULL => c.agent_full_access = d.agent_full_access,
         T_POWER_SAVER => c.power_saver = d.power_saver,
         T_BAR_WORKSPACES => c.bar_workspaces = d.bar_workspaces,
         T_BAR_MEDIA => c.bar_media = d.bar_media,
@@ -1151,7 +1095,6 @@ fn reset_id(c: &mut Config, id: u8) -> bool {
         C_BAR_WS_COUNT => c.bar_ws_count = d.bar_ws_count,
         X_WALLPAPER => c.wallpaper_dir = d.wallpaper_dir,
         X_GIF => c.gif_dir = d.gif_dir,
-        X_AGENT_CMD => c.agent_cmd = d.agent_cmd,
         X_TRAY_HIDDEN => c.tray_hidden = d.tray_hidden,
         X_TIMER_PRESETS => c.timer_presets = d.timer_presets,
         _ => return false,
@@ -1243,8 +1186,6 @@ mod tests {
         assert!(c.islands.visualizer, "the visualizer pill is on by default");
         assert_eq!(c.appearance, Appearance::Classic);
         assert_eq!(c.gif_dir, "~/Pictures/gifs");
-        assert!(c.agent_enabled && !c.agent_auto && !c.agent_full_access);
-        assert!(c.agent_cmd.ends_with("--serve"));
         assert!(!c.dnd && c.notification_popups);
         assert!(!c.clock_seconds && c.music_hover_expand && !c.power_saver && c.update_bubble);
         let c: Config = serde_json::from_str(r#"{"islands": {"lyrics": false}}"#).unwrap();
@@ -1319,10 +1260,10 @@ mod tests {
 
     #[test]
     fn settings_are_grouped_into_island_and_system_pages() {
-        assert_eq!(CATEGORIES.len(), 12);
+        assert_eq!(CATEGORIES.len(), 11);
         let island = CATEGORIES.iter().filter(|c| c.group == "ISLAND").count();
         let system = CATEGORIES.iter().filter(|c| c.group == "SYSTEM").count();
-        assert_eq!((island, system), (7, 5));
+        assert_eq!((island, system), (6, 5));
         let desktop = CATEGORIES.iter().find(|c| c.name == "Desktop").unwrap();
         assert!(desktop.rows.iter().any(|r| r.id == S_GAPS));
         assert!(desktop.rows.iter().any(|r| r.id == S_ROUNDING));

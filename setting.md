@@ -43,20 +43,19 @@ The existing Settings window already provides:
 3. **Appearance** — appearance preset, pywal colors
 4. **Time** — 24-hour clock
 5. **System Tray** — tray icons
-6. **Agent** — bubble, auto-approve, full access, agent command
-7. **Folders** — wallpaper/GIF folders, quick-open actions
+6. **Folders** — wallpaper/GIF folders, quick-open actions
 
 ### SYSTEM
 
-8. **Network** — airplane mode, Wi-Fi, Wi-Fi networks, disconnect Wi-Fi, Bluetooth, Bluetooth
+7. **Network** — airplane mode, Wi-Fi, Wi-Fi networks, disconnect Wi-Fi, Bluetooth, Bluetooth
    devices
-9. **Sound & Display** — volume, mute, output device, input device, microphone mute, brightness
-10. **Desktop** — runtime Hyprland animations, blur, window gaps, corner rounding, reload
-11. **Power** — battery status/health/cycles, power saver, lock screen, suspend, power menu, restart, power off
-12. **System** — hostname/kernel/Hyprland/IP/uptime, update check/update/bubble toggle, reset all
+8. **Sound & Display** — volume, mute, output device, input device, microphone mute, brightness
+9. **Desktop** — runtime Hyprland animations, blur, window gaps, corner rounding, reload
+10. **Power** — battery status/health/cycles, power saver, lock screen, suspend, power menu, restart, power off
+11. **System** — hostname/kernel/Hyprland/IP/uptime, update check/update/bubble toggle, reset all
     settings, dependency health check
 
-The sidebar fits 12 categories with 29 px rows / 30 px step and 18 px group headings. Settings
+The sidebar fits 11 categories with 29 px rows / 30 px step and 18 px group headings. Settings
 has a header search box (global row filtering, grouped by category), Up/Down + Enter keyboard
 navigation with a focus ring, and a per-category Reset row on resettable pages.
 
@@ -277,7 +276,7 @@ pub struct Dash {
 - unit tests:
   - config toggle round-trip includes DND / popup flags
   - audio parsers handle normal sinks/sources, descriptions and monitor filtering
-  - settings map includes all 10 categories and new system rows
+  - settings map includes all 11 categories and new system rows
 - visual render check of Notifications, Network, Sound & Display, audio device subpage and Power
   pages (no clipping / overlap).
 

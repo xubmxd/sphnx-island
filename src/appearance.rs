@@ -7,7 +7,6 @@
 
 use crate::gfx::{rgba, rrect_path, tf};
 
-use crate::agent_ui::BUBBLE;
 use serde::{Deserialize, Serialize};
 use tiny_skia::{Color, FillRule, Paint, Path, PathBuilder, Pixmap, Stroke};
 
@@ -177,6 +176,8 @@ pub const NOTCH_CARD_BG: [u8; 3] = [18, 18, 22];
 
 /// Inset of a timer bubble placed inside a tall Notch panel.
 pub const EDGE_INSET: f32 = 6.0;
+/// Diameter of the floating timer / update bubbles.
+pub const BUBBLE: f32 = 32.0;
 
 /// Logical -> screen projection about the top centre of the surface. Classic is the identity.
 pub fn scale(preset: Appearance) -> f32 {
@@ -251,7 +252,6 @@ pub fn own_surface(st: crate::island::St) -> bool {
             | St::OmniCalendar
             | St::Wallpaper
             | St::GifPicker
-            | St::AgentChat
             | St::AppLauncher
             | St::Notifications
             | St::TimerSetup
@@ -897,7 +897,6 @@ mod tests {
             St::OmniCalendar,
             St::Wallpaper,
             St::GifPicker,
-            St::AgentChat,
             St::AppLauncher,
             St::Notifications,
             St::TimerSetup,

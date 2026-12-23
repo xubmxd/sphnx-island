@@ -86,10 +86,6 @@ impl Editor {
         self.chars.iter().collect()
     }
 
-    pub fn is_empty(&self) -> bool {
-        self.chars.is_empty()
-    }
-
     pub fn has_selection(&self) -> bool {
         self.caret != self.anchor
     }

@@ -31,7 +31,6 @@ pub struct BarLayout {
     pub notif_x: f32,
     pub settings_x: f32,
     pub timer_x: f32,
-    pub agent_x: f32,
     pub updates_x: f32,
 }
 
@@ -137,26 +136,6 @@ fn up_arrow(pm: &mut Pixmap, cx: f32, cy: f32, c: Color) {
     line(pm, cx + 3.4, cy - 0.8, cx, cy - 4.4, 1.6, c);
 }
 
-fn agent_icon(pm: &mut Pixmap, cx: &Ctx, mx: f32, cy: f32, th: &Theme) {
-    let col = crate::agent_ui::status_color(cx.agent.status, th);
-    crate::island::arc_stroke(pm, mx, cy, 8.0, 0.0, 360.0, 1.8, rgba(col, 0.35));
-    if cx.agent.status.busy() {
-        let start = (cx.vis_phase * 220.0) % 360.0;
-        crate::island::arc_stroke(pm, mx, cy, 8.0, start, start + 250.0, 2.0, rgba(col, 1.0));
-    } else {
-        crate::island::arc_stroke(pm, mx, cy, 8.0, 0.0, 360.0, 2.0, rgba(col, 0.9));
-    }
-    fill_circle(pm, mx, cy, 3.0, rgba(col, 1.0));
-    if cx.agent.approval.is_some() || (cx.agent.unread && !cx.agent.status.busy()) {
-        let dot = if cx.agent.approval.is_some() {
-            th.c[1]
-        } else {
-            th.c[6]
-        };
-        fill_circle(pm, mx + 6.5, cy - 6.5, 3.2, rgba(dot, 1.0));
-    }
-}
-
 /// Small lyrics glyph: three short text lines.
 fn lyrics_icon(pm: &mut Pixmap, cx: f32, cy: f32, c: Color) {
     line(pm, cx - 5.0, cy - 3.5, cx + 5.0, cy - 3.5, 1.7, c);
@@ -191,7 +170,6 @@ pub fn draw_bar(
         notif_x: center,
         settings_x: center,
         timer_x: center,
-        agent_x: center,
         updates_x: center,
     };
     let clock = if cx.cfg.clock_date {
@@ -209,7 +187,7 @@ pub fn draw_bar(
     // Persistent strip background (no bottom hairline: attached notch popups blend into the bar).
     fill_rrect(pm, 0.0, 0.0, surf_w, bar_h, 0.0, rgba(NOTCH_BG, 1.0));
 
-    // ---------------- right: updates, agent, timer, volume, battery, bell, settings ----------------
+    // ---------------- right: updates, timer, volume, battery, bell, settings ----------------
     let mut rx = surf_w - PAD_X;
 
     // settings (sliders) icon
@@ -438,25 +416,6 @@ pub fn draw_bar(
             w,
             h: bar_h,
             act: Act::TimerExpand,
-        });
-        rx -= 2.0;
-    }
-
-    // agent status
-    if cx.cfg.agent_enabled {
-        let w = 30.0;
-        rx -= w;
-        let active = state == St::AgentChat;
-        let hovered = cx.hover == Some(Act::AgentBubble);
-        module_bg(pm, rx, w, cy, active, hovered, th);
-        agent_icon(pm, cx, rx + w / 2.0, cy, th);
-        layout.agent_x = rx + w / 2.0;
-        hits.push(Hit {
-            x: rx,
-            y: 0.0,
-            w,
-            h: bar_h,
-            act: Act::AgentBubble,
         });
         rx -= 2.0;
     }

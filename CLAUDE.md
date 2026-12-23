@@ -160,14 +160,12 @@ must be interruptible (cycling fast resumes from the current blend).
   the input region by it. Content stays inside the rect, so nothing is clipped, and the flare tip
   is tangent to the top edge (the panel is only `fx` wider at `y = 0`). `SURF_W` is 1100 so the
   widest panel (three-card calendar 982, or a 1000 px lyric row) plus its 26 px flare on each side
-  and the floating agent bubble (10 + 32) stay inside the buffer; at 1000 the three-card
+  and the floating timer / update bubble (10 + 32) stay inside the buffer; at 1000 the three-card
   calendar's shoulders hit the surface edge and were cut into a straight vertical edge.
 - The resting notch is **exactly Classic's clock pill, 1:1 on screen** (`140 x 40`, radius 20): the
   resting notch reading as "small" was the bug that made `NOTCH_SCALE` 1.0. It draws the time
-  (`ui::CLOCK`, no date); the 32 px agent action floats 10 px beyond the right edge in every state,
-  well clear of the time and visible on every island. A tall Notch panel places the timer bubble
-  inside its right edge with `appearance::timer_pos()`; a timer on the resting pill floats beyond
-  the edge beside the agent action, with a gap between them.
+  (`ui::CLOCK`, no date). A tall Notch panel places the timer bubble inside its right edge with
+  `appearance::timer_pos()`; a timer on the resting pill floats 10 px beyond the edge.
 - `state_content_rect()` insets only `own_surface` states. Taller row states such as the 50 px
   notification toast and 60 px OSD still draw in the full panel rect; height alone must not turn a
   row into a padded panel or clip its contents.
@@ -200,8 +198,8 @@ different shell layout on top of the same content renderers, not just a containe
   (`reset_panel_pool`). The bar surface itself is only reconfigured by `configure_layer` when
   entering/leaving `Bar`. `configure` distinguishes `self.panel_layer` from `self.layer`.
 - **Hits stay in screen coordinates**: panel-surface hits are translated by `+BAR_H` when merged
-  into `self.hits` (stored island rect fields `agent_input_rect`, `agent_transcript_rect`,
-  `left_rect`, `note_view` are shifted the same way), and `PointerEvent`s on the panel surface
+  into `self.hits` (stored island rect fields `left_rect`, `note_view` are shifted the same way),
+  and `PointerEvent`s on the panel surface
   add `BAR_H` to their local y before hit-testing. Panel input region is its local panel card +
   tray menu rect (empty at idle); bar input region is the full strip. Keyboard focus
   (`apply_kb_focus`) switches to `panel_layer` in bar mode.
@@ -213,8 +211,8 @@ different shell layout on top of the same content renderers, not just a containe
   (`Act::BarCalendar`); right = settings sliders (`BarSettings`), bell + unread badge (`BarNotif`),
   battery (`BarBattery` -> compact battery popover), volume + brightness (sun icon + %, `BarVolume` /
   `BarBrightness` -> compact volume+brightness popover anchored under whichever module opened it;
-  wheel adjusts volume/brightness), active timer (`TimerExpand`), agent status ring
-  (`AgentBubble`), updates arrow (`BarUpdates`), then the tray bubbles via
+  wheel adjusts volume/brightness), active timer (`TimerExpand`), updates arrow (`BarUpdates`),
+  then the tray bubbles via
   `tray_ui::draw_bubbles` (its `TrayParams::surf_w` clamps the menu; `draw_popups` renders
   tooltip/menu on the panel surface with a vertically translated `cy`).
   **Workspace overflow**: the clock never moves. With up to 5 workspace pills the media pill
@@ -293,14 +291,14 @@ different shell layout on top of the same content renderers, not just a containe
   false for Idle, Omni, MusicCompact, Lyrics, Visualizer and TimerCompact; `draw_incoming` /
   `draw_outgoing` skip them in Bar mode, and `render_bar_panel` draws no panel unless
   `bar_panel_visible()` (a panel state is current, or fading out). Expanded states
-  (Dashboard, Calendar, player, Settings, Notifications, launcher, pickers, OSD, toasts, chat,
-  updates, timer setup) reuse the ordinary `draw_state` inside the animating dropdown rect.
+  (Dashboard, Calendar, player, Settings, Notifications, launcher, pickers, OSD, toasts, updates,
+  timer setup) reuse the ordinary `draw_state` inside the animating dropdown rect.
   `WorkspaceOsd` is suppressed in bar mode (workspace pills show the state in place).
 - **Panel positioning**: panels anchor horizontally under the bar module that opened them
   (`bar_ui::BarLayout` stores each module's centre: Dashboard under volume/battery depending on
   which was clicked, Notifications/toasts under the bell, Settings under the gear, Calendar under
-  the clock, player/lyrics under the media/lyrics pill, timer/agent/updates under their modules;
-  others centre). `bar_panel_rect_for()` clamps the panel to an 8 px screen margin.
+  the clock, player/lyrics under the media/lyrics pill, timer/updates under their modules; others
+  centre). `bar_panel_rect_for()` clamps the panel to an 8 px screen margin.
 - **Panel motion (Top Bar has its own Waybar-style animation, not the 400 ms island morph)**:
   opening `BAR_MORPH` = 0.24 s `OutCubic`, closing `BAR_CLOSE` = 0.20 s `OutQuad`
   (`morph_dur()` uses the faster close when `bar_closing`). Collapse guidance in full:
@@ -711,7 +709,7 @@ The cause was `Pixmap::apply_mask(&self.mask)`, which walks the **entire** pixma
 1.25 scale) even when the island is a 140x40 pill. That is ~4 ms of CPU on every frame, before the
 compositor gets anything, so on a weak iGPU (whose blur/composite of the ~1250x850 layer shares the
 same memory bandwidth) a frame has very little headroom left in 16.7 ms. It was not the drawing
-itself: the content render is ~1-2 ms even for the calendar/chat cards.
+itself: the content render is ~1-2 ms even for the calendar cards.
 
 - `gfx::apply_mask_rect(pm, mask, x0, y0, x1, y1)` does the same premultiplied RGBA multiply as
   `Pixmap::apply_mask`, over one rect only. `Island::render()` applies it over the island bbox.
@@ -719,7 +717,7 @@ itself: the content render is ~1-2 ms even for the calendar/chat cards.
   `gscale()`. Passing logical coords silently clips only the left/top 1/gscale of the island.
 - **The mask is not a full-surface wipe any more, so the spill outside the island must be cleared
   explicitly.** `gfx::clear_outside_rect(pm, ...)` runs right after the mask, still before the
-  agent/timer bubbles and the tray (which are drawn unclipped on purpose). It is required because
+  timer/update bubbles and the tray (which are drawn unclipped on purpose). It is required because
   some content really does draw outside the island rect: while a tall panel collapses, its outgoing
   layout is laid out at its own y offsets and sticks out below the shrinking pill. Under the old
   full-surface `apply_mask` those pixels were wiped; with the bbox-only mask they were committed,
@@ -805,8 +803,8 @@ when the matched layer rule has `no_anim = true`.
   layer) samples the whole buffer and leaves a slice of the old panel on screen. `draw_inner()`
   fills `canvas[n..]` with zeros after copying the drawn rows.
 - Damage width falls back to the full surface when this frame's band and the previous one do not
-  overlap (`px0 < prev1 && prev0 < px1`). Patching only their union would leave side boxes (timer
-  bubble, agent/tray tooltips) uncleared at the rows where a previous band was narrower.
+  overlap (`px0 < prev1 && prev0 < px1`). Patching only their union would leave side boxes (timer /
+  update bubbles, tray tooltips) uncleared at the rows where a previous band was narrower.
 
 ## Settings (stage 15)
 
@@ -818,10 +816,10 @@ writes only when the user changes a setting.
 
 The gear button at the dashboard's top right opens `St::Settings`, a full settings window
 (760 x 520, radius 28, `own_surface`): a 200 px sidebar of categories from `config::CATEGORIES`
-grouped into `ISLAND` (Islands, Notifications, Appearance, Time, System Tray, Agent, Folders) and
+grouped into `ISLAND` (Islands, Notifications, Appearance, Time, System Tray, Folders) and
 `SYSTEM` (Network, Sound & Display, Desktop, Power), plus a scrolling content pane with the
 selected category's rows (sidebar rows are 32 px / 33 px step so all 11 fit above the footer).
-`setting.md` documents the full control-center design. There are 12 categories (compact 29 px rows /
+`setting.md` documents the full control-center design. There are 11 categories (compact 29 px rows /
 30 px step); `System` carries host/kernel/Hyprland/IP/uptime info, dependency availability and a
 two-step Reset all action. The content header has a global search box (`Dash::set_search`, cursor + selection in
 `set_search_cursor`/`set_search_anchor`, `config::search_rows`; supports Ctrl+A/C/X/V/W/U,
@@ -916,7 +914,7 @@ drill-in/back direction.
 - music compact hover expand (`T_MUSIC_HOVER` -> `config.music_hover_expand`, checked before
   scheduling/acting on `TimerEv::HoverExpand`). Hover-expand only arms when the pointer is over
   an `Act::MediaToggle` hit (the compact music/lyrics pill or the omni media group), never from
-  the rest of the layer surface: hovering the omni clock/calendar, tray or agent bubbles must not
+  the rest of the layer surface: hovering the omni clock/calendar, tray or update bubbles must not
   open the player.
 - pywal colours (`Theme::set_pywal`; off = the static Tide Island fallback palette, on =
   `~/.cache/wal/colors.json` when present, still polled by mtime for live wallpaper changes).
@@ -935,68 +933,3 @@ contract (`retarget`/`step`/`animating`). The list is immediate-mode, so a new r
 The dashboard gear/battery row uses `Now::dash_time()`; the clock island and omni pill use
 `Now::time_string()`, so the 24-hour flag needs no extra redraw plumbing.
 
-## Agent bubble + chat (stage 16)
-
-Source: `agent-integration-plan.md` / `agent-integration-progress.md`. The assistant is the user's
-Python sysadmin agent at `~/Desktop/personal/projects/custom-agent/agent.py`, wrapped by
-`agentd.py` (same directory, documented in `README-agentd.md`).
-
-- `src/agent.rs`: daemon client + `AgentModel`. The daemon is a **detached** Python process
-  (`agent.py --serve`, `setsid -f`), speaking newline JSON over
-  `$XDG_RUNTIME_DIR/island-agent.sock`. It keeps running (and finishes the task) when the chat
-  closes or the island restarts. Worker thread -> calloop channel, like tray/lyrics/mpris.
-- `src/agent_ui.rs`: 32 px bubble on the **right** edge (`island.right + 10`), and the chat window
-  (560 x 430, radius 28). An external timer bubble shifts 40 px right when the agent bubble is
-  visible; in a tall Notch panel the timer stays inside the panel.
-  The agent action floats outside the island in both appearances and across all states, so it has
-  clear space from the clock and remains available on music, notification, and other islands. The
-  bubble, tray bar and timer bubble all go through the appearance projection.
-  The bubble is drawn after the island mask/`reset_content_scale()`, never clipped, entrance
-  300 ms OutQuint scale 0.5 -> 1.0 (`Island::agent_appear`).
-- Chat is `St::AgentChat` (`z_rank` 11, default content scale). Motion is the normal island
-  contract: 400 ms OutQuint morph + 0.45 -> 1.0 content cross-fade. Do not invent timings.
-- The chat is drawn in the *animating* rect, so its first frames can be a few pixels tall/wide.
-  Never `clamp(min, max)` with a fixed min against an animated max (the scrollbar thumb did:
-  `.clamp(24.0, view_h)` panicked at `view_h == 0` when reopening a transcript). Guard on the
-  rect being non-empty and clamp the min down: `min.min(max)`.
-  `agent_ui::tests::draws_while_the_island_morphs` covers the whole morph range.
-- Entries: `user`, `agent`, `action`, `output`, `note`, `error`. The transcript has no clipping in
-  the renderer, so only fully visible blocks are drawn (`agent_ui::draw_chat`). Long prose is split
-  into blocks of at most 9 wrapped lines (`blocks_for`) so every block fits the viewport; `action`
-  and `output` rows preserve line breaks and indentation (`code_lines`, not `gfx::wrap`). Scrolling
-  is immediate (`agent_scroll`, quantized to block starts so a tall row is never cut in half);
-  `agent_follow` sticks to the newest block and is cleared when the user scrolls up
-  (wheel / PgUp / PgDn).
-- Input reuses `editor::Editor` with a placeholder (two visible lines). Enter sends, Shift+Enter
-  inserts a newline, Esc closes. The chat is keyboard-exclusive while open.
-- Safety: `agent_auto` is **off** by default; turning it on lets the agent run any command and
-  overwrite files without asking. Approvals (`yes/no/always`) arrive as an in-chat card; `always`
-  enables auto for the session. Approvals do not time out. The daemon sends `status=approval` with
-  the card and `status=running` once it is answered, so the header/ring follow the gate (the card
-  alone used to leave the UI on "Running").
-- Full access (`agent_full_access`, off by default) is a second, stronger switch: the daemon passes
-  `full_access` to `SysadminAgent`, whose `confirm()` returns True without emitting an approval, and
-  `Session::request_approval` answers "yes" directly (a task queued before the toggle flipped must
-  not pop a stale card). The chat header then shows a red `FULL` badge instead of `AUTO`. While
-  full access is on, the agent still refuses catastrophic commands: `agent.py::is_catastrophic_command()`
-  runs before `confirm()`, so it is never bypassed. It refuses `rm -r` of `/`, `/etc`, `/usr`, `/home`,
-  `~`/`$HOME` and the other top-level system dirs, `--no-preserve-root`, `mkfs*`/`wipefs`,
-  `dd of=/dev/sd*`, `shutdown`/`reboot`, `:(){ :|:& };:` and `chmod|chown -R` on those dirs; it also
-  unwraps `sh -c`/`eval` payloads so `bash -c "rm -rf /"` is refused. Extend that list rather than
-  weakening any of it. `agentd.py --selftest` asserts the guard and the snapshot/`set_full_access` wire.
-- Settings: `Show agent bubble` (`agent_enabled`), `Auto-approve actions` (`agent_auto`),
-  `Full access (no approvals)` (`agent_full_access`, applied live through `AgentCmd::SetFullAccess`
-  / `set_full_access` on the wire, read back from the snapshot's `full_access`, so an already
-  running daemon picks it up), `Agent command` (`agent_cmd`, applied live through `AgentCmd::SetCmd`;
-  an already running daemon keeps the socket, the new command is used the next time a daemon is
-  spawned).
-- Model: `agent.py` pins `meta/muse-ember-1.1:free` (override with `ISLAND_AGENT_MODEL`). Do not
-  go back to the `kilo-auto/free` router: it sends most steps to `nvidia/nemotron-3-ultra-550b-a55b`,
-  which needs ~35 s before its first token. Replies are capped at `MAX_COMPLETION_TOKENS` (1024),
-  and a reply with no `content` (reasoning-only, e.g. `nemotron-3.5-lightning`) counts as a bad
-  provider and rotates the proxy instead of re-asking. A slow step is the free tier's queue, not
-  the island: the daemon logs `step N: <model> in <s>s via <proxy>` for every step.
-- IPC: `toggleAgent`, `openAgent`, `closeAgent`, `agentDebug`.
-- The bubble ring shows status: accent idle, teal working (rotating arc), red approval,
-  green done, red error, grey offline. `AgentAnim` (33 ms) redraws only while busy; an idle island
-  still sleeps.

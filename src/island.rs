@@ -5,7 +5,6 @@
 //! the outline and the content both animate over 400 ms with `OutQuint`, and
 //! content fades/scales between 0.45 and 1.0 about the island center.
 
-use crate::agent_ui;
 use crate::appearance;
 use crate::apps::{Launcher, MAX_VISIBLE};
 use crate::cal::CalModel;
@@ -28,8 +27,8 @@ use tiny_skia::*;
 
 /// Logical size of the layer buffer. It must fit the widest state *plus* everything that draws
 /// outside its panel rect: the 1000 px lyric row, the three-card calendar (982 px) plus its
-/// Curved Notch shoulders (`CURVED_NOTCH_FLARE_X` = 26 px each side) and the floating agent/timer
-/// bubble (`BUBBLE_GAP` + 32 px). At 1000 the three-card calendar's shoulders ran into the
+/// Curved Notch shoulders (`CURVED_NOTCH_FLARE_X` = 26 px each side) and the floating timer /
+/// update bubble (10 px gap + 32 px). At 1000 the three-card calendar's shoulders ran into the
 /// surface edge and were clipped into a hard vertical cut.
 pub const SURF_W: u32 = 1100;
 pub const SURF_H: u32 = 680;
@@ -58,7 +57,6 @@ pub enum St {
     TimerExpanded,
     Dashboard,
     Settings,
-    AgentChat,
     Updates,
     /// Top Bar compact popovers (custom Waybar-style components, not the island Dashboard).
     BarVolume,
@@ -107,7 +105,6 @@ impl St {
             St::TimerExpanded => "timer-expanded",
             St::Dashboard => "dashboard",
             St::Settings => "settings",
-            St::AgentChat => "agent-chat",
             St::Updates => "updates",
             St::BarVolume => "bar-volume",
             St::BarBattery => "bar-battery",
@@ -197,15 +194,6 @@ pub enum Act {
     TrayMenuItem(u8),
     TrayMenuBg,
     TrayMenuClose,
-    AgentBubble,
-    AgentClose,
-    AgentSend,
-    AgentCancel,
-    AgentApprove,
-    AgentReject,
-    AgentAuto,
-    AgentClear,
-    AgentInput,
     /// Top bar: start button (toggles the app launcher popup).
     BarStart,
     /// Top bar: click a workspace pill (switches Hyprland workspace).
@@ -297,9 +285,6 @@ pub struct Ctx<'a> {
     pub vis: &'a crate::vis::Vis,
     pub tray: &'a TrayModel,
     pub tray_hover: Option<usize>,
-    pub agent: &'a crate::agent::AgentModel,
-    pub agent_input: &'a crate::editor::Editor,
-    pub agent_caret: bool,
     pub hover: Option<Act>,
 }
 
@@ -441,15 +426,7 @@ pub struct Island {
     bar_ws_active: i32,
     bar_ws_prev: i32,
     bar_ws_switch: Tween,
-    // agent: bubble entrance (300 ms OutQuint), chat transcript scroll, hit rects
-    agent_appear: Tween,
-    pub agent_scroll: f32,
-    pub agent_max_scroll: f32,
-    pub agent_follow: bool,
-    pub agent_bubble: Option<(f32, f32, f32, f32)>,
     pub timer_bubble: Option<(f32, f32, f32, f32)>,
-    pub agent_input_rect: Option<(f32, f32, f32, f32)>,
-    pub agent_transcript_rect: Option<(f32, f32, f32, f32)>,
     /// Logical surface size. Defaults to the fixed Classic buffer; the Top Bar layout resizes
     /// the layer surface to the output's full logical width (`set_surf_size`).
     surf_w: f32,
@@ -600,9 +577,8 @@ fn z_rank(st: St) -> u8 {
         | St::TimerCompact
         | St::TimerExpanded
         | St::Updates => 10,
-        St::AgentChat => 11,
-        St::Settings => 12,
-        St::BarVolume | St::BarBattery | St::BarNotifs => 13,
+        St::Settings => 11,
+        St::BarVolume | St::BarBattery | St::BarNotifs => 12,
     }
 }
 
@@ -709,14 +685,7 @@ impl Island {
             tray_tip_idx: 0,
             tray_menu_a: Tween::new(0.0, 0.18, out_quint),
             tray_menu_idx: None,
-            agent_appear: Tween::new(0.0, 0.3, out_quint),
-            agent_scroll: 0.0,
-            agent_max_scroll: 0.0,
-            agent_follow: true,
-            agent_bubble: None,
             timer_bubble: None,
-            agent_input_rect: None,
-            agent_transcript_rect: None,
             tray_bar: None,
             tray_bottom: 0.0,
             tray_popup_bottom: 0.0,
@@ -794,7 +763,6 @@ impl Island {
             St::Settings => l.settings_x,
             St::Notifications | St::NotificationPill | St::NotificationExpanded => l.notif_x,
             St::Updates => l.updates_x,
-            St::AgentChat => l.agent_x,
             St::TimerSetup | St::TimerExpanded | St::TimerCompact => l.timer_x,
             _ => center,
         }
@@ -944,9 +912,6 @@ impl Island {
             self.dash_scroll = 0.0;
             self.dash_scroll_a.jump(0.0);
         }
-        if s == St::AgentChat {
-            self.agent_follow = true;
-        }
         // Hand the currently visible content over to the outgoing side, then
         // start a fresh 400 ms cross-fade (QML's Behavior restarts from the
         // value it is currently showing). Reversing mid-flight resumes both
@@ -1070,7 +1035,6 @@ impl Island {
             && self.wall_hover.done()
             && self.tray_tip.done()
             && self.tray_menu_a.done()
-            && self.agent_appear.done()
             && self.tray_appear.iter().all(|(_, t)| t.done())
             && self.ctl_scale.iter().all(|t| t.done())
             && self.preset_t.done()
@@ -1352,7 +1316,6 @@ impl Island {
                 cx.latest.map(|n| exp_layout(cx, n).h).unwrap_or(50.0),
                 28.0,
             ),
-            St::AgentChat => (crate::agent_ui::CHAT_W, crate::agent_ui::CHAT_H, 28.0),
             St::BarVolume => (BAR_POP_W, BAR_VOLUME_H, crate::appearance::BAR_PANEL_RADIUS),
             St::BarBattery => (BAR_POP_W, BAR_BATTERY_H, crate::appearance::BAR_PANEL_RADIUS),
             St::BarNotifs => (
@@ -1581,9 +1544,6 @@ impl Island {
             self.r.set(r);
         }
 
-        // agent bubble: fade/grow in when enabled, out when hidden (300 ms OutQuint)
-        self.agent_appear
-            .set(if cx.cfg.agent_enabled { 1.0 } else { 0.0 });
         self.update_appear.set(
             if cx.cfg.update_bubble && cx.dash.update_count > 0 {
                 1.0
@@ -1897,7 +1857,6 @@ impl Island {
         self.wall_hover.step(dt);
         self.tray_tip.step(dt);
         self.tray_menu_a.step(dt);
-        self.agent_appear.step(dt);
         for (_, t) in self.tray_appear.iter_mut() {
             t.step(dt);
         }
@@ -2007,7 +1966,6 @@ impl Island {
             );
         }
 
-        self.agent_bubble = None;
         self.timer_bubble = None;
         self.update_bubble = None;
 
@@ -2047,8 +2005,8 @@ impl Island {
             (sy + sh) * gs,
         );
 
-        // Left-side update bubble: mirrors the agent action on the right. Drawn unclipped after
-        // the mask so it floats outside the island; the tray bar shifts left to make room.
+        // Left-side update bubble: drawn unclipped after the mask so it floats outside the
+        // island; the tray bar shifts left to make room.
         let u_appear = self.update_appear.value();
         if u_appear > 0.002 {
             let (bx, by) = (ax - 10.0 - 32.0, ay + ah / 2.0 - 16.0);
@@ -2056,19 +2014,11 @@ impl Island {
             self.update_bubble = Some((bx, by, 32.0, 32.0));
         }
 
-        // Keep the agent action outside the panel so it has its own space clear of the clock and
-        // stays in the same place in every island state and appearance.
         let notch_w = notch_panel;
         let in_notch = notch_w > 0.5;
-        let appear = self.agent_appear.value();
-        if appear > 0.002 {
-            let (bx, by) = (ax + aw + crate::agent_ui::BUBBLE_GAP, ay + ah / 2.0 - 16.0);
-            crate::agent_ui::draw_bubble(pm, cx, bx, by, appear, &mut hits);
-            self.agent_bubble = Some((bx, by, agent_ui::BUBBLE, agent_ui::BUBBLE));
-        }
 
         // Keep a timer inside a tall Notch panel; on a resting pill it floats outside like it does
-        // in Classic, with an extra gap when the agent action is present.
+        // in Classic.
         if cx.timer.has_session()
             && !matches!(
                 self.state,
@@ -2078,32 +2028,22 @@ impl Island {
             // Inside position (tall notch panel / resting notch) and floating position (Classic),
             // blended by the appearance look so the bubble slides in/out during the morph.
             let notch_pos = if ah <= crate::appearance::NOTCH_H + 1e-3 {
-                let shift = if self.agent_bubble.is_some() {
-                    agent_ui::BUBBLE + 8.0
-                } else {
-                    0.0
-                };
-                (ax + aw + agent_ui::BUBBLE_GAP + shift, ay + ah / 2.0 - 16.0)
+                (ax + aw + 10.0, ay + ah / 2.0 - appearance::BUBBLE / 2.0)
             } else {
                 crate::appearance::timer_pos(ax, ay, aw, ah)
             };
-            let classic_shift = if self.agent_bubble.is_some() {
-                40.0
-            } else {
-                0.0
-            };
-            let classic_pos = (ax + aw + 10.0 + classic_shift, ay + ah / 2.0 - 16.0);
+            let classic_pos = (ax + aw + 10.0, ay + ah / 2.0 - appearance::BUBBLE / 2.0);
             let (bx, by) = (
                 classic_pos.0 + (notch_pos.0 - classic_pos.0) * notch_w,
                 classic_pos.1 + (notch_pos.1 - classic_pos.1) * notch_w,
             );
             draw_timer_bubble(pm, cx, bx, by);
-            self.timer_bubble = Some((bx, by, agent_ui::BUBBLE, agent_ui::BUBBLE));
+            self.timer_bubble = Some((bx, by, appearance::BUBBLE, appearance::BUBBLE));
             let hit = Hit {
                 x: bx,
                 y: by,
-                w: agent_ui::BUBBLE,
-                h: agent_ui::BUBBLE,
+                w: appearance::BUBBLE,
+                h: appearance::BUBBLE,
                 act: Act::TimerExpand,
             };
             if in_notch {
@@ -2133,7 +2073,7 @@ impl Island {
             // Both presets hang the bar 10 px off the island's left edge. The resting notch is
             // the same height as Classic's pill, so the same gap centres a 32 px bubble in it.
             let hug = if self.update_bubble.is_some() {
-                10.0 + agent_ui::BUBBLE + 8.0
+                10.0 + appearance::BUBBLE + 8.0
             } else {
                 10.0
             };
@@ -2169,7 +2109,6 @@ impl Island {
         let exit = self.preset_exit.value();
         if reveal < 0.999 || exit > 0.001 {
             let bottom = (ay + ah)
-                .max(self.agent_bubble.map(|b| b.1 + b.3).unwrap_or(0.0))
                 .max(self.timer_bubble.map(|b| b.1 + b.3).unwrap_or(0.0))
                 .max(self.update_bubble.map(|b| b.1 + b.3).unwrap_or(0.0))
                 .max(self.tray_bottom)
@@ -2602,19 +2541,6 @@ impl Island {
             St::BarVolume => self.draw_bar_volume(pm, cx, x, y, w, h, a, hits),
             St::BarBattery => self.draw_bar_battery(pm, cx, x, y, w, h, a),
             St::BarNotifs => self.draw_bar_notifs(pm, cx, x, y, w, h, a, hits),
-            St::AgentChat => {
-                let p = crate::agent_ui::ChatParams {
-                    scroll: self.agent_scroll,
-                    follow: self.agent_follow,
-                    caret: cx.agent_caret,
-                    input: cx.agent_input,
-                };
-                let out = crate::agent_ui::draw_chat(pm, cx, x, y, w, h, a, &p, hits);
-                self.agent_max_scroll = out.max_scroll;
-                self.agent_scroll = out.pos;
-                self.agent_input_rect = Some(out.input_rect);
-                self.agent_transcript_rect = Some(out.transcript_rect);
-            }
         }
     }
 
@@ -8610,24 +8536,6 @@ fn cat_icon(pm: &mut Pixmap, kind: crate::config::CatIcon, cx: f32, cy: f32, s: 
             fill_circle(pm, cx - h * 0.4, cy, h * 0.2, c);
             fill_circle(pm, cx + h * 0.4, cy, h * 0.2, c);
         }
-        CatIcon::Agent => {
-            let r = h * 0.95;
-            let q = h * 0.32;
-            poly(
-                pm,
-                &[
-                    (cx, cy - r),
-                    (cx + q, cy - q),
-                    (cx + r, cy),
-                    (cx + q, cy + q),
-                    (cx, cy + r),
-                    (cx - q, cy + q),
-                    (cx - r, cy),
-                    (cx - q, cy - q),
-                ],
-                c,
-            );
-        }
         CatIcon::Folders => {
             fill_rrect(pm, cx - h, cy - h * 0.55, s, h * 1.2, h * 0.25, c);
             fill_rrect(pm, cx - h, cy - h * 0.85, h * 0.9, h * 0.45, h * 0.15, c);
@@ -8720,8 +8628,6 @@ mod tests {
         cal: crate::cal::CalModel,
         lyrics: crate::lyrics::Lyrics,
         tray: crate::tray::TrayModel,
-        input: crate::editor::Editor,
-        agent: crate::agent::AgentModel,
         vis: crate::vis::Vis,
         music: PlayerState,
         now: crate::timeinfo::Now,
@@ -8731,7 +8637,6 @@ mod tests {
         fn new(appearance: crate::appearance::Appearance) -> Self {
             let mut cfg = crate::config::get();
             cfg.appearance = appearance;
-            cfg.agent_enabled = true;
             Fx {
                 fonts: crate::gfx::Fonts::load().expect("fonts"),
                 theme: Theme::new(),
@@ -8744,8 +8649,6 @@ mod tests {
                 cal: crate::cal::CalModel::new(),
                 lyrics: crate::lyrics::Lyrics::new(),
                 tray: crate::tray::TrayModel::new(),
-                input: crate::editor::Editor::new(),
-                agent: crate::agent::AgentModel::new(),
                 vis: crate::vis::Vis::new(),
                 music: PlayerState {
                     bus: "org.mpris.MediaPlayer2.test".into(),
@@ -8801,9 +8704,6 @@ mod tests {
                 lyrics: &self.lyrics,
                 tray: &self.tray,
                 tray_hover: None,
-                agent: &self.agent,
-                agent_input: &self.input,
-                agent_caret: false,
                 hover: None,
             }
         }
@@ -8912,8 +8812,6 @@ mod tests {
         let cal = crate::cal::CalModel::new();
         let lyrics = crate::lyrics::Lyrics::new();
         let tray = crate::tray::TrayModel::new();
-        let input = crate::editor::Editor::new();
-        let agent = crate::agent::AgentModel::new();
         let now = crate::timeinfo::now();
         let ws_ids: Vec<i32> = Vec::new();
         let vis = crate::vis::Vis::new();
@@ -8966,9 +8864,6 @@ mod tests {
             lyrics: &lyrics,
             tray: &tray,
             tray_hover: None,
-            agent: &agent,
-            agent_input: &input,
-            agent_caret: false,
             hover: None,
         };
         let mut pm = Pixmap::new(SURF_W, SURF_H).unwrap();
@@ -9098,8 +8993,6 @@ mod tests {
             cal: crate::cal::CalModel,
             lyrics: crate::lyrics::Lyrics,
             tray: crate::tray::TrayModel,
-            input: crate::editor::Editor,
-            agent: crate::agent::AgentModel,
             vis: crate::vis::Vis,
             music: PlayerState,
             ws_ids: Vec<i32>,
@@ -9119,8 +9012,6 @@ mod tests {
                     cal: crate::cal::CalModel::new(),
                     lyrics: crate::lyrics::Lyrics::new(),
                     tray: crate::tray::TrayModel::new(),
-                    input: crate::editor::Editor::new(),
-                    agent: crate::agent::AgentModel::new(),
                     vis: crate::vis::Vis::new(),
                     music: PlayerState {
                         bus: "org.mpris.MediaPlayer2.test".into(),
@@ -9177,9 +9068,6 @@ mod tests {
                     lyrics: &self.lyrics,
                     tray: &self.tray,
                     tray_hover: None,
-                    agent: &self.agent,
-                    agent_input: &self.input,
-                    agent_caret: false,
                     hover: None,
                 }
             }
@@ -9333,81 +9221,14 @@ mod tests {
     }
 
     #[test]
-    fn the_agent_bubble_stays_clear_of_the_clock_and_follows_each_island() {
-        // Wide and narrow times, 24 h and 12 h: the agent action lives beyond the island edge so
-        // it does not crowd the clock and stays visible when another island is selected.
-        let _g = crate::gfx::lock_render();
-        for twelve in [false, true] {
-            crate::timeinfo::set_24h(!twelve);
-            for s in ["00:00", "11:11", "23:59", "9:41"] {
-                let mut f = Fx::new(crate::appearance::Appearance::Notch);
-                f.agent.status = crate::agent::Status::Idle;
-                let mut pm = Pixmap::new(SURF_W, SURF_H).unwrap();
-                let mut isl = Island::new();
-                isl.state = St::Idle;
-                isl.prev_state = St::Idle;
-                isl.retarget(&f.ctx());
-                let (w, h, r) = isl.target_cache.unwrap_or((140.0, 40.0, 20.0));
-                isl.w.jump(w);
-                isl.h.jump(h);
-                isl.r.jump(r);
-                isl.trans = MORPH;
-                isl.agent_appear.jump(1.0);
-                let hits = isl.render(&mut pm, &f.ctx());
-                let bubble = hits
-                    .iter()
-                    .find(|h| h.act == Act::AgentBubble)
-                    .expect("agent bubble hit");
-                let (ax, ay, aw, ah) = isl.rect();
-                let tw = ui::width(&f.fonts, &ui::CLOCK, s);
-                let left = ax + aw / 2.0 - tw / 2.0;
-                let right = ax + aw / 2.0 + tw / 2.0;
-                let gap = bubble.x - right;
-                assert!(
-                    gap >= crate::agent_ui::BUBBLE_GAP,
-                    "{s}: clock ends {right}, bubble starts {}, gap {gap}",
-                    bubble.x
-                );
-                assert!(
-                    bubble.x >= ax + aw + crate::agent_ui::BUBBLE_GAP,
-                    "{s}: bubble is not outside the panel"
-                );
-                assert_eq!(bubble.y, ay + ah / 2.0 - crate::agent_ui::BUBBLE / 2.0);
-                assert!(
-                    left >= ax + 10.0,
-                    "{s}: clock starts {left} inside the {ax} edge"
-                );
-
-                // The same floating control is rendered while another island owns the content.
-                for st in [St::MusicExpanded, St::Visualizer, St::Dashboard] {
-                    isl.state = st;
-                    isl.prev_state = st;
-                    isl.trans = MORPH;
-                    isl.retarget(&f.ctx());
-                    let (w, h, r) = isl.target_cache.unwrap();
-                    isl.w.jump(w);
-                    isl.h.jump(h);
-                    isl.r.jump(r);
-                    let hits = isl.render(&mut pm, &f.ctx());
-                    assert!(
-                        hits.iter().any(|h| h.act == Act::AgentBubble),
-                        "agent bubble missing in {st:?}"
-                    );
-                }
-            }
-        }
-        crate::timeinfo::set_24h(false);
-    }
-
-    #[test]
     fn the_timer_stays_inside_the_right_edge_of_tall_notch_panels() {
-        use crate::appearance::{timer_pos, EDGE_INSET};
+        use crate::appearance::{timer_pos, BUBBLE, EDGE_INSET};
         for (w, h) in [(356.0, 348.0), (426.0, 213.0), (396.0, 384.0)] {
             let (ax, ay) = (300.0, 0.0);
             let (tx, ty) = timer_pos(ax, ay, w, h);
-            assert!(tx >= ax && tx + crate::agent_ui::BUBBLE <= ax + w - EDGE_INSET + 1e-4);
-            assert!(ty >= ay && ty + crate::agent_ui::BUBBLE <= ay + h + 1e-4);
-            assert!((ty + crate::agent_ui::BUBBLE / 2.0 - h / 2.0).abs() < 1e-4);
+            assert!(tx >= ax && tx + BUBBLE <= ax + w - EDGE_INSET + 1e-4);
+            assert!(ty >= ay && ty + BUBBLE <= ay + h + 1e-4);
+            assert!((ty + BUBBLE / 2.0 - h / 2.0).abs() < 1e-4);
         }
     }
 
@@ -9675,8 +9496,7 @@ mod tests {
 
     /// The Curved Notch shoulders flare 26 px outside the panel rect. The widest calendar state
     /// (all three cards, 982 px) plus that flare has to stay inside the layer buffer; at 1000 px
-    /// the shoulders hit the surface edge and came out as a straight vertical cut. The floating
-    /// agent bubble past the right edge must fit too.
+    /// the shoulders hit the surface edge and came out as a straight vertical cut.
     #[test]
     fn curved_notch_shoulders_fit_the_layer_in_the_three_card_calendar() {
         let _g = crate::gfx::lock_render();
@@ -9721,10 +9541,6 @@ mod tests {
         assert!(alpha(ax + 2.0, below) > 128, "left panel side not painted");
         assert!(alpha(ax + aw + 2.0, below) < 50, "right side still flared below the shoulder");
         assert!(alpha(ax + aw - 2.0, below) > 128, "right panel side not painted");
-        // Agent bubble fits inside the buffer.
-        if let Some((bx, _, bw, _)) = isl.agent_bubble {
-            assert!(bx + bw < SURF_W as f32, "agent bubble clipped at {}", bx + bw);
-        }
         // Surface constants hold the widest non-calendar row plus the flare as well.
         let lyric_max = 1000.0_f32;
         assert!(lyric_max + 2.0 * crate::appearance::CURVED_NOTCH_FLARE_X < SURF_W as f32);
@@ -10069,7 +9885,6 @@ mod tests {
             Act::BarCalendar,
             Act::BarNotif,
             Act::BarSettings,
-            Act::AgentBubble,
         ] {
             assert!(
                 hits.iter().any(|h| h.act == want),
