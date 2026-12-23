@@ -54,7 +54,7 @@ pub struct Config {
     pub appearance: Appearance,
     /// use pywal's palette from ~/.cache/wal/colors.json; off = Tide fallback colours
     pub pywal: bool,
-    /// Top Bar geometry and module visibility (Appearance::Bar only)
+    /// Top Bar geometry and module visibility (Appearance::Bar / Floating Bar)
     pub bar_height: f32,
     pub bar_start: bool,
     pub bar_workspaces: bool,
@@ -1215,9 +1215,12 @@ mod tests {
         choice_cycle(&mut c, C_APPEARANCE);
         assert_eq!(c.appearance, Appearance::Bar);
         assert_eq!(choice_get(&c, C_APPEARANCE), "Top Bar");
+        choice_cycle(&mut c, C_APPEARANCE);
+        assert_eq!(c.appearance, Appearance::Floating);
+        assert_eq!(choice_get(&c, C_APPEARANCE), "Floating Bar");
         let json = serde_json::to_string(&c).unwrap();
         let back: Config = serde_json::from_str(&json).unwrap();
-        assert_eq!(back.appearance, Appearance::Bar);
+        assert_eq!(back.appearance, Appearance::Floating);
         choice_cycle(&mut c, C_APPEARANCE);
         assert_eq!(c.appearance, Appearance::Classic);
     }

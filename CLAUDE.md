@@ -94,10 +94,11 @@ edge (`transformOrigin: Item.Top`).
 
 `src/appearance.rs` owns presentation only; `island.rs` still lays every state out in *logical*,
 unscaled pixels with Classic's own numbers. The config key is `appearance` (`"classic"` default,
-`"notch"`, `"curved-notch"`, `"bar"`; the draft name `"capsule"` still loads and is written back as
-`"notch"`). IPC: `island-shell ipc appearance` prints the current slug, `nextAppearance` cycles,
-`setAppearance <slug|label>` sets one (also accepts `capsule`, `top bar`); both persist to the
-config and apply live through the same path as the Settings row.
+`"notch"`, `"curved-notch"`, `"bar"`, `"floating-bar"`; the draft name `"capsule"` still loads and
+is written back as `"notch"`). IPC: `island-shell ipc appearance` prints the current slug,
+`nextAppearance` cycles, `setAppearance <slug|label>` sets one (also accepts `capsule`,
+`top bar`, `floating`, `pill`); both persist to the config and apply live through the same path
+as the Settings row.
 
 ### Appearance switching motion
 
@@ -175,7 +176,8 @@ must be interruptible (cycling fast resumes from the current blend).
 
 ## Top Bar preset (stage 19)
 
-`Appearance::Bar` (config `"bar"`, label "Top Bar") is the Waybar-inspired layout. It is a
+`Appearance::Bar` (config `"bar"`, label "Top Bar") is the Waybar-inspired layout (the
+`Floating Bar` preset below shares this layout with a different strip silhouette). It is a
 different shell layout on top of the same content renderers, not just a container skin:
 
 - **Two layer surfaces (do not merge them back into one).** The bar surface (`self.layer`,
@@ -358,6 +360,29 @@ different shell layout on top of the same content renderers, not just a containe
   close. `reset_pool`/`reset_panel_pool` replace SCTK's doubling `SlotPool` with exactly two
   current-size slots on resize/scale change and `sys::malloc_trim()` runs on shrink. Do not
   return to a fixed-height full-width surface (~35 MB RSS) or share the bar surface with panels.
+
+## Floating Bar preset
+
+`Appearance::Floating` (config `"floating-bar"`, label "Floating Bar"; aliases `floating`, `pill`,
+`pill-bar`) is the same Top Bar layout, modules, popovers and dropdown panels as `Appearance::Bar`:
+`Appearance::is_bar()` is true for both, so the two layer surfaces, panel lifecycle, workspace
+settings, input handling and motion contract are shared. `is_floating()` selects only the bar
+strip's visual style in `bar_ui::draw_bar` and trims the bar input region to the body between the
+side margins in `main.rs`. Switching Bar <-> Floating keeps the same layer geometry and just
+redraws.
+
+- **Geometry** lives in `appearance.rs`: `floating_margin`, `floating_side_top/bottom`,
+  `floating_center_depth`, `floating_center_halves` and `floating_shape`. The silhouette is a
+  floating translucent capsule (`FLOATING_BG` at 0.86 alpha) with rounded side caps and a center
+  clock tab that is flush with the screen top and whose bottom edge sits ~13% of the bar height
+  above the side pills. Two curved seam strokes join the tab to the wings. Changing `bar_height`
+  scales all of it; `floating_shape` returns the fill path plus the seam paths.
+- **Outline**: a soft 3.2 px glow and a 1.4 px light-periwinkle rim (derived from the theme accent
+  mixed with white) are stroked around the silhouette and along the seams last, over the modules.
+- **Styling**: floating mode uses brighter white text/icons, a blue active workspace pill with
+  white label, a lavender brightness sun and a white updates arrow; the active module wash uses
+  the same floating accent. The original `Bar` preset keeps the opaque edge-to-edge near-black
+  strip with no outline and its original theme-coloured styling.
 
 ## Wallpaper thumbnails: memory (do not regress)
 

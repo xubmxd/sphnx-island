@@ -27,6 +27,10 @@ pub enum Appearance {
     /// Waybar-inspired persistent full-width top bar with workspace / media / clock / system
     /// modules; panels open as dropdown cards below the bar instead of morphing a centred pill.
     Bar,
+    /// Top Bar layout with a floating translucent capsule silhouette, rounded side caps, a thin
+    /// periwinkle outline and a raised center clock tab.
+    #[serde(rename = "floating-bar")]
+    Floating,
 }
 
 impl Default for Appearance {
@@ -36,11 +40,12 @@ impl Default for Appearance {
 }
 
 impl Appearance {
-    pub const ALL: [Appearance; 4] = [
+    pub const ALL: [Appearance; 5] = [
         Appearance::Classic,
         Appearance::Notch,
         Appearance::CurvedNotch,
         Appearance::Bar,
+        Appearance::Floating,
     ];
 
     pub fn label(self) -> &'static str {
@@ -49,6 +54,7 @@ impl Appearance {
             Appearance::Notch => "Notch",
             Appearance::CurvedNotch => "Curved Notch",
             Appearance::Bar => "Top Bar",
+            Appearance::Floating => "Floating Bar",
         }
     }
 
@@ -63,6 +69,7 @@ impl Appearance {
             Appearance::Notch => "notch",
             Appearance::CurvedNotch => "curved-notch",
             Appearance::Bar => "bar",
+            Appearance::Floating => "floating-bar",
         }
     }
 
@@ -80,6 +87,9 @@ impl Appearance {
             "notch" | "capsule" => Some(Appearance::Notch),
             "curved-notch" | "curvednotch" | "curved" => Some(Appearance::CurvedNotch),
             "bar" | "topbar" | "top-bar" => Some(Appearance::Bar),
+            "floating-bar" | "floatingbar" | "floating" | "pill" | "pill-bar" => {
+                Some(Appearance::Floating)
+            }
             _ => None,
         }
     }
@@ -98,9 +108,14 @@ impl Appearance {
         matches!(self, Appearance::Notch | Appearance::CurvedNotch)
     }
 
-    /// The Waybar-inspired persistent full-width top bar layout.
+    /// The Waybar-inspired persistent top bar layout (both the flat Bar preset and Floating).
     pub fn is_bar(self) -> bool {
-        matches!(self, Appearance::Bar)
+        matches!(self, Appearance::Bar | Appearance::Floating)
+    }
+
+    /// The floating capsule Top Bar visual style.
+    pub fn is_floating(self) -> bool {
+        matches!(self, Appearance::Floating)
     }
 
     /// Space the layer reserves at the top of the screen (logical px): the resting notch / pill
@@ -174,6 +189,146 @@ pub const NOTCH_BG: [u8; 3] = [6, 6, 8];
 /// Slightly raised neutral card colour used for content cards inside the notch.
 pub const NOTCH_CARD_BG: [u8; 3] = [18, 18, 22];
 
+/// Horizontal inset of the Floating Bar's rounded ends.
+pub fn floating_margin(bar_h: f32) -> f32 {
+    (bar_h * 0.62).clamp(18.0, 32.0)
+}
+
+/// Top edge inset of the Floating Bar side pills (the center clock tab is flush with the screen
+/// top).
+pub fn floating_side_top(bar_h: f32) -> f32 {
+    (bar_h * 0.045).clamp(1.5, 2.5)
+}
+
+/// Bottom edge of the Floating Bar side pills, leaving room inside the surface for the outline.
+pub fn floating_side_bottom(bar_h: f32) -> f32 {
+    (bar_h - 1.5).max(1.0)
+}
+
+/// How much higher the Floating Bar center clock tab's bottom edge sits than the side pills.
+pub fn floating_center_depth(bar_h: f32) -> f32 {
+    (bar_h * 0.13).clamp(3.0, 7.0)
+}
+
+/// Half-widths `(top, bottom)` of the Floating Bar center clock tab. It is wider at the top (its
+/// curved seams sweep out over the wings) and narrower at the bottom.
+pub fn floating_center_halves(bar_h: f32, clock_w: f32) -> (f32, f32) {
+    let pad = (bar_h * 1.7).max(40.0);
+    let seam = (bar_h * 1.35).max(30.0);
+    let bottom = clock_w * 0.5 + pad;
+    (bottom + seam, bottom)
+}
+
+/// Geometry of the Floating Bar silhouette: fill path plus the two curved seam lines that separate
+/// the center clock tab from the side pills.
+pub struct FloatingBarShape {
+    pub fill: Path,
+    pub seams: Option<Path>,
+}
+
+/// Floating Bar silhouette: a wide pill with rounded side caps and a raised center clock tab whose
+/// bottom edge sits higher than the wings. The side pills start a couple of pixels below the screen
+/// edge while the center tab is flush with it, like a notch.
+pub fn floating_shape(surf_w: f32, bar_h: f32, clock_w: f32) -> Option<FloatingBarShape> {
+    let margin = floating_margin(bar_h);
+    let left = margin;
+    let right = surf_w - margin;
+    if right - left < 80.0 || bar_h < 10.0 {
+        return None;
+    }
+    let top = floating_side_top(bar_h);
+    let bottom = floating_side_bottom(bar_h).min(bar_h - 0.5).max(top + 2.0);
+    let cap_r = (bottom - top) * 0.5;
+    let mid = (top + bottom) * 0.5;
+    let cb = (bottom - floating_center_depth(bar_h)).max(top + cap_r * 0.5);
+    let (mut top_half, mut bottom_half) = floating_center_halves(bar_h, clock_w);
+    let max_half = ((right - left) * 0.5 - cap_r - 14.0).max(10.0);
+    top_half = top_half.min(max_half);
+    bottom_half = bottom_half.min((top_half - 6.0).max(4.0));
+    let center = surf_w * 0.5;
+    let (tl, tr) = (center - top_half, center + top_half);
+    let (bl, br) = (center - bottom_half, center + bottom_half);
+    let step = (bar_h * 0.14).clamp(4.0, 7.0).min(top_half * 0.5);
+    let bc = (bar_h * 0.34).clamp(8.0, 14.0);
+    let k = 0.552_284_75;
+
+    let mut pb = PathBuilder::new();
+    pb.move_to(left + cap_r, top);
+    pb.line_to(tl, top);
+    pb.cubic_to(tl + step * 0.5, top, tl + step * 0.72, 0.0, tl + step, 0.0);
+    pb.line_to(tr - step, 0.0);
+    pb.cubic_to(tr - step * 0.72, 0.0, tr - step * 0.5, top, tr, top);
+    pb.line_to(right - cap_r, top);
+    // right rounded cap
+    pb.cubic_to(
+        right - cap_r + k * cap_r,
+        top,
+        right,
+        mid - k * cap_r,
+        right,
+        mid,
+    );
+    pb.cubic_to(
+        right,
+        mid + k * cap_r,
+        right - cap_r + k * cap_r,
+        bottom,
+        right - cap_r,
+        bottom,
+    );
+    // right wing bottom -> center tab bottom
+    pb.line_to(br + bc, bottom);
+    pb.cubic_to(br + bc * 0.62, bottom, br + bc * 0.38, cb, br, cb);
+    pb.line_to(bl, cb);
+    pb.cubic_to(bl - bc * 0.38, cb, bl - bc * 0.62, bottom, bl - bc, bottom);
+    pb.line_to(left + cap_r, bottom);
+    // left rounded cap
+    pb.cubic_to(
+        left + cap_r - k * cap_r,
+        bottom,
+        left,
+        mid + k * cap_r,
+        left,
+        mid,
+    );
+    pb.cubic_to(
+        left,
+        mid - k * cap_r,
+        left + cap_r - k * cap_r,
+        top,
+        left + cap_r,
+        top,
+    );
+    pb.close();
+    let fill = pb.finish()?;
+
+    let run = (top_half - bottom_half).max(0.0);
+    let v = (cb - top).max(0.0);
+    let mut sb = PathBuilder::new();
+    sb.move_to(tl, top);
+    sb.cubic_to(
+        tl + run * 0.55,
+        top + v * 0.16,
+        bl - run * 0.55,
+        cb - v * 0.16,
+        bl,
+        cb,
+    );
+    sb.move_to(tr, top);
+    sb.cubic_to(
+        tr - run * 0.55,
+        top + v * 0.16,
+        br + run * 0.55,
+        cb - v * 0.16,
+        br,
+        cb,
+    );
+    Some(FloatingBarShape {
+        fill,
+        seams: sb.finish(),
+    })
+}
+
 /// Inset of a timer bubble placed inside a tall Notch panel.
 pub const EDGE_INSET: f32 = 6.0;
 /// Diameter of the floating timer / update bubbles.
@@ -182,7 +337,7 @@ pub const BUBBLE: f32 = 32.0;
 /// Logical -> screen projection about the top centre of the surface. Classic is the identity.
 pub fn scale(preset: Appearance) -> f32 {
     match preset {
-        Appearance::Classic | Appearance::Bar => 1.0,
+        Appearance::Classic | Appearance::Bar | Appearance::Floating => 1.0,
         Appearance::Notch | Appearance::CurvedNotch => NOTCH_SCALE,
     }
 }
@@ -223,7 +378,7 @@ pub fn to_logical_point(preset: Appearance, x: f64, y: f64, surf_w: f32) -> (f64
 /// width against the final one, e.g. the lyrics line elision).
 pub fn content_width(preset: Appearance, panel_w: f32) -> f32 {
     match preset {
-        Appearance::Classic | Appearance::Bar => panel_w,
+        Appearance::Classic | Appearance::Bar | Appearance::Floating => panel_w,
         Appearance::Notch | Appearance::CurvedNotch => (panel_w - 2.0 * PAD_X).max(0.0),
     }
 }
@@ -292,7 +447,7 @@ pub fn shoulder(w: f32, h: f32) -> (f32, f32) {
 pub fn flare(preset: Appearance, w: f32, h: f32) -> f32 {
     match preset {
         Appearance::CurvedNotch => shoulder(w, h).0,
-        Appearance::Classic | Appearance::Notch | Appearance::Bar => 0.0,
+        Appearance::Classic | Appearance::Notch | Appearance::Bar | Appearance::Floating => 0.0,
     }
 }
 
@@ -317,7 +472,7 @@ pub fn metrics(preset: Appearance, w: f32, h: f32, r: f32, own_surface: bool) ->
         Appearance::Classic => (w, h, r),
         // Dropdown panels keep Classic's content size so every state renders unchanged; only the
         // container radius is tightened to the bar card look.
-        Appearance::Bar => (w, h, r.min(BAR_PANEL_RADIUS)),
+        Appearance::Bar | Appearance::Floating => (w, h, r.min(BAR_PANEL_RADIUS)),
         Appearance::Notch if own_surface => {
             let pw = w + 2.0 * PAD_X;
             let ph = h + 2.0 * PAD_Y;
@@ -349,7 +504,7 @@ pub fn content_rect(
     expanded: bool,
 ) -> (f32, f32, f32, f32) {
     match preset {
-        Appearance::Classic | Appearance::Bar => (ax, ay, aw, ah),
+        Appearance::Classic | Appearance::Bar | Appearance::Floating => (ax, ay, aw, ah),
         Appearance::Notch | Appearance::CurvedNotch if expanded => (
             ax + PAD_X,
             ay + PAD_Y,
@@ -371,7 +526,9 @@ pub fn surface_bg(_preset: Appearance, _base: [u8; 3]) -> [u8; 3] {
 pub fn card_bg(preset: Appearance, base: [u8; 3]) -> [u8; 3] {
     match preset {
         Appearance::Classic => base,
-        Appearance::Notch | Appearance::CurvedNotch | Appearance::Bar => NOTCH_CARD_BG,
+        Appearance::Notch | Appearance::CurvedNotch | Appearance::Bar | Appearance::Floating => {
+            NOTCH_CARD_BG
+        }
     }
 }
 
@@ -391,7 +548,7 @@ pub fn style(preset: Appearance, _base: [u8; 3]) -> SurfaceStyle {
             border_width: 0.0,
         },
         // Dropdown panel: near-black card with a hairline outline.
-        Appearance::Bar => SurfaceStyle {
+        Appearance::Bar | Appearance::Floating => SurfaceStyle {
             bg: NOTCH_BG,
             bg_alpha: 1.0,
             border_alpha: 0.12,
@@ -658,7 +815,7 @@ pub fn look_weights(preset: Appearance) -> (f32, f32) {
         Appearance::Classic => (1.0, 0.0),
         Appearance::Notch => (0.0, 0.0),
         Appearance::CurvedNotch => (0.0, 1.0),
-        Appearance::Bar => (1.0, 0.0),
+        Appearance::Bar | Appearance::Floating => (1.0, 0.0),
     }
 }
 
@@ -785,7 +942,7 @@ pub fn clip_path(preset: Appearance, x: f32, y: f32, w: f32, h: f32, r: f32) -> 
         Appearance::Classic => rrect_path(x, y, w, h, r),
         Appearance::Notch => notch_path(x, y, w, h, r),
         Appearance::CurvedNotch => curved_notch_path(x, y, w, h, r),
-        Appearance::Bar => rrect_path(x, y, w, h, r),
+        Appearance::Bar | Appearance::Floating => rrect_path(x, y, w, h, r),
     }
 }
 
@@ -1103,8 +1260,20 @@ mod tests {
         assert_eq!(Appearance::Classic.next(), Appearance::Notch);
         assert_eq!(Appearance::Notch.next(), Appearance::CurvedNotch);
         assert_eq!(Appearance::CurvedNotch.next(), Appearance::Bar);
-        assert_eq!(Appearance::Bar.next(), Appearance::Classic);
+        assert_eq!(Appearance::Bar.next(), Appearance::Floating);
+        assert_eq!(Appearance::Floating.next(), Appearance::Classic);
         assert_eq!(Appearance::Bar.label(), "Top Bar");
+        assert_eq!(Appearance::Floating.label(), "Floating Bar");
+        assert_eq!(Appearance::Floating.slug(), "floating-bar");
+        assert_eq!(
+            serde_json::to_string(&Appearance::Floating).unwrap(),
+            "\"floating-bar\""
+        );
+        assert!(Appearance::Floating.is_bar());
+        assert!(Appearance::Floating.is_floating());
+        assert!(!Appearance::Bar.is_floating());
+        assert_eq!(Appearance::Floating.exclusive_zone(), 36);
+        assert_eq!(Appearance::Floating.top_offset(), 0.0);
         assert_eq!(
             serde_json::to_string(&Appearance::Bar).unwrap(),
             "\"bar\""
@@ -1192,6 +1361,8 @@ mod tests {
         assert_eq!(look_weights(Appearance::Classic), (1.0, 0.0));
         assert_eq!(look_weights(Appearance::Notch), (0.0, 0.0));
         assert_eq!(look_weights(Appearance::CurvedNotch), (0.0, 1.0));
+        assert_eq!(look_weights(Appearance::Bar), (1.0, 0.0));
+        assert_eq!(look_weights(Appearance::Floating), (1.0, 0.0));
     }
 
     #[test]
@@ -1205,6 +1376,10 @@ mod tests {
             Some(Appearance::CurvedNotch)
         );
         assert_eq!(Appearance::from_name("top bar"), Some(Appearance::Bar));
+        assert_eq!(
+            Appearance::from_name("floating bar"),
+            Some(Appearance::Floating)
+        );
         assert_eq!(Appearance::from_name("capsule"), Some(Appearance::Notch));
         assert_eq!(Appearance::from_name("nope"), None);
     }

@@ -5,7 +5,7 @@ Pure Wayland client: smithay-client-toolkit + tiny-skia + ab_glyph.
 Build: `cargo build --release`  -> `target/release/island-shell`
 Run:   `./island-shell`
 IPC:   `island-shell ipc toggleOmniCalendar` (nextIsland, previousIsland, openOmniCalendar, closeOmniCalendar, close, omniDebug)
-       Appearance: `island-shell ipc nextAppearance`, `setAppearance <classic|notch|curved-notch|bar>`,
+       Appearance: `island-shell ipc nextAppearance`, `setAppearance <classic|notch|curved-notch|bar|floating-bar>`,
        `appearance` (prints the current preset slug)
 
 Hyprland:

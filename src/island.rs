@@ -9898,6 +9898,49 @@ mod tests {
     }
 
     #[test]
+    fn floating_bar_draws_rounded_sides_clock_tab_and_outline() {
+        let _g = crate::gfx::lock_render();
+        crate::gfx::set_gscale(1.0);
+        let fx = Fx::new(crate::appearance::Appearance::Floating);
+        let w = 1400.0f32;
+        let mut isl = Island::new();
+        isl.set_surf_size(w, crate::appearance::BAR_H);
+        isl.set_state(St::Idle, &fx.now);
+        let (hits, bar_pm, panel_pm) = bar_frames(&mut isl, &fx, w, 300.0, 40);
+        assert_eq!(bar_pm.height(), crate::appearance::BAR_H as u32);
+        // Transparent rounded side margins; dark translucent fill inside the capsule.
+        for x in [1u32, (w as u32) - 2] {
+            assert_eq!(px(&bar_pm, x, 10)[3], 0, "side margin should be transparent at x={x}");
+        }
+        for x in [60u32, 400, 700, 1100, 1340] {
+            let p = px(&bar_pm, x, 6);
+            assert!(p[3] >= 210, "floating background missing at x={x}: {p:?}");
+            assert!(p[0] < 40 && p[1] < 40 && p[2] < 60, "floating fill should be dark at x={x}: {p:?}");
+        }
+        // Raised center clock tab: its bottom edge is higher than the side pills.
+        assert_eq!(px(&bar_pm, 700, 33)[3], 0, "center tab lifts the bottom edge");
+        assert!(px(&bar_pm, 200, 33)[3] > 0, "side pill extends lower than the center tab");
+        // Light outline on the lower edge of the side pill.
+        let edge = px(&bar_pm, 200, 34);
+        assert!(edge[3] > 80 && edge[2] > edge[0], "outline missing: {edge:?}");
+        // Resting states stay in the bar modules; panel surface is empty.
+        assert_eq!(px(&panel_pm, 700, 6)[3], 0);
+        assert_eq!(px(&panel_pm, 700, 100)[3], 0);
+        for want in [
+            Act::BarWorkspace(1),
+            Act::BarMedia,
+            Act::BarCalendar,
+            Act::BarNotif,
+            Act::BarSettings,
+        ] {
+            assert!(
+                hits.iter().any(|h| h.act == want),
+                "missing floating bar hit {want:?}"
+            );
+        }
+    }
+
+    #[test]
     fn top_bar_panels_open_centered_below_the_bar_and_close_cleanly() {
         let _g = crate::gfx::lock_render();
         crate::gfx::set_gscale(1.0);
