@@ -440,6 +440,8 @@ pub struct Island {
     preset_from: (f32, f32),
     preset_to: (f32, f32),
     preset_t: Tween,
+    /// Top Bar style morph: 0 = flat Top Bar strip, 1 = Floating Bar capsule.
+    floating_t: Tween,
     /// Entering/leaving the Top Bar reveal (bar strip slides down / island unfolds from the top).
     preset_in: Tween,
     /// Outgoing appearance retracting into the top edge before a Top Bar geometry swap.
@@ -708,6 +710,7 @@ impl Island {
             preset_from: appearance::look_weights(appearance::Appearance::Classic),
             preset_to: appearance::look_weights(appearance::Appearance::Classic),
             preset_t: Tween::new(1.0, PRESET_MORPH, out_quint),
+            floating_t: Tween::new(0.0, PRESET_MORPH, out_quint),
             preset_in: Tween::new(1.0, PRESET_REVEAL, out_cubic),
             preset_exit: Tween::new(0.0, PRESET_EXIT, out_quad),
             mask: Mask::new(SURF_W, SURF_H).expect("mask"),
@@ -787,6 +790,7 @@ impl Island {
     /// involving the Top Bar snap the look and use `start_preset_reveal` on the new surface.
     pub fn set_appearance_look(&mut self, preset: appearance::Appearance, animate: bool) {
         let to = appearance::look_weights(preset);
+        let floating_to = if preset.is_floating() { 1.0 } else { 0.0 };
         if animate {
             let from = self.preset_look();
             if (from.0 - to.0).abs() > 1e-4 || (from.1 - to.1).abs() > 1e-4 {
@@ -796,11 +800,20 @@ impl Island {
                 self.preset_t.ease = out_quint;
                 self.preset_t.restart(0.0, 1.0);
             }
+            self.floating_t.dur = PRESET_MORPH;
+            self.floating_t.ease = out_quint;
+            self.floating_t.set(floating_to);
         } else {
             self.preset_from = to;
             self.preset_to = to;
             self.preset_t.jump(1.0);
+            self.floating_t.jump(floating_to);
         }
+    }
+
+    /// Current Top Bar style blend: 0 = flat Bar strip, 1 = Floating Bar capsule.
+    pub fn bar_floating(&self) -> f32 {
+        self.floating_t.value().clamp(0.0, 1.0)
     }
 
     /// Begin the enter/leave Top Bar reveal on the incoming surface.
@@ -1038,6 +1051,7 @@ impl Island {
             && self.tray_appear.iter().all(|(_, t)| t.done())
             && self.ctl_scale.iter().all(|t| t.done())
             && self.preset_t.done()
+            && self.floating_t.done()
             && self.preset_in.done()
             && self.preset_exit.done()
             && !self.remeasure)
@@ -1050,6 +1064,7 @@ impl Island {
             && self.h.done()
             && self.r.done()
             && self.preset_t.done()
+            && self.floating_t.done()
             && self.preset_in.done()
             && (!self.bar_mode || self.bar_anchor_x.done()))
     }
@@ -1373,6 +1388,16 @@ impl Island {
             {
                 self.preset_from = target;
                 self.preset_to = target;
+            }
+        }
+        if self.floating_t.done() {
+            let target = if cx.cfg.appearance.is_floating() {
+                1.0
+            } else {
+                0.0
+            };
+            if (self.floating_t.to - target).abs() > 1e-4 {
+                self.floating_t.jump(target);
             }
         }
         if self.bar_mode {
@@ -1840,6 +1865,7 @@ impl Island {
         self.bar_ws_switch.step(dt);
         self.bar_anchor_x.step(dt);
         self.preset_t.step(dt);
+        self.floating_t.step(dt);
         self.preset_in.step(dt);
         self.preset_exit.step(dt);
         self.notif_scroll_a.step(dt);
@@ -2158,6 +2184,7 @@ impl Island {
             self.surf_w,
             bar_state,
             self.bar_controls_brightness,
+            self.bar_floating(),
             lyrics_anim,
             ws_anim,
             &mut hits,
@@ -10974,6 +11001,49 @@ mod tests {
         let _ = w;
         let _ = h;
         let _ = r;
+    }
+
+    #[test]
+    fn bar_to_floating_morphs_the_strip_and_can_be_interrupted() {
+        let _g = crate::gfx::lock_render();
+        crate::gfx::set_gscale(1.0);
+        let mut fx = Fx::new(crate::appearance::Appearance::Bar);
+        let w = 1400.0f32;
+        let mut isl = Island::new();
+        isl.set_surf_size(w, crate::appearance::BAR_H);
+        isl.set_state(St::Idle, &fx.now);
+        let _ = bar_frames(&mut isl, &fx, w, 300.0, 40);
+        assert_eq!(isl.bar_floating(), 0.0);
+
+        // Switching Bar -> Floating starts the 400 ms OutQuint style morph instead of snapping.
+        fx.cfg.appearance = crate::appearance::Appearance::Floating;
+        isl.set_appearance_look(crate::appearance::Appearance::Floating, true);
+        let cx = fx.ctx();
+        isl.retarget(&cx);
+        isl.step(1.0 / 60.0);
+        let mid = isl.bar_floating();
+        assert!(mid > 0.0 && mid < 1.0, "morph should be in flight: {mid}");
+        assert!(isl.animating() && isl.morphing());
+        let mut pm = Pixmap::new(w as u32, crate::appearance::BAR_H as u32).unwrap();
+        pm.data_mut().fill(0);
+        let _ = isl.render_bar_strip(&mut pm, &cx);
+
+        // Reversing mid-flight resumes from the current blend (no pop) and runs back to 0.
+        fx.cfg.appearance = crate::appearance::Appearance::Bar;
+        isl.set_appearance_look(crate::appearance::Appearance::Bar, true);
+        assert!((isl.bar_floating() - mid).abs() < 1e-4);
+        let cx = fx.ctx();
+        isl.retarget(&cx);
+        isl.step(1.0 / 60.0);
+        let back = isl.bar_floating();
+        assert!(back < mid && back > 0.0, "reverse should move back: {back}");
+        for _ in 0..30 {
+            isl.retarget(&cx);
+            isl.step(1.0 / 60.0);
+        }
+        assert_eq!(isl.bar_floating(), 0.0);
+        assert!(isl.floating_t.done());
+        assert!(!isl.animating());
     }
 
     #[test]

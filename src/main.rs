@@ -3758,21 +3758,17 @@ impl App {
         }
 
         // Input regions: the bar strip captures clicks on the bar (the Floating Bar trims the
-        // transparent side margins); the panel surface only captures its visible panel card and
-        // tray menu.
+        // transparent side margins, following the Bar <-> Floating morph); the panel surface
+        // only captures its visible panel card and tray menu.
         if let Ok(region) = Region::new(&self.compositor) {
             let bar_h = self.cfg.bar_height;
-            if self.cfg.appearance.is_floating() {
-                let margin = appearance::floating_margin(bar_h).floor();
-                region.add(
-                    margin as i32,
-                    0,
-                    (self.surf_w - 2.0 * margin).ceil() as i32,
-                    bar_h.ceil() as i32,
-                );
-            } else {
-                region.add(0, 0, self.surf_w.ceil() as i32, bar_h.ceil() as i32);
-            }
+            let margin = (appearance::floating_margin(bar_h) * self.island.bar_floating()).floor();
+            region.add(
+                margin as i32,
+                0,
+                (self.surf_w - 2.0 * margin).ceil() as i32,
+                bar_h.ceil() as i32,
+            );
             self.layer
                 .wl_surface()
                 .set_input_region(Some(region.wl_region()));

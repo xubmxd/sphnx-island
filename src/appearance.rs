@@ -229,27 +229,39 @@ pub struct FloatingBarShape {
 /// Floating Bar silhouette: a wide pill with rounded side caps and a raised center clock tab whose
 /// bottom edge sits higher than the wings. The side pills start a couple of pixels below the screen
 /// edge while the center tab is flush with it, like a notch.
-pub fn floating_shape(surf_w: f32, bar_h: f32, clock_w: f32) -> Option<FloatingBarShape> {
-    let margin = floating_margin(bar_h);
+/// Interpolated Floating Bar silhouette for the Bar <-> Floating transition: `mix = 0` is the
+/// flat full-width Top Bar rect, `mix = 1` the settled floating capsule with the center clock
+/// tab. Side margins, rounded caps, clock-tab depth and the curved seams grow smoothly with `mix`.
+pub fn floating_shape_blend(
+    surf_w: f32,
+    bar_h: f32,
+    clock_w: f32,
+    mix: f32,
+) -> Option<FloatingBarShape> {
+    let mix = mix.clamp(0.0, 1.0);
+    let margin = floating_margin(bar_h) * mix;
     let left = margin;
     let right = surf_w - margin;
     if right - left < 80.0 || bar_h < 10.0 {
         return None;
     }
-    let top = floating_side_top(bar_h);
-    let bottom = floating_side_bottom(bar_h).min(bar_h - 0.5).max(top + 2.0);
-    let cap_r = (bottom - top) * 0.5;
-    let mid = (top + bottom) * 0.5;
-    let cb = (bottom - floating_center_depth(bar_h)).max(top + cap_r * 0.5);
+    let target_top = floating_side_top(bar_h);
+    let target_bottom = floating_side_bottom(bar_h).min(bar_h - 0.5).max(target_top + 2.0);
+    let top = target_top * mix;
+    let bottom = bar_h + (target_bottom - bar_h) * mix;
+    let target_r = (target_bottom - target_top) * 0.5;
+    let cap_r = target_r * mix;
+    let cb = bottom - floating_center_depth(bar_h) * mix;
     let (mut top_half, mut bottom_half) = floating_center_halves(bar_h, clock_w);
-    let max_half = ((right - left) * 0.5 - cap_r - 14.0).max(10.0);
+    let target_margin = floating_margin(bar_h);
+    let max_half = ((surf_w - 2.0 * target_margin) * 0.5 - target_r - 14.0).max(10.0);
     top_half = top_half.min(max_half);
     bottom_half = bottom_half.min((top_half - 6.0).max(4.0));
     let center = surf_w * 0.5;
     let (tl, tr) = (center - top_half, center + top_half);
     let (bl, br) = (center - bottom_half, center + bottom_half);
-    let step = (bar_h * 0.14).clamp(4.0, 7.0).min(top_half * 0.5);
-    let bc = (bar_h * 0.34).clamp(8.0, 14.0);
+    let step = (bar_h * 0.14).clamp(4.0, 7.0).min(top_half * 0.5) * mix;
+    let bc = (bar_h * 0.34).clamp(8.0, 14.0) * mix;
     let k = 0.552_284_75;
 
     let mut pb = PathBuilder::new();
@@ -259,18 +271,19 @@ pub fn floating_shape(surf_w: f32, bar_h: f32, clock_w: f32) -> Option<FloatingB
     pb.line_to(tr - step, 0.0);
     pb.cubic_to(tr - step * 0.72, 0.0, tr - step * 0.5, top, tr, top);
     pb.line_to(right - cap_r, top);
-    // right rounded cap
+    // right cap: top-right corner, straight side, bottom-right corner
     pb.cubic_to(
         right - cap_r + k * cap_r,
         top,
         right,
-        mid - k * cap_r,
+        top + cap_r - k * cap_r,
         right,
-        mid,
+        top + cap_r,
     );
+    pb.line_to(right, bottom - cap_r);
     pb.cubic_to(
         right,
-        mid + k * cap_r,
+        bottom - cap_r + k * cap_r,
         right - cap_r + k * cap_r,
         bottom,
         right - cap_r,
@@ -282,18 +295,19 @@ pub fn floating_shape(surf_w: f32, bar_h: f32, clock_w: f32) -> Option<FloatingB
     pb.line_to(bl, cb);
     pb.cubic_to(bl - bc * 0.38, cb, bl - bc * 0.62, bottom, bl - bc, bottom);
     pb.line_to(left + cap_r, bottom);
-    // left rounded cap
+    // left cap: bottom-left corner, straight side, top-left corner
     pb.cubic_to(
         left + cap_r - k * cap_r,
         bottom,
         left,
-        mid + k * cap_r,
+        bottom - cap_r + k * cap_r,
         left,
-        mid,
+        bottom - cap_r,
     );
+    pb.line_to(left, top + cap_r);
     pb.cubic_to(
         left,
-        mid - k * cap_r,
+        top + cap_r - k * cap_r,
         left + cap_r - k * cap_r,
         top,
         left + cap_r,
@@ -328,7 +342,6 @@ pub fn floating_shape(surf_w: f32, bar_h: f32, clock_w: f32) -> Option<FloatingB
         seams: sb.finish(),
     })
 }
-
 /// Inset of a timer bubble placed inside a tall Notch panel.
 pub const EDGE_INSET: f32 = 6.0;
 /// Diameter of the floating timer / update bubbles.

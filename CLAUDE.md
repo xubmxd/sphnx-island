@@ -135,8 +135,18 @@ must be interruptible (cycling fast resumes from the current blend).
   old buffer stretched into the new layer geometry (a flash most visible coming from the notch
   presets, which attach at y=0); the geometry swap also clears `last_frame` so the incoming
   reveal starts at t=0 instead of skipping the reconfiguration gap.
-- `retarget()` auto-snaps the look to `cx.cfg.appearance` whenever `preset_t` is done, which keeps
-  direct `Island` users/tests in sync; the App starts the morph before the next retarget.
+- **Bar <-> Floating Bar** share one layer geometry, so the strip morphs in place over the same
+  400 ms `OutQuint` (`Island::floating_t`, exposed as `bar_floating()` 0..1).
+  `appearance::floating_shape_blend` interpolates the silhouette from the flat full-width strip
+  to the floating capsule (side margins, rounded caps, clock tab depth and curved seams);
+  `draw_bar` blends the fill colour/alpha, edge padding, text/accent colours, clock hit span and
+  outline alpha from the same value, and the bar input region follows it in `main.rs`. The tween
+  is retargeted with `Tween::set`, so cycling Bar/Floating mid-flight resumes from the current
+  blend; it is stepped in `step()`, checked in `animating()`/`morphing()`, and auto-snapped in
+  `retarget()` when settled.
+- `retarget()` auto-snaps the look to `cx.cfg.appearance` whenever `preset_t` and `floating_t`
+  are done, which keeps direct `Island` users/tests in sync; the App starts the morph before the
+  next retarget.
 - IPC `nextAppearance` / `setAppearance` and the Settings appearance row all go through
   `apply_config`, so they get the same animation.
 
@@ -366,19 +376,21 @@ different shell layout on top of the same content renderers, not just a containe
 `Appearance::Floating` (config `"floating-bar"`, label "Floating Bar"; aliases `floating`, `pill`,
 `pill-bar`) is the same Top Bar layout, modules, popovers and dropdown panels as `Appearance::Bar`:
 `Appearance::is_bar()` is true for both, so the two layer surfaces, panel lifecycle, workspace
-settings, input handling and motion contract are shared. `is_floating()` selects only the bar
-strip's visual style in `bar_ui::draw_bar` and trims the bar input region to the body between the
-side margins in `main.rs`. Switching Bar <-> Floating keeps the same layer geometry and just
-redraws.
+settings, input handling and motion contract are shared. `is_floating()` selects the bar strip's
+visual style in `bar_ui::draw_bar` and trims the bar input region to the body between the side
+margins in `main.rs`. Switching Bar <-> Floating keeps the same layer geometry and morphs the
+strip style in place via `floating_t` / `floating_shape_blend` (see Appearance switching motion).
 
 - **Geometry** lives in `appearance.rs`: `floating_margin`, `floating_side_top/bottom`,
-  `floating_center_depth`, `floating_center_halves` and `floating_shape`. The silhouette is a
-  floating translucent capsule (`FLOATING_BG` at 0.86 alpha) with rounded side caps and a center
+  `floating_center_depth`, `floating_center_halves` and `floating_shape_blend`. The silhouette is
+  a floating translucent capsule (`FLOATING_BG` at 0.86 alpha) with rounded side caps and a center
   clock tab that is flush with the screen top and whose bottom edge sits ~13% of the bar height
   above the side pills. Two curved seam strokes join the tab to the wings. Changing `bar_height`
-  scales all of it; `floating_shape` returns the fill path plus the seam paths.
-- **Outline**: a soft 3.2 px glow and a 1.4 px light-periwinkle rim (derived from the theme accent
-  mixed with white) are stroked around the silhouette and along the seams last, over the modules.
+  scales all of it; `floating_shape_blend(..., 0.0)` is the flat Bar rect (rounded radius/margins
+  zero) and `1.0` returns the settled fill path plus seam paths.
+- **Outline**: a soft 3.2 px glow and a 1.4 px light-periwinkle rim (fixed floating blue accent
+  mixed with white) are stroked around the silhouette and along the seams last, over the modules;
+  their alpha scales with the Bar <-> Floating blend.
 - **Styling**: floating mode uses brighter white text/icons, a blue active workspace pill with
   white label, a lavender brightness sun and a white updates arrow; the active module wash uses
   the same floating accent. The original `Bar` preset keeps the opaque edge-to-edge near-black

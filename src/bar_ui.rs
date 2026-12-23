@@ -49,8 +49,8 @@ const BADGE_TEXT: TextStyle = TextStyle {
     tracking: 0.0,
 };
 
-fn floating_accent(th: &Theme) -> [u8; 3] {
-    mix_col(th.c[5], FLOATING_BLUE, 0.55)
+fn floating_accent(_th: &Theme) -> [u8; 3] {
+    FLOATING_BLUE
 }
 
 fn module_bg(
@@ -61,11 +61,11 @@ fn module_bg(
     active: bool,
     hovered: bool,
     th: &Theme,
-    floating: bool,
+    mix: f32,
 ) {
     if active {
-        let accent = if floating { floating_accent(th) } else { th.c[5] };
-        fill_rrect(pm, x, cy - 12.0, w, 24.0, 8.0, rgba(accent, 0.20));
+        let accent = mix_col(th.c[5], floating_accent(th), mix);
+        fill_rrect(pm, x, cy - 12.0, w, 24.0, 8.0, rgba(accent, 0.20 + 0.04 * mix));
     } else if hovered {
         fill_rrect(pm, x, cy - 12.0, w, 24.0, 8.0, rgba([255, 255, 255], 0.07));
     }
@@ -77,18 +77,14 @@ fn mix_col(a: [u8; 3], b: [u8; 3], t: f32) -> [u8; 3] {
     [f(a[0], b[0]), f(a[1], b[1]), f(a[2], b[2])]
 }
 
-fn fg(active: bool, th: &Theme, floating: bool) -> [u8; 3] {
-    if floating {
-        if active {
-            FLOATING_WHITE
-        } else {
-            mix_col(th.c[15], [255, 255, 255], 0.65)
-        }
-    } else if active {
-        th.c[5]
+fn fg(active: bool, th: &Theme, mix: f32) -> [u8; 3] {
+    let plain = if active { th.c[5] } else { th.c[15] };
+    let floating = if active {
+        FLOATING_WHITE
     } else {
-        th.c[15]
-    }
+        mix_col(th.c[15], [255, 255, 255], 0.65)
+    };
+    mix_col(plain, floating, mix)
 }
 
 /// Start menu glyph: four small rounded squares (a compact Windows-like grid).
@@ -172,6 +168,7 @@ pub fn draw_bar(
     surf_w: f32,
     state: St,
     controls_from_brightness: bool,
+    bar_floating: f32,
     lyrics_anim: (f32, f32, &str),
     ws_anim: (i32, i32, f32),
     hits: &mut Vec<Hit>,
@@ -206,23 +203,27 @@ pub fn draw_bar(
         cx.now.time_string()
     };
     let cw = ui::width(cx.fonts, &ui::BAR_CLOCK, &clock);
-    let floating = cx.cfg.appearance.is_floating();
-    let edge_pad = if floating {
-        appearance::floating_margin(bar_h) + 10.0
-    } else {
-        PAD_X
-    };
+    let fmix = bar_floating.clamp(0.0, 1.0);
+    let edge_pad = PAD_X + appearance::floating_margin(bar_h) * fmix;
 
     // Floating Bar: translucent silhouette with the center clock tab (outline drawn last).
-    // Flat Top Bar keeps its opaque edge-to-edge strip.
-    let shape = if floating {
-        appearance::floating_shape(surf_w, bar_h, if cx.cfg.bar_clock { cw } else { 0.0 })
+    // Flat Top Bar keeps its opaque edge-to-edge strip; between them the silhouette and colors
+    // interpolate smoothly.
+    let shape = if fmix > 0.0005 {
+        appearance::floating_shape_blend(
+            surf_w,
+            bar_h,
+            if cx.cfg.bar_clock { cw } else { 0.0 },
+            fmix,
+        )
     } else {
         None
     };
     if let Some(s) = &shape {
         let mut paint = Paint::default();
-        paint.set_color(rgba(FLOATING_BG, FLOATING_BG_ALPHA));
+        let fill = mix_col(NOTCH_BG, FLOATING_BG, fmix);
+        let alpha = 1.0 + (FLOATING_BG_ALPHA - 1.0) * fmix;
+        paint.set_color(rgba(fill, alpha));
         paint.anti_alias = true;
         pm.fill_path(&s.fill, &paint, FillRule::Winding, tf(), None);
     } else {
@@ -238,8 +239,8 @@ pub fn draw_bar(
         rx -= w;
         let active = state == St::Settings;
         let hovered = cx.hover == Some(Act::BarSettings);
-        module_bg(pm, rx, w, cy, active, hovered, th, floating);
-        gear_icon(pm, rx + w / 2.0, cy, rgba(fg(active, th, floating), 1.0));
+        module_bg(pm, rx, w, cy, active, hovered, th, fmix);
+        gear_icon(pm, rx + w / 2.0, cy, rgba(fg(active, th, fmix), 1.0));
         layout.settings_x = rx + w / 2.0;
         hits.push(Hit {
             x: rx,
@@ -257,13 +258,13 @@ pub fn draw_bar(
         rx -= w;
         let active = state == St::BarNotifs;
         let hovered = cx.hover == Some(Act::BarNotif);
-        module_bg(pm, rx, w, cy, active, hovered, th, floating);
+        module_bg(pm, rx, w, cy, active, hovered, th, fmix);
         bell(
             pm,
             rx + w / 2.0 - if cx.notifs.is_empty() { 0.0 } else { 2.0 },
             cy - 0.5,
             0.9,
-            rgba(fg(active, th, floating), 1.0),
+            rgba(fg(active, th, fmix), 1.0),
         );
         let n = cx.notifs.len();
         if n > 0 {
@@ -307,7 +308,7 @@ pub fn draw_bar(
         rx -= w;
         let active = state == St::BarBattery;
         let hovered = cx.hover == Some(Act::BarBattery);
-        module_bg(pm, rx, w, cy, active, hovered, th, floating);
+        module_bg(pm, rx, w, cy, active, hovered, th, fmix);
         battery_icon(pm, rx + 6.0 + 10.0, cy, b.pct, b.charging, th);
         if labels {
             ui::draw(
@@ -316,7 +317,7 @@ pub fn draw_bar(
                 &ui::BAR_LABEL,
                 rx + 6.0 + 20.0 + 5.0,
                 cy,
-                fg(active, th, floating),
+                fg(active, th, fmix),
                 1.0,
                 &pct,
             );
@@ -346,8 +347,8 @@ pub fn draw_bar(
         rx -= w;
         let active = state == St::BarVolume && !controls_from_brightness;
         let hovered = cx.hover == Some(Act::BarVolume);
-        module_bg(pm, rx, w, cy, active, hovered, th, floating);
-        let col = fg(active, th, floating);
+        module_bg(pm, rx, w, cy, active, hovered, th, fmix);
+        let col = fg(active, th, fmix);
         crate::island::draw_speaker(
             pm,
             rx + 6.0 + 10.0,
@@ -398,23 +399,23 @@ pub fn draw_bar(
         rx -= w;
         let active = state == St::BarVolume && controls_from_brightness;
         let hovered = cx.hover == Some(Act::BarBrightness);
-        module_bg(pm, rx, w, cy, active, hovered, th, floating);
-        let col = if enabled { fg(active, th, floating) } else { th.c[8] };
-        let sun_col = if floating {
-            if !enabled {
-                th.c[8]
-            } else if active {
-                FLOATING_WHITE
-            } else {
-                mix_col(th.c[5], [190, 160, 245], 0.45)
-            }
-        } else if active {
+        module_bg(pm, rx, w, cy, active, hovered, th, fmix);
+        let col = if enabled { fg(active, th, fmix) } else { th.c[8] };
+        let plain_sun = if active {
             th.c[5]
         } else if enabled {
             th.c[3]
         } else {
             th.c[8]
         };
+        let float_sun = if !enabled {
+            th.c[8]
+        } else if active {
+            FLOATING_WHITE
+        } else {
+            mix_col(th.c[5], [190, 160, 245], 0.45)
+        };
+        let sun_col = mix_col(plain_sun, float_sun, fmix);
         crate::island::draw_sun(pm, rx + 6.0 + 10.0, cy, bv, rgba(sun_col, 1.0));
         if labels {
             ui::draw(
@@ -446,7 +447,7 @@ pub fn draw_bar(
         let w = 6.0 + 14.0 + 5.0 + tw + 6.0;
         rx -= w;
         let hovered = cx.hover == Some(Act::TimerExpand);
-        module_bg(pm, rx, w, cy, false, hovered, th, floating);
+        module_bg(pm, rx, w, cy, false, hovered, th, fmix);
         let col = if cx.timer.running { th.c[3] } else { th.c[8] };
         clock_small(pm, rx + 6.0 + 7.0, cy, rgba(col, 1.0));
         ui::draw(
@@ -478,14 +479,13 @@ pub fn draw_bar(
         rx -= w;
         let active = state == St::Updates;
         let hovered = cx.hover == Some(Act::BarUpdates);
-        module_bg(pm, rx, w, cy, active, hovered, th, floating);
-        let col = if floating {
-            fg(active, th, true)
-        } else if active {
-            th.c[5]
+        module_bg(pm, rx, w, cy, active, hovered, th, fmix);
+        let float_updates = if active {
+            FLOATING_WHITE
         } else {
-            th.c[3]
+            mix_col(th.c[15], [255, 255, 255], 0.65)
         };
+        let col = mix_col(if active { th.c[5] } else { th.c[3] }, float_updates, fmix);
         up_arrow(pm, rx + 6.0 + 6.0, cy, rgba(col, 1.0));
         ui::draw(
             pm,
@@ -493,7 +493,7 @@ pub fn draw_bar(
             &ui::BAR_LABEL,
             rx + 6.0 + 12.0 + 4.0,
             cy,
-            fg(active, th, floating),
+            fg(active, th, fmix),
             1.0,
             &label,
         );
@@ -533,8 +533,8 @@ pub fn draw_bar(
         let bw = 28.0;
         let active = state == St::AppLauncher;
         let hovered = cx.hover == Some(Act::BarStart);
-        module_bg(pm, x, bw, cy, active, hovered, th, floating);
-        start_icon(pm, x + bw / 2.0, cy, rgba(fg(active, th, floating), 1.0));
+        module_bg(pm, x, bw, cy, active, hovered, th, fmix);
+        start_icon(pm, x + bw / 2.0, cy, rgba(fg(active, th, fmix), 1.0));
         layout.start_x = x + bw / 2.0;
         hits.push(Hit {
             x,
@@ -559,7 +559,7 @@ pub fn draw_bar(
             let active = id == cx.ws_active;
             let hovered = cx.hover == Some(Act::BarWorkspace(id));
             if !active && hovered {
-                let wash = if floating { 0.10 } else { 0.09 };
+                let wash = 0.09 + 0.01 * fmix;
                 fill_rrect(pm, x, cy - 11.0, w, 22.0, 7.0, rgba([255, 255, 255], wash));
             }
             rects.push((id, x, w));
@@ -590,32 +590,26 @@ pub fn draw_bar(
             } else {
                 (cxp, cw, 22.0, 1.0)
             };
-            let (pill_col, pill_a) = if floating {
-                (floating_accent(th), 0.92)
-            } else {
-                (th.c[5], 0.95)
-            };
+            let pill_col = mix_col(th.c[5], floating_accent(th), fmix);
+            let pill_a = 0.95 + (0.92 - 0.95) * fmix;
             fill_rrect(pm, ix, cy - ih / 2.0, iw, ih, 7.0, rgba(pill_col, pill_a * ia));
         }
         for (id, px, w) in &rects {
             let active = *id == cur_id;
             let was = prev_id != cur_id && *id == prev_id;
             let hovered = cx.hover == Some(Act::BarWorkspace(*id));
-            let (dim, active_col) = if floating {
-                (
-                    if hovered {
-                        FLOATING_WHITE
-                    } else {
-                        mix_col(fg(false, th, true), [255, 255, 255], 0.35)
-                    },
-                    FLOATING_WHITE,
-                )
+            let plain_dim = if hovered { th.c[15] } else { th.c[8] };
+            let float_dim = if hovered {
+                FLOATING_WHITE
             } else {
-                (
-                    if hovered { th.c[15] } else { th.c[8] },
-                    th.c[0],
+                mix_col(
+                    mix_col(th.c[15], [255, 255, 255], 0.65),
+                    [255, 255, 255],
+                    0.35,
                 )
             };
+            let dim = mix_col(plain_dim, float_dim, fmix);
+            let active_col = mix_col(th.c[0], FLOATING_WHITE, fmix);
             let col = if active {
                 if prev.is_some() && t < 0.999 {
                     mix_col(dim, active_col, t)
@@ -662,28 +656,32 @@ pub fn draw_bar(
             clock_x,
             clock_pw,
         )
-    } else if floating {
-        let (_, half) = appearance::floating_center_halves(bar_h, cw);
-        (
-            (center - half - 12.0).min(clock_x - 12.0),
-            (center + half + 12.0).max(clock_x + clock_pw),
-            center - half,
-            half * 2.0,
-        )
     } else {
-        (clock_x - 12.0, clock_x + clock_pw, clock_x, clock_pw)
+        let (_, half) = appearance::floating_center_halves(bar_h, cw);
+        let plain_left = clock_x - 12.0;
+        let plain_right = clock_x + clock_pw;
+        let float_left = (center - half - 12.0).min(plain_left);
+        let float_right = (center + half + 12.0).max(plain_right);
+        let float_hit_x = center - half;
+        let float_hit_w = half * 2.0;
+        (
+            plain_left + (float_left - plain_left) * fmix,
+            plain_right + (float_right - plain_right) * fmix,
+            clock_x + (float_hit_x - clock_x) * fmix,
+            clock_pw + (float_hit_w - clock_pw) * fmix,
+        )
     };
     if cx.cfg.bar_clock {
         let active = state == St::OmniCalendar;
         let hovered = cx.hover == Some(Act::BarCalendar);
-        module_bg(pm, clock_x, clock_pw, cy, active, hovered, th, floating);
+        module_bg(pm, clock_x, clock_pw, cy, active, hovered, th, fmix);
         ui::centered(
             pm,
             cx.fonts,
             &ui::BAR_CLOCK,
             surf_w / 2.0,
             cy,
-            fg(active, th, floating),
+            fg(active, th, fmix),
             1.0,
             &clock,
         );
@@ -776,7 +774,7 @@ pub fn draw_bar(
         let tw = ui::width(cx.fonts, &ui::BAR_MEDIA, &title_text);
         let active = matches!(state, St::MusicExpanded | St::OmniExpanded);
         let hovered = cx.hover == Some(Act::BarMedia);
-        module_bg(pm, x, media_w, cy, active, hovered, th, floating);
+        module_bg(pm, x, media_w, cy, active, hovered, th, fmix);
         crate::island::draw_art(pm, cx.art, x + 6.0, cy - 9.0, 18.0, 5.0, 1.0, th.c[8]);
         let tx = x + 6.0 + 18.0 + 7.0;
         ui::draw(
@@ -785,7 +783,7 @@ pub fn draw_bar(
             &ui::BAR_MEDIA,
             tx,
             cy,
-            fg(active, th, floating),
+            fg(active, th, fmix),
             1.0,
             &title_text,
         );
@@ -798,12 +796,8 @@ pub fn draw_bar(
             if m.playing { 1.0 } else { 0.0 },
             true,
             1.0,
-            if floating { floating_accent(th) } else { th.c[5] },
-            if floating {
-                mix_col(th.c[15], [255, 255, 255], 0.65)
-            } else {
-                th.c[8]
-            },
+            mix_col(th.c[5], floating_accent(th), fmix),
+            mix_col(th.c[8], mix_col(th.c[15], [255, 255, 255], 0.65), fmix),
             16.0,
         );
         hits.push(Hit {
@@ -819,12 +813,12 @@ pub fn draw_bar(
     if lyrics_w > 0.0 {
         let active = matches!(state, St::MusicExpanded | St::OmniExpanded);
         let hovered = cx.hover == Some(Act::BarLyrics);
-        module_bg(pm, lx, lyrics_w, cy, active, hovered, th, floating);
+        module_bg(pm, lx, lyrics_w, cy, active, hovered, th, fmix);
         let empty_line = cx.lyrics.line.trim().is_empty();
         let icon_col = if empty_line { th.c[8] } else { th.c[5] };
         lyrics_icon(pm, lx + 6.0 + 6.0, cy, rgba(icon_col, 1.0));
         let text_x = lx + 6.0 + 12.0 + 6.0;
-        let cur_col = if empty_line { th.c[8] } else { fg(active, th, floating) };
+        let cur_col = if empty_line { th.c[8] } else { fg(active, th, fmix) };
         // Same line-change motion as the Classic Lyrics pill: the previous line slides up 22 px
         // while fading out, and the new line rises into place from below (260 ms y, 220 ms alpha,
         // both OutCubic via the island's shared `lyr_y` / `lyr_a` tweens).
@@ -870,20 +864,20 @@ pub fn draw_bar(
         let border = mix_col(floating_accent(th), [255, 255, 255], 0.42);
         let mut paint = Paint::default();
         paint.anti_alias = true;
-        paint.set_color(rgba(border, 0.16));
+        paint.set_color(rgba(border, 0.16 * fmix));
         let glow = Stroke {
             width: 3.2,
             ..Stroke::default()
         };
         pm.stroke_path(&s.fill, &paint, &glow, tf(), None);
-        paint.set_color(rgba(border, 0.72));
+        paint.set_color(rgba(border, 0.72 * fmix));
         let line = Stroke {
             width: 1.4,
             ..Stroke::default()
         };
         pm.stroke_path(&s.fill, &paint, &line, tf(), None);
         if let Some(seams) = &s.seams {
-            paint.set_color(rgba(border, 0.62));
+            paint.set_color(rgba(border, 0.62 * fmix));
             let seam = Stroke {
                 width: 1.2,
                 ..Stroke::default()
