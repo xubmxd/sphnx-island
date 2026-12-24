@@ -479,6 +479,11 @@ const MORPH: f32 = SLOW;
 /// Spring stiffness for the island's width/height: stiff enough that a retarget from rest still
 /// moves >10% on the first frame (OutQuint's immediate start).
 const SHELL_SPRING_W: f32 = 40.0;
+/// Incoming content waits this long after the shell starts, so the new view appears once the
+/// container has already begun opening.
+const CONTENT_DELAY: f32 = 0.06;
+/// Vertical rise (px) of the incoming content as it fades in.
+const CONTENT_RISE: f32 = 6.0;
 /// Top Bar dropdown motion: a snappy 220 ms OutCubic drop-in/slide-up (unlike the island's
 /// 400 ms OutQuint morph), with content scaling from 0.94 instead of 0.45.
 const BAR_MORPH: f32 = BASE;
@@ -1227,9 +1232,22 @@ impl Island {
             && (!self.bar_mode || self.bar_anchor_x.done()))
     }
 
+    /// Eased progress of the incoming content. Classic/Notch start slightly after the shell;
+    /// Top Bar dropdowns keep their immediate drop-in.
+    fn incoming_e(&self) -> f32 {
+        let dur = self.morph_dur();
+        let delay = if self.bar_mode {
+            0.0
+        } else {
+            CONTENT_DELAY.min(dur * 0.4)
+        };
+        let p = ((self.trans - delay) / (dur - delay).max(0.001)).clamp(0.0, 1.0);
+        self.morph_ease(p)
+    }
+
     /// Incoming content `(alpha, scale)` for the current cross-fade.
     fn content_anim(&self) -> (f32, f32) {
-        let e = self.morph_ease((self.trans / self.morph_dur()).clamp(0.0, 1.0));
+        let e = self.incoming_e();
         (
             self.in_a0 + (1.0 - self.in_a0) * e,
             self.in_s0 + (1.0 - self.in_s0) * e,
@@ -1249,8 +1267,10 @@ impl Island {
             return (self.out_a0 * p, 0.965 + (self.out_s0 - 0.965) * p);
         }
         let base = self.base_scale_for(self.prev_state);
+        // The outgoing view dissolves quickly so the new content owns the rest of the morph.
+        let fade = (self.trans / (self.morph_dur() * 0.4).max(0.001)).clamp(0.0, 1.0);
         (
-            self.out_a0 * (1.0 - e),
+            self.out_a0 * (1.0 - out_cubic(fade)),
             self.out_s0 + (base - self.out_s0) * e,
         )
     }
@@ -1943,7 +1963,7 @@ impl Island {
     /// Transport button press feedback: scale 1.0 -> 0.8 (100 ms) while held, then back.
     pub fn set_press(&mut self, idx: Option<u8>) {
         for i in 0..4u8 {
-            self.ctl_scale[i as usize].set(if idx == Some(i) { 0.8 } else { 1.0 });
+            self.ctl_scale[i as usize].set(if idx == Some(i) { 0.97 } else { 1.0 });
         }
     }
 
@@ -2571,6 +2591,10 @@ impl Island {
             return;
         }
         let (mut x, y, w, h) = self.state_content_rect(cx, self.state, ax, ay, aw, ah);
+        // Incoming content rises a few pixels into place; a mid-flight reversal keeps the
+        // currently visible content continuous (no pop when the rise restarts).
+        let rise = CONTENT_RISE * (1.0 - self.incoming_e()) * (1.0 - self.in_a0);
+        let y = y + rise;
         if let Some((e, dir)) = self.bar_switch_slide() {
             x += dir * 18.0 * (1.0 - e);
         }
