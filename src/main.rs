@@ -738,6 +738,10 @@ struct App {
     dirty: bool,
     exit: bool,
     last_frame: Option<Instant>,
+    /// Presentation timestamp (ms) from the last frame callback.
+    frame_cb_ms: Option<u32>,
+    /// `dt` computed from two frame callback timestamps for the callback-started draw.
+    cb_dt: Option<f32>,
 
     pixmap: tiny_skia::Pixmap,
     fonts: gfx::Fonts,
@@ -806,6 +810,7 @@ impl App {
     /// same period, which is what made the pacing jitter). Startup draws directly: the first
     /// callback has not been serviced yet, so there is no frame to wait for.
     fn pump_frame(&mut self) {
+        let cb_dt = self.cb_dt.take();
         if !frame_ready(
             self.got_callback,
             self.frame_pending,
@@ -814,6 +819,7 @@ impl App {
         ) {
             return;
         }
+        self.cb_dt = cb_dt;
         self.draw();
     }
 
@@ -1783,6 +1789,8 @@ impl App {
             let g = self.preset_swap_gen;
             self.island.start_preset_exit();
             self.last_frame = None;
+            self.frame_cb_ms = None;
+            self.cb_dt = None;
             self.redraw();
             let ms = (island::PRESET_EXIT * 1000.0).ceil() as u64;
             self.schedule(ms, TimerEv::PresetSwap(g));
@@ -1870,6 +1878,8 @@ impl App {
                     // The incoming surface must start its reveal from the first frame, not with
                     // a dt that spans the reconfiguration gap (which jumped the unfold ahead).
                     self.last_frame = None;
+                    self.frame_cb_ms = None;
+                    self.cb_dt = None;
                 }
             }
         }
@@ -4216,9 +4226,12 @@ impl App {
 
     fn draw_inner(&mut self) {
         let t = Instant::now();
-        let dt = match self.last_frame {
-            Some(l) => t.duration_since(l).as_secs_f32().min(0.05),
-            None => 1.0 / 60.0,
+        let dt = match self.cb_dt.take() {
+            Some(d) => d,
+            None => match self.last_frame {
+                Some(l) => t.duration_since(l).as_secs_f32().min(0.05),
+                None => 1.0 / 60.0,
+            },
         } * self.anim_speed;
         if self.preset_overlay.as_ref().is_some_and(|o| o.ready) {
             self.last_frame = Some(t);
@@ -4311,6 +4324,8 @@ impl App {
         self.update_cursor(false);
         if !self.island.animating() {
             self.last_frame = None;
+            self.frame_cb_ms = None;
+            self.cb_dt = None;
         }
 
         // input region follows the island rect; everything else click-through
@@ -4560,6 +4575,8 @@ impl App {
         self.update_cursor(false);
         if !self.island.animating() {
             self.last_frame = None;
+            self.frame_cb_ms = None;
+            self.cb_dt = None;
         }
 
         // Input regions: the bar strip captures clicks on the bar (the Floating Bar trims the
@@ -6556,7 +6573,7 @@ impl CompositorHandler for App {
         _: &Connection,
         _: &QueueHandle<Self>,
         surface: &wl_surface::WlSurface,
-        _: u32,
+        time: u32,
     ) {
         let expected = if self.frame_panel {
             self.panel_layer.wl_surface()
@@ -6566,6 +6583,10 @@ impl CompositorHandler for App {
         if surface.id() != expected.id() {
             return;
         }
+        self.cb_dt = self.frame_cb_ms.map(|prev| {
+            (time.wrapping_sub(prev) as f32 / 1000.0).min(0.05)
+        });
+        self.frame_cb_ms = Some(time);
         // The compositor presented the last commit: the next frame may be drawn now. Pumping
         // here (and not only on buffer release) is what keeps the loop alive: when a release
         // arrives before this callback it finds `frame_pending` set and stands down, so this is
@@ -7453,6 +7474,8 @@ fn main() {
         dirty: true,
         exit: false,
         last_frame: None,
+        frame_cb_ms: None,
+        cb_dt: None,
         pixmap: tiny_skia::Pixmap::new(SURF_W, SURF_H).expect("pixmap"),
         fonts,
         theme: theme::Theme::new(),
