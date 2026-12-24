@@ -216,6 +216,8 @@ struct Prof {
     gap_n: u32,
     gap_max: f64,
     late: u32,
+    /// Frames whose period exceeded the 60 Hz budget (gap + draw > 16.6 ms).
+    slow: u32,
 }
 
 impl Prof {
@@ -231,6 +233,7 @@ impl Prof {
             gap_n: 0,
             gap_max: 0.0,
             late: 0,
+            slow: 0,
         }
     }
 
@@ -248,6 +251,9 @@ impl Prof {
                 if gap + draw_ms > 20.0 {
                     self.late += 1;
                 }
+                if gap + draw_ms > 16.6 {
+                    self.slow += 1;
+                }
             }
         }
         self.last_end = Some(Instant::now());
@@ -258,12 +264,13 @@ impl Prof {
                 0.0
             };
             ipc_log(&format!(
-                "prof: frames={} draw avg={:.2}ms max={:.2}ms | frame period avg={:.1}ms max={:.1}ms late(>20ms)={}",
+                "prof: frames={} draw avg={:.2}ms max={:.2}ms | frame period avg={:.1}ms max={:.1}ms slow(>16.6ms)={} late(>20ms)={}",
                 self.n,
                 self.sum / self.n.max(1) as f64,
                 self.max,
                 period,
                 self.gap_max,
+                self.slow,
                 self.late
             ));
             *self = Prof {
