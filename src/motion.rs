@@ -5,6 +5,12 @@
 //! OutQuint moves most of the distance early and then settles slowly, which is
 //! what gives the transition its long, soft tail instead of a short snap.
 
+
+/// Shared motion duration tokens.
+pub const FAST: f32 = 0.15;
+pub const BASE: f32 = 0.24;
+pub const SLOW: f32 = 0.4;
+
 /// A property animation: from -> to over `dur` seconds with `ease`.
 #[derive(Clone, Copy, Debug)]
 pub struct Tween {

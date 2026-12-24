@@ -14,7 +14,7 @@ use crate::gfx::*;
 use crate::gif_ui;
 use crate::gifpicker::GifPicker;
 use crate::lyrics::Lyrics;
-use crate::motion::{in_cubic, out_back_045, out_cubic, out_quad, out_quint, Spring, Tween};
+use crate::motion::{in_cubic, out_back_045, out_cubic, out_quad, out_quint, Spring, Tween, BASE, FAST, SLOW};
 use crate::mpris::PlayerState;
 use crate::notif::Notif;
 use crate::theme::Theme;
@@ -475,13 +475,13 @@ fn bar_notif_height(cx: &Ctx) -> f32 {
     }
 }
 /// Matches the QML `Behavior` duration for the island rect and its content.
-const MORPH: f32 = 0.4;
+const MORPH: f32 = SLOW;
 /// Spring stiffness for the island's width/height: stiff enough that a retarget from rest still
 /// moves >10% on the first frame (OutQuint's immediate start).
 const SHELL_SPRING_W: f32 = 40.0;
 /// Top Bar dropdown motion: a snappy 220 ms OutCubic drop-in/slide-up (unlike the island's
 /// 400 ms OutQuint morph), with content scaling from 0.94 instead of 0.45.
-const BAR_MORPH: f32 = 0.24;
+const BAR_MORPH: f32 = BASE;
 /// Closing popup collapse: faster than opening so dismissal feels crisp. The curve is
 /// `out_quad` (see `morph_ease`): prompt on the first frame, soft landing, no ease-in dead
 /// time and no whip at the end.
@@ -489,7 +489,7 @@ const BAR_CLOSE: f32 = 0.20;
 /// Panel-to-panel switch: the notch glides to the new module while morphing size / content.
 const BAR_SWITCH: f32 = 0.30;
 /// Appearance switch between the non-bar presets: same 400 ms OutQuint motion as the island.
-const PRESET_MORPH: f32 = 0.4;
+const PRESET_MORPH: f32 = SLOW;
 /// Entering/leaving the Top Bar: the bar drops out of the top edge / the island unfolds down
 /// from it after the layer geometry swap.
 const PRESET_REVEAL: f32 = 0.26;
@@ -650,33 +650,33 @@ impl Island {
             in_s0: 1.0,
             target_cache: None,
             remeasure: false,
-            pulse: Tween::new(1.0, 0.23, out_cubic),
-            update_appear: Tween::new(0.0, 0.3, out_quint),
+            pulse: Tween::new(1.0, BASE, out_cubic),
+            update_appear: Tween::new(0.0, BASE, out_quint),
             update_bubble: None,
             settings_view: None,
             settings_prev: None,
             settings_prev_scroll: 0.0,
             settings_scroll_shown: 0.0,
             settings_dir: 0.0,
-            toggles: [Tween::new(0.0, 0.15, out_cubic); 11],
-            knob_set: [Tween::new(0.0, 0.15, out_cubic); crate::config::TOGGLES],
-            knob_mute: Tween::new(0.0, 0.15, out_cubic),
-            sl_bright: Tween::new(0.0, 0.15, out_cubic),
-            sl_vol: Tween::new(0.0, 0.15, out_cubic),
-            sl_gaps: Tween::new(0.0, 0.15, out_cubic),
-            sl_rounding: Tween::new(0.0, 0.15, out_cubic),
-            sl_mic: Tween::new(0.0, 0.15, out_cubic),
-            sl_cursor: Tween::new(0.0, 0.15, out_cubic),
-            sl_active_opacity: Tween::new(1.0, 0.15, out_cubic),
-            sl_inactive_opacity: Tween::new(0.375, 0.15, out_cubic),
-            sl_border: Tween::new(0.0, 0.15, out_cubic),
-            sl_sensitivity: Tween::new(0.5, 0.15, out_cubic),
-            sl_repeat_rate: Tween::new(0.214, 0.15, out_cubic),
-            sl_repeat_delay: Tween::new(0.667, 0.15, out_cubic),
-            osd: Tween::new(0.0, 0.15, out_quad),
-            power: [Tween::new(0.0, 0.2, out_quint); 4],
-            notif_scroll_a: Tween::new(0.0, 0.2, out_quint),
-            dash_scroll_a: Tween::new(0.0, 0.2, out_quint),
+            toggles: [Tween::new(0.0, FAST, out_cubic); 11],
+            knob_set: [Tween::new(0.0, FAST, out_cubic); crate::config::TOGGLES],
+            knob_mute: Tween::new(0.0, FAST, out_cubic),
+            sl_bright: Tween::new(0.0, FAST, out_cubic),
+            sl_vol: Tween::new(0.0, FAST, out_cubic),
+            sl_gaps: Tween::new(0.0, FAST, out_cubic),
+            sl_rounding: Tween::new(0.0, FAST, out_cubic),
+            sl_mic: Tween::new(0.0, FAST, out_cubic),
+            sl_cursor: Tween::new(0.0, FAST, out_cubic),
+            sl_active_opacity: Tween::new(1.0, FAST, out_cubic),
+            sl_inactive_opacity: Tween::new(0.375, FAST, out_cubic),
+            sl_border: Tween::new(0.0, FAST, out_cubic),
+            sl_sensitivity: Tween::new(0.5, FAST, out_cubic),
+            sl_repeat_rate: Tween::new(0.214, FAST, out_cubic),
+            sl_repeat_delay: Tween::new(0.667, FAST, out_cubic),
+            osd: Tween::new(0.0, FAST, out_quad),
+            power: [Tween::new(0.0, BASE, out_quint); 4],
+            notif_scroll_a: Tween::new(0.0, BASE, out_quint),
+            dash_scroll_a: Tween::new(0.0, BASE, out_quint),
             primed: false,
             snap_micro: false,
             cal_year: n.year,
@@ -684,31 +684,31 @@ impl Island {
             notif_scroll: 0.0,
             dash_scroll: 0.0,
             cal_x: Tween::new(0.0, MORPH, out_quint),
-            note_reveal: Tween::new(0.0, 0.38, out_back_045),
+            note_reveal: Tween::new(0.0, SLOW, out_back_045),
             note_mounted: false,
             note_open: false,
-            note_scroll_a: Tween::new(0.0, 0.2, out_quint),
+            note_scroll_a: Tween::new(0.0, BASE, out_quint),
             left_scroll: 0.0,
-            left_scroll_a: Tween::new(0.0, 0.2, out_quint),
+            left_scroll_a: Tween::new(0.0, BASE, out_quint),
             left_max: 0.0,
             left_rect: None,
             note_view: None,
             lyr_cur: String::new(),
             lyr_prev: String::new(),
-            lyr_y: Tween::new(1.0, 0.26, out_cubic),
-            lyr_a: Tween::new(1.0, 0.22, out_cubic),
-            vis_mix: Tween::new(0.0, 0.26, out_cubic),
-            ctl_scale: [Tween::new(1.0, 0.1, out_cubic); 4],
-            gif_scale: Tween::new(1.0, 0.2, out_quint),
-            gif_hover: Tween::new(0.0, 0.2, out_quint),
+            lyr_y: Tween::new(1.0, BASE, out_cubic),
+            lyr_a: Tween::new(1.0, BASE, out_cubic),
+            vis_mix: Tween::new(0.0, BASE, out_cubic),
+            ctl_scale: [Tween::new(1.0, FAST, out_cubic); 4],
+            gif_scale: Tween::new(1.0, BASE, out_quint),
+            gif_hover: Tween::new(0.0, BASE, out_quint),
             gif_pressed: false,
-            wall_scale: Tween::new(1.0, 0.2, out_quint),
-            wall_hover: Tween::new(0.0, 0.2, out_quint),
+            wall_scale: Tween::new(1.0, BASE, out_quint),
+            wall_hover: Tween::new(0.0, BASE, out_quint),
             wall_pressed: false,
             tray_appear: Vec::new(),
-            tray_tip: Tween::new(0.0, 0.2, out_quint),
+            tray_tip: Tween::new(0.0, BASE, out_quint),
             tray_tip_idx: 0,
-            tray_menu_a: Tween::new(0.0, 0.18, out_quint),
+            tray_menu_a: Tween::new(0.0, BASE, out_quint),
             tray_menu_idx: None,
             timer_bubble: None,
             tray_bar: None,
@@ -729,7 +729,7 @@ impl Island {
             },
             bar_ws_active: i32::MIN,
             bar_ws_prev: i32::MIN,
-            bar_ws_switch: Tween::new(1.0, 0.26, out_quint),
+            bar_ws_switch: Tween::new(1.0, BASE, out_quint),
             surf_w: SURF_W as f32,
             surf_h: SURF_H as f32,
             bar_mode: false,
@@ -1916,7 +1916,7 @@ impl Island {
             .retain(|(s, _)| cx.tray.items.iter().any(|e| &e.service == s));
         for e in &cx.tray.items {
             if !self.tray_appear.iter().any(|(s, _)| *s == e.service) {
-                let mut t = Tween::new(0.0, 0.3, out_quint);
+                let mut t = Tween::new(0.0, BASE, out_quint);
                 t.set(1.0);
                 self.tray_appear.push((e.service.clone(), t));
             }
