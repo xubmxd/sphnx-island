@@ -1,52 +1,131 @@
-# island-shell (stage 6)
+# island-shell
 
-Pure Wayland client: smithay-client-toolkit + tiny-skia + ab_glyph.
+A dynamic island and Waybar-inspired top bar for Hyprland, written in pure Rust.
 
-Build: `cargo build --release`  -> `target/release/island-shell`
-Run:   `./island-shell`
-IPC:   `island-shell ipc toggleOmniCalendar` (nextIsland, previousIsland, openOmniCalendar, closeOmniCalendar, close, omniDebug)
-       Appearance: `island-shell ipc nextAppearance`, `setAppearance <classic|notch|curved-notch|bar|floating-bar>`,
-       `appearance` (prints the current preset slug)
+One immediate-mode renderer paints the whole shell with `tiny-skia` into a single
+Wayland layer surface: animated pill, dropdowns, notifications, a full control
+center, calendar and notes, media player, lyrics, spectrum visualizer, timers,
+app launcher, wallpaper picker, tray, update bubble, and a configurable
+multi-preset appearance.
 
-Hyprland:
-  exec-once = /path/to/island-shell
-  bind = SUPER, C, exec, /path/to/island-shell ipc toggleOmniCalendar
+![Floating Bar](docs/screenshots/floating-bar.png)
 
-Needs font file: Inter (Inter-Regular.ttf / Inter-Bold.ttf) or DejaVu/Liberation fallback.
+## Appearance presets
 
-Stage 2: notifications (D-Bus server, pill, expanded, center).
-Stop mako/dunst first (only one daemon can own org.freedesktop.Notifications).
-IPC adds: expandNotification, dismissNotification, openNotifications, closeNotifications,
-          toggleNotifications, clearNotifications.
+| Preset | Preview | Description |
+|---|---|---|
+| **Classic** | ![Classic](docs/screenshots/classic-resting.png) | A floating, centered pill with the QML-style 400 ms OutQuint morph. |
+| **Classic calendar** | ![Calendar](docs/screenshots/classic-calendar.png) | Calendar, notes and upcoming events. |
+| **Classic dashboard** | ![Dashboard](docs/screenshots/classic-dashboard.png) | Wi-Fi, Bluetooth, brightness and volume control center. |
+| **Notch / Curved Notch** | ![Curved Notch](docs/screenshots/curved-notch-dashboard.png) | A macOS-style notch attached to the top edge, with flared shoulders. |
+| **Top Bar** | ![Top Bar](docs/screenshots/bar-resting.png) | A full-width Waybar-inspired strip with modules and attached dropdowns. |
+| **Floating Bar** | ![Floating Bar](docs/screenshots/floating-bar.png) | A translucent floating capsule with a center clock tab. |
 
-Stage 3: MPRIS (polling thread), omni media strip, omni-expanded, music-compact/expanded
-(hover expands), album art (file:// directly, http(s) via external `curl`).
-IPC adds: toggleMusic, openMusic, closeMusic, openOmniMedia, closeOmniMedia, toggleOmniMedia.
-Visualizer pill (`Sel::Visualizer`): a visualizer only - 18 bars of the real audio spectrum, no
-artwork or text - in the swipe / nextIsland rotation while a track plays. The bars come from an
-external `cava` process (a runtime dependency) that only runs while the pill is on screen.
-Toggle it in Settings (`islands.visualizer`).
-IPC adds: toggleVisualizer, openVisualizer, closeVisualizer.
+Switch presets live with the Settings UI or IPC:
 
-Stage 4: volume/brightness OSD (pactl subscribe + wpctl, sysfs backlight), keyboard input,
-power menu (hyprlock / systemctl), app launcher (favorites in ~/.cache/quickshell_favorites.txt,
-Ctrl+F stars, right-click stars; PNG icons only).
-Needs: libxkbcommon at build time, wpctl, pactl. IPC adds: togglePower/openPower/closePower,
-toggleAppLauncher/openAppLauncher/closeAppLauncher.
+```sh
+island-shell ipc nextAppearance
+island-shell ipc setAppearance classic|notch|curved-notch|bar|floating-bar
+```
 
-Stage 5: timer (setup with keyboard fields, compact pill, expanded view, floating ring bubble).
-IPC adds: toggleTimerSetup, openTimerSetup, toggleTimer, cancelTimer.
-Text tuning: ISLAND_TEXT_GAMMA=0.55 ./island-shell
+## Features
 
-Stage 6: dashboard (click idle/omni island, or `ipc toggleDashboard`):
-  Wi-Fi (nmcli), Bluetooth (bluetoothctl), brightness (brightnessctl) and volume sliders.
-Needs at runtime: nmcli, bluetoothctl, brightnessctl, wpctl.
+- **Dynamic island states**: clock, compact/expanded media, lyrics pill, real
+  audio spectrum visualizer (`cava`), timers and the omni media strip.
+- **Dashboard**: Wi-Fi, Bluetooth, brightness and volume controls with live
+  sliders and per-app audio devices.
+- **Notifications**: D-Bus notification server, toast pills and a scrolling
+  notification center with DND and popup toggles.
+- **Calendar and notes**: month view, upcoming events and a local note editor.
+- **Media**: MPRIS control, album art, liked tracks, timeline scrubbing,
+  synced lyrics via `lyricsmpris`, and `cava` spectrum bars.
+- **Settings**: a full in-island control center for appearance, system,
+  network, audio, desktop, Hyprland keybinds, themes and updates.
+- **Top Bar modules**: workspaces, media/lyrics pills, centered clock, volume,
+  brightness, battery, notifications, timer, updates and tray.
+- **App launcher**: searchable app grid for the Top Bar and a horizontal
+  carousel for Classic/Notch.
+- **Wallpaper & GIF pickers**: cover-flow browser with low-memory thumbnails.
+- **System tray**: StatusNotifier host with menus, tooltips and scroll.
+- **Updates**: update counter bubble and a password-prompted `pacman -Syu`.
+- **Animations**: interruptible 400 ms OutQuint morphs, content cross-fades,
+  critically damped shell springs, and slow-motion debugging via
+  `ISLAND_ANIM_SPEED=0.2`.
 
-Settings (gear at the dashboard's top right): islands (omni/music/visualizer/lyrics/timer), pywal colours
-(on = `~/.cache/wal/colors.json`, off = the Tide Island fallback palette), 24-hour clock, tray icons,
-wallpaper and GIF folders. Changes apply live and are saved to
-`~/.config/island-shell/config.json`; editing that file by hand reloads within 2 seconds.
-The clock island / dashboard clock follow the 24-hour flag immediately.
+## Build
 
-Wallpaper thumbnails are decoded at thumbnail size (JPEG DCT scaling, streamed PNG) to keep
-RSS low while browsing; see CLAUDE.md.
+```sh
+cargo build --release
+```
+
+The binary is `target/release/island-shell`.
+
+### Requirements
+
+- Hyprland (Wayland layer-shell)
+- Inter font (fallback to DejaVu / Liberation / Noto)
+- Runtime tools as needed: `cava`, `lyricsmpris`, `nmcli`, `bluetoothctl`,
+  `wpctl`, `pactl`, `brightnessctl`, `wl-copy`/`wl-paste`, `curl` or `wget`
+- `libxkbcommon` at build time
+
+## Run
+
+```sh
+./target/release/island-shell
+```
+
+Add it to Hyprland:
+
+```ini
+exec-once = /path/to/island-shell
+bind = SUPER, C, exec, /path/to/island-shell ipc toggleOmniCalendar
+```
+
+The layer rule `custom-island` should set `blur = false` and `no_anim = true`
+(see `CLAUDE.md` for details).
+
+## IPC
+
+Send commands to the running shell:
+
+```sh
+island-shell ipc <command>
+```
+
+Common commands:
+
+| Command | Action |
+|---|---|
+| `toggleOmniCalendar`, `openOmniCalendar`, `closeOmniCalendar` | Open or close calendar |
+| `toggleDashboard`, `openDashboard`, `closeDashboard` | Control center |
+| `toggleMusic`, `openMusic`, `closeMusic` | Media player |
+| `toggleVisualizer`, `openVisualizer`, `closeVisualizer` | Spectrum pill |
+| `toggleTimerSetup`, `toggleTimer`, `cancelTimer` | Timer |
+| `toggleAppLauncher`, `openAppLauncher`, `closeAppLauncher` | Launcher |
+| `toggleNotifications`, `openNotifications`, `closeNotifications` | Notification center |
+| `nextAppearance`, `setAppearance <preset>`, `appearance` | Appearance |
+| `toggleLike`, `isLiked` | Liked tracks |
+| `close` | Return to the resting island |
+
+## Configuration
+
+Settings are stored in `~/.config/island-shell/config.json` and reload within
+two seconds when edited externally. Favorites are kept in
+`~/.config/island-shell/favorites.json`.
+
+## Architecture
+
+- `src/main.rs` — Wayland client, surfaces, frame loop, IPC, app state
+- `src/island.rs` — immediate-mode island drawing and motion
+- `src/appearance.rs` — presets, shell shapes and morph geometry
+- `src/motion.rs` — Tween/Spring primitives and easing curves
+- `src/gfx.rs` — tiny-skia drawing, text shaping and transforms
+- `src/bar_ui.rs`, `src/start_ui.rs`, `src/cal_ui.rs`, `src/settings_ui.rs` —
+  specialized views
+- `src/mpris.rs`, `lyrics.rs`, `vis.rs`, `tray.rs`, `wallpaper.rs`,
+  `gifpicker.rs`, `updates.rs` — system integrations
+
+## Notes
+
+See `CLAUDE.md` for the detailed motion contract, performance notes and every
+stage of the implementation.
