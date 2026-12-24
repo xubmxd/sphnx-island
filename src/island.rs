@@ -14,7 +14,7 @@ use crate::gfx::*;
 use crate::gif_ui;
 use crate::gifpicker::GifPicker;
 use crate::lyrics::Lyrics;
-use crate::motion::{in_cubic, out_back_045, out_cubic, out_quad, out_quint, Tween};
+use crate::motion::{in_cubic, out_back_045, out_cubic, out_quad, out_quint, Spring, Tween};
 use crate::mpris::PlayerState;
 use crate::notif::Notif;
 use crate::theme::Theme;
@@ -307,8 +307,8 @@ pub struct Island {
     en_music: bool,
     en_vis: bool,
     en_timer: bool,
-    w: Tween,
-    h: Tween,
+    w: Spring,
+    h: Spring,
     r: Tween,
     /// Seconds since the last state change. Drives the content cross-fade.
     trans: f32,
@@ -476,6 +476,9 @@ fn bar_notif_height(cx: &Ctx) -> f32 {
 }
 /// Matches the QML `Behavior` duration for the island rect and its content.
 const MORPH: f32 = 0.4;
+/// Spring stiffness for the island's width/height: stiff enough that a retarget from rest still
+/// moves >10% on the first frame (OutQuint's immediate start).
+const SHELL_SPRING_W: f32 = 40.0;
 /// Top Bar dropdown motion: a snappy 220 ms OutCubic drop-in/slide-up (unlike the island's
 /// 400 ms OutQuint morph), with content scaling from 0.94 instead of 0.45.
 const BAR_MORPH: f32 = 0.24;
@@ -624,8 +627,16 @@ impl Island {
             en_music: true,
             en_vis: true,
             en_timer: true,
-            w: Tween::new(120.0, MORPH, out_quint),
-            h: Tween::new(40.0, MORPH, out_quint),
+            w: {
+                let mut s = Spring::new(120.0);
+                s.w = SHELL_SPRING_W;
+                s
+            },
+            h: {
+                let mut s = Spring::new(40.0);
+                s.w = SHELL_SPRING_W;
+                s
+            },
             r: Tween::new(20.0, MORPH, out_quint),
             trans: MORPH,
             prev_state: St::Idle,
@@ -1676,11 +1687,9 @@ impl Island {
                     } else {
                         (BAR_MORPH, out_cubic)
                     };
-                    self.w.dur = dur;
-                    self.w.ease = ease;
+                    self.w.w = SHELL_SPRING_W * MORPH / dur;
                     self.w.set(w);
-                    self.h.dur = dur;
-                    self.h.ease = ease;
+                    self.h.w = SHELL_SPRING_W * MORPH / dur;
                     self.h.set(h);
                     self.r.dur = dur;
                     self.r.ease = ease;
@@ -1698,11 +1707,9 @@ impl Island {
             self.bar_switch_dir = 0.0;
             self.bar_switching = false;
             self.bar_anchor_x.jump(self.bar_anchor_x.value());
-            self.w.dur = MORPH;
-            self.w.ease = out_quint;
+            self.w.w = SHELL_SPRING_W;
             self.w.set(w);
-            self.h.dur = MORPH;
-            self.h.ease = out_quint;
+            self.h.w = SHELL_SPRING_W;
             self.h.set(h);
             self.r.dur = MORPH;
             self.r.ease = out_quint;
@@ -2058,7 +2065,7 @@ impl Island {
     }
 
     pub fn bar_panel_rect_for(&self, surf_w: f32) -> (f32, f32, f32, f32) {
-        let w = self.w.value();
+        let w = self.w.value().max(0.0);
         let (x, y) = if self.bar_mode {
             if self.bar_panel_left_flush() {
                 // Start menu: completely flush against the left screen edge.
@@ -2067,7 +2074,7 @@ impl Island {
                 // Settings: completely flush against the right screen edge.
                 ((surf_w - w).max(0.0), crate::appearance::BAR_GAP)
             } else {
-                let hcur = self.h.value();
+                let hcur = self.h.value().max(0.0);
                 let fx = crate::appearance::bar_shoulder(w, hcur).0;
                 let room = ((surf_w - w) / 2.0).max(0.0);
                 let margin = (8.0 + fx).min(room).max(0.0);
@@ -2089,9 +2096,9 @@ impl Island {
         };
         // whole-pixel edges (no blurry border) once the animation settles
         if self.morphing() || (self.bar_mode && !self.bar_anchor_x.done()) {
-            (x, y, w, self.h.value())
+            (x, y, w, self.h.value().max(0.0))
         } else {
-            let (w, h) = (w.round(), self.h.value().round());
+            let (w, h) = (w.round(), self.h.value().max(0.0).round());
             let x = if self.bar_mode { x.round() } else { x.round() };
             (x, y.round(), w, h)
         }
@@ -11532,8 +11539,8 @@ mod tests {
             "anchor should tween between modules"
         );
         assert!(!isl.w.done() && !isl.h.done());
-        assert!((isl.w.dur - BAR_SWITCH).abs() < 1e-6);
-        assert!((isl.w.ease)(0.5) == out_quint(0.5));
+        assert!((isl.w.w - SHELL_SPRING_W * MORPH / BAR_SWITCH).abs() < 1e-4);
+        assert!((isl.h.w - SHELL_SPRING_W * MORPH / BAR_SWITCH).abs() < 1e-4);
         for _ in 0..4 {
             isl.step(1.0 / 60.0);
         }
@@ -11644,8 +11651,8 @@ mod tests {
         let cx = fx.ctx();
         isl.retarget(&cx);
         assert!(isl.bar_panel_anchor.is_none());
-        assert!((isl.w.dur - MORPH).abs() < 1e-6);
-        assert!((isl.h.dur - MORPH).abs() < 1e-6);
+        assert!((isl.w.w - SHELL_SPRING_W).abs() < 1e-6);
+        assert!((isl.h.w - SHELL_SPRING_W).abs() < 1e-6);
         let (x, y, rw, _) = isl.rect();
         // Classic floats 5 px below the (margin-less) layer surface top edge.
         assert_eq!(y, 5.0, "classic rect keeps its 5 px float");

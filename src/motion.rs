@@ -50,6 +50,60 @@ pub fn out_back_045(t: f32) -> f32 {
     t * t * ((s + 1.0) * t + s) + 1.0
 }
 
+/// Critically damped spring. Exact solution, stable for any dt.
+#[derive(Clone, Copy, Debug)]
+pub struct Spring {
+    pub x: f32,
+    pub v: f32,
+    pub to: f32,
+    /// Stiffness in rad/s. 16.0 settles in about 0.4 s.
+    pub w: f32,
+}
+
+impl Spring {
+    /// Starts settled at `v`.
+    pub fn new(v: f32) -> Self {
+        Spring {
+            x: v,
+            v: 0.0,
+            to: v,
+            w: 16.0,
+        }
+    }
+
+    pub fn value(&self) -> f32 {
+        self.x
+    }
+
+    /// Retarget without resetting velocity: an interrupted animation keeps its momentum.
+    pub fn set(&mut self, to: f32) {
+        self.to = to;
+    }
+
+    /// Jump to `v` with no animation.
+    pub fn jump(&mut self, v: f32) {
+        self.x = v;
+        self.to = v;
+        self.v = 0.0;
+    }
+
+    pub fn step(&mut self, dt: f32) {
+        let d = self.x - self.to;
+        let k = (self.v + self.w * d) * dt;
+        let e = (-self.w * dt).exp();
+        self.x = self.to + (d + k) * e;
+        self.v = (self.v - self.w * k) * e;
+        if self.done() {
+            self.x = self.to;
+            self.v = 0.0;
+        }
+    }
+
+    pub fn done(&self) -> bool {
+        (self.x - self.to).abs() < 0.1 && self.v.abs() < 2.0
+    }
+}
+
 impl Tween {
     /// Starts settled at `v`.
     pub fn new(v: f32, dur: f32, ease: Ease) -> Self {
@@ -155,6 +209,45 @@ mod tests {
         // No pop: the new animation starts exactly where the old one was.
         assert!((t.value() - mid).abs() < 1e-4);
         assert!(!t.done());
+    }
+
+    #[test]
+    fn spring_reaches_target() {
+        let mut s = Spring::new(0.0);
+        s.set(100.0);
+        for _ in 0..120 {
+            s.step(1.0 / 60.0);
+        }
+        assert!((s.value() - 100.0).abs() < 1e-3);
+        assert!(s.done());
+        assert_eq!(s.x, 100.0);
+        assert_eq!(s.v, 0.0);
+    }
+
+    #[test]
+    fn spring_retarget_keeps_velocity() {
+        let mut s = Spring::new(0.0);
+        s.set(100.0);
+        for _ in 0..10 {
+            s.step(1.0 / 60.0);
+        }
+        let v = s.v;
+        assert!(v > 0.0);
+        s.set(50.0);
+        assert_eq!(s.v, v, "retargeting must not reset velocity");
+        let x = s.x;
+        s.step(1.0 / 60.0);
+        assert!(s.x > x, "momentum carries past the retarget");
+    }
+
+    #[test]
+    fn spring_large_dt_stays_finite() {
+        let mut s = Spring::new(0.0);
+        s.set(100.0);
+        s.step(1000.0);
+        assert!(s.x.is_finite() && s.v.is_finite());
+        assert!(s.done());
+        assert_eq!(s.x, 100.0);
     }
 
     #[test]
