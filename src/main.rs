@@ -587,6 +587,27 @@ fn draw_overlay_frame(
     shell
 }
 
+/// Appearance switch state machine. Replaces the scattered preset_swap_pending /
+/// preset_swapping / blank_frame_pending / overlay_handoff / preset_overlay_finishing flags.
+#[derive(Clone, Debug)]
+enum AppearanceState {
+    /// Nothing in flight.
+    Idle,
+    /// Old look retracting into the top edge; target config is read when the exit completes.
+    Retract { gen: u64 },
+    /// Main surface was blanked and committed; waiting for its frame callback before the swap.
+    AwaitBlank { gen: u64, cfg: config::Config },
+    /// Cross-bar overlay morph is on screen (panel layer repurposed as the transition canvas).
+    Overlay,
+    /// Overlay finished and the target config was applied; final overlay frame stays frozen
+    /// until the main surface reports the target geometry and commits its first frame.
+    Handoff,
+    /// Transient synchronous state while `apply_config_with` applies a target. `finishing` is
+    /// the old `preset_overlay_finishing` (skip reveal/panel teardown); being in this state is
+    /// also the old `preset_swapping` re-entrancy guard.
+    ApplyTarget { finishing: bool },
+}
+
 struct App {
     prof: Prof,
     prev_dmg: Option<(f32, f32)>,
@@ -630,24 +651,12 @@ struct App {
     /// A Top Bar <-> Classic/Notch appearance change waits for the outgoing appearance to
     /// retract into the top edge before the layer geometry swaps (config::get() already holds
     /// the target; `cfg` keeps the old appearance until the swap).
-    preset_swap_pending: bool,
-    /// True while the pending swap is being applied in `apply_config`.
-    preset_swapping: bool,
+    /// Current appearance transition (single state machine for retract/blank/overlay/handoff).
+    appearance_state: AppearanceState,
     preset_swap_gen: u64,
     /// Cross-bar appearance morph overlay (panel layer repurposed as a temporary full-width
     /// transition canvas); `None` outside such a transition.
     preset_overlay: Option<PresetOverlay>,
-    /// True while `apply_config` is applying the target at the end of an overlay morph.
-    preset_overlay_finishing: bool,
-    /// Cross-bar appearance change waiting for the transparent blank frame to be presented
-    /// before the layer geometry is swapped (keyed by `deferred_cross_gen`).
-    deferred_cross_bar: Option<(u64, config::Config)>,
-    deferred_cross_gen: u64,
-    /// The outstanding main-layer frame callback belongs to a blank frame, not a redraw.
-    blank_frame_pending: bool,
-    /// The overlay reached t=1 and applied the target config; keep its final frame on the panel
-    /// layer until the main surface has committed the target appearance.
-    overlay_handoff: bool,
     /// A config apply arrived mid-overlay; pick it up again once the morph finishes.
     config_reapply_pending: bool,
     /// Snap the island to its target geometry on the first draw after an overlay finishes.
@@ -1007,7 +1016,7 @@ impl App {
             started: false,
             finish_scheduled: false,
         });
-        self.preset_swap_pending = true;
+        self.appearance_state = AppearanceState::Overlay;
         self.preset_swap_gen += 1;
         // Repurpose the panel layer as the full-width transition canvas; it was transparent or
         // held only dropdown/tray content that this transition's eligibility check excluded.
@@ -1172,15 +1181,11 @@ impl App {
             return;
         };
         self.snap_island_on_draw = true;
-        self.preset_swap_pending = false;
         self.frame_pending = false;
         self.frame_panel = false;
-        self.overlay_handoff = true;
-        self.preset_overlay_finishing = true;
-        self.preset_swapping = true;
+        self.appearance_state = AppearanceState::ApplyTarget { finishing: true };
         self.apply_config_with(ov.to_cfg);
-        self.preset_swapping = false;
-        self.preset_overlay_finishing = false;
+        self.appearance_state = AppearanceState::Handoff;
         self.dirty = true;
         if self.config_reapply_pending {
             self.config_reapply_pending = false;
@@ -1609,7 +1614,6 @@ impl App {
         // stretch that old buffer into the new geometry (the cyan boxes flash).
         self.frame_panel = false;
         self.frame_pending = true;
-        self.blank_frame_pending = true;
     }
 
     /// Leave Top Bar mode: make the panel surface fully transparent, shrink it back to its
@@ -1736,36 +1740,45 @@ impl App {
         let crosses_bar = self.cfg.appearance.is_bar() != c.appearance.is_bar();
         // A change between the bar presets and Classic/Notch/Curved Notch retracts the old look,
         // swaps the geometry, then unfolds the new one.
-        if self.preset_swap_pending && !self.preset_swapping {
-            if self.preset_overlay.is_some() {
-                // A cross-bar morph is already on screen: finish it, then apply the newest
-                // config instead of restarting halfway through the transition.
-                self.config_reapply_pending = true;
-                return;
+        if !matches!(self.appearance_state, AppearanceState::ApplyTarget { .. }) {
+            match self.appearance_state.clone() {
+                AppearanceState::Overlay => {
+                    // A cross-bar morph is already on screen: finish it, then apply the newest
+                    // config instead of restarting halfway through the transition.
+                    self.config_reapply_pending = true;
+                    return;
+                }
+                AppearanceState::Retract { .. } => {
+                    // still retracting toward the other side: let it finish, the swap reads the
+                    // newest config
+                    if crosses_bar {
+                        return;
+                    }
+                    self.dirty = true;
+                    self.appearance_state = AppearanceState::Idle;
+                    self.preset_swap_gen += 1;
+                    self.island.cancel_preset_exit();
+                }
+                AppearanceState::AwaitBlank { gen, .. } => {
+                    // A config apply that arrived while a cross-bar switch was waiting for its
+                    // blank frame: keep waiting with the newest target, or drop the wait when it
+                    // reverted to this side.
+                    if crosses_bar {
+                        self.appearance_state = AppearanceState::AwaitBlank { gen, cfg: c };
+                        return;
+                    }
+                    self.appearance_state = AppearanceState::Idle;
+                    self.preset_swap_gen += 1;
+                    self.frame_pending = false;
+                }
+                _ => {}
             }
-            // still retracting toward the other side: let it finish, the swap reads the
-            // newest config
-            if crosses_bar {
-                return;
-            }
-            self.dirty = true;
-            self.preset_swap_pending = false;
-            self.preset_swap_gen += 1;
-            self.island.cancel_preset_exit();
         }
-        // A config apply that arrived while a cross-bar switch was waiting for its blank frame:
-        // keep waiting with the newest target, or drop the wait when it reverted to this side.
-        if self.deferred_cross_bar.is_some() && !self.preset_swapping {
-            if crosses_bar {
-                self.deferred_cross_bar = Some((self.deferred_cross_gen, c));
-                return;
-            }
-            self.deferred_cross_bar = None;
-            self.deferred_cross_gen += 1;
-            self.blank_frame_pending = false;
-            self.frame_pending = false;
-        }
-        if appearance_changed && crosses_bar && self.configured && !self.preset_swapping {
+        if appearance_changed
+            && crosses_bar
+            && self.configured
+            && !matches!(self.appearance_state, AppearanceState::ApplyTarget { .. })
+        {
             // Morph the old shell into the new one on the full-width panel overlay whenever
             // neither side has a Top Bar dropdown open (a dropdown lives on the panel surface,
             // which the overlay repurposes for the transition).
@@ -1791,9 +1804,9 @@ impl App {
             }
             // Fallback when the overlay cannot start (e.g. panel width not configured yet):
             // retract the outgoing look first; TimerEv::PresetSwap then swaps the geometry.
-            self.preset_swap_pending = true;
             self.preset_swap_gen += 1;
             let g = self.preset_swap_gen;
+            self.appearance_state = AppearanceState::Retract { gen: g };
             self.island.start_preset_exit();
             self.last_frame = None;
             self.frame_cb_ms = None;
@@ -1822,7 +1835,10 @@ impl App {
                 self.snap_island_on_draw = true;
                 // unfold the incoming look from the top edge; not after the overlay morph,
                 // which already ends on the finished look (unfolding again flashed it)
-                if !self.preset_overlay_finishing {
+                if !matches!(
+                    self.appearance_state,
+                    AppearanceState::ApplyTarget { finishing: true }
+                ) {
                     self.island.start_preset_reveal();
                 }
             }
@@ -1839,10 +1855,16 @@ impl App {
                     ) {
                         self.go_resting();
                     }
-                    if !self.preset_overlay_finishing {
+                    if !matches!(
+                        self.appearance_state,
+                        AppearanceState::ApplyTarget { finishing: true }
+                    ) {
                         self.hide_panel_surface();
                     }
-                } else if !self.preset_overlay_finishing {
+                } else if !matches!(
+                    self.appearance_state,
+                    AppearanceState::ApplyTarget { finishing: true }
+                ) {
                     self.ensure_panel_alloc();
                 }
                 // Re-home exclusive keyboard focus (bar surface vs panel surface).
@@ -1864,14 +1886,21 @@ impl App {
                     // Layer geometry: fixed centred buffer for Classic/Notch; full-width
                     // adjustable strip for the Top Bar. Height changes while in Bar also
                     // reconfigure the bar surface and move the panel surface's top margin.
-                    if was_bar != now_bar && !self.preset_swapping {
+                    if was_bar != now_bar
+                        && !matches!(self.appearance_state, AppearanceState::ApplyTarget { .. })
+                    {
                         // A cross-bar switch must never show the old look stretched into the new
                         // layer geometry: detach the last buffer with a transparent commit first.
                         self.blank_main_surface();
                     }
                     configure_layer(&self.layer, c.appearance, c.bar_height);
                     self.layer.commit();
-                    if (now_bar || was_bar) && !self.preset_overlay_finishing {
+                    if (now_bar || was_bar)
+                        && !matches!(
+                            self.appearance_state,
+                            AppearanceState::ApplyTarget { finishing: true }
+                        )
+                    {
                         self.panel_layer.set_margin(
                             c.bar_height.clamp(28.0, 56.0).ceil() as i32,
                             0,
@@ -3718,7 +3747,10 @@ impl App {
                 }
             }
             TimerEv::OverlayFinish(g) => {
-                if g == self.preset_swap_gen && self.preset_overlay.is_some() {
+                if g == self.preset_swap_gen
+                    && self.preset_overlay.is_some()
+                    && matches!(self.appearance_state, AppearanceState::Overlay)
+                {
                     self.finish_preset_overlay();
                 }
             }
@@ -3726,18 +3758,19 @@ impl App {
                 self.apply_config();
             }
             TimerEv::CrossBarSwap(g) => {
-                if g == self.deferred_cross_gen {
-                    if let Some((_, cfg)) = self.deferred_cross_bar.take() {
-                        self.blank_frame_pending = false;
-                        self.frame_pending = false;
-                        self.preset_swapping = true;
-                        self.apply_config_with(cfg);
-                        self.preset_swapping = false;
-                    }
+                let cfg = match &self.appearance_state {
+                    AppearanceState::AwaitBlank { gen, cfg } if *gen == g => Some(cfg.clone()),
+                    _ => None,
+                };
+                if let Some(cfg) = cfg {
+                    self.frame_pending = false;
+                    self.appearance_state = AppearanceState::ApplyTarget { finishing: false };
+                    self.apply_config_with(cfg);
+                    self.appearance_state = AppearanceState::Idle;
                 }
             }
             TimerEv::PresetSwap(g) => {
-                if g == self.preset_swap_gen && self.preset_swap_pending {
+                if matches!(self.appearance_state, AppearanceState::Retract { gen } if gen == g) {
                     if !self.island.preset_exit_done() {
                         // Never reconfigure while any of the outgoing look is still painted:
                         // the compositor keeps showing the old buffer at the new layer geometry
@@ -3748,18 +3781,19 @@ impl App {
                         self.schedule(16, TimerEv::PresetSwap(g));
                         return;
                     }
-                    self.preset_swap_pending = false;
                     let target = config::get();
                     if target.appearance.is_bar() != self.cfg.appearance.is_bar() {
                         // Swap only once a blank frame has been presented.
-                        self.deferred_cross_gen += 1;
-                        let d = self.deferred_cross_gen;
-                        self.deferred_cross_bar = Some((d, target));
+                        self.preset_swap_gen += 1;
+                        let d = self.preset_swap_gen;
+                        self.appearance_state = AppearanceState::AwaitBlank { gen: d, cfg: target };
                         self.blank_main_surface();
                         self.schedule(80, TimerEv::CrossBarSwap(d));
                     } else {
                         self.island.cancel_preset_exit();
+                        self.appearance_state = AppearanceState::ApplyTarget { finishing: false };
                         self.apply_config();
+                        self.appearance_state = AppearanceState::Idle;
                     }
                 }
             }
@@ -4170,13 +4204,13 @@ impl App {
             let ms = t0.elapsed().as_secs_f64() * 1000.0;
             self.prof.record(t0, ms);
         }
-        if self.overlay_handoff
+        if matches!(self.appearance_state, AppearanceState::Handoff)
             && self.layer_geometry_matches(self.cfg.appearance, self.cfg.bar_height)
         {
             // The target surface has committed its first frame under the frozen final overlay
             // frame; now the overlay can be cleared and shrunk without any visible gap.
-            self.overlay_handoff = false;
             self.hide_overlay_panel();
+            self.appearance_state = AppearanceState::Idle;
         }
     }
 
@@ -6601,13 +6635,14 @@ impl CompositorHandler for App {
         // a release came first and the morphs froze mid-flight.
         self.frame_pending = false;
         self.got_callback = true;
-        if self.blank_frame_pending {
-            self.blank_frame_pending = false;
-            if let Some((_, cfg)) = self.deferred_cross_bar.take() {
-                self.preset_swapping = true;
-                self.apply_config_with(cfg);
-                self.preset_swapping = false;
-            }
+        if matches!(self.appearance_state, AppearanceState::AwaitBlank { .. }) {
+            let cfg = match std::mem::replace(&mut self.appearance_state, AppearanceState::Idle) {
+                AppearanceState::AwaitBlank { cfg, .. } => cfg,
+                _ => unreachable!(),
+            };
+            self.appearance_state = AppearanceState::ApplyTarget { finishing: false };
+            self.apply_config_with(cfg);
+            self.appearance_state = AppearanceState::Idle;
             self.pump_frame();
             return;
         }
@@ -7427,15 +7462,9 @@ fn main() {
         app_vol_pending: None,
         cfg,
         cfg_mtime: config::mtime(),
-        preset_swap_pending: false,
-        preset_swapping: false,
+        appearance_state: AppearanceState::Idle,
         preset_swap_gen: 0,
         preset_overlay: None,
-        preset_overlay_finishing: false,
-        deferred_cross_bar: None,
-        deferred_cross_gen: 0,
-        blank_frame_pending: false,
-        overlay_handoff: false,
         config_reapply_pending: false,
         snap_island_on_draw: false,
         frame_panel: false,
