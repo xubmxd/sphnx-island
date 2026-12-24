@@ -708,6 +708,8 @@ struct App {
     cmd_tx: std::sync::mpsc::Sender<Cmd>,
     art_tx: smithay_client_toolkit::reexports::calloop::channel::Sender<MprisMsg>,
     start: Instant,
+    /// Animation time scale from `ISLAND_ANIM_SPEED` (default 1.0, clamped to 0.05..=4.0).
+    anim_speed: f32,
     restore_music: bool,
     hover: bool,
     /// Pointer is currently over an `Act::MediaToggle` hit (the compact media pill itself, not
@@ -4217,7 +4219,7 @@ impl App {
         let dt = match self.last_frame {
             Some(l) => t.duration_since(l).as_secs_f32().min(0.05),
             None => 1.0 / 60.0,
-        };
+        } * self.anim_speed;
         if self.preset_overlay.as_ref().is_some_and(|o| o.ready) {
             self.last_frame = Some(t);
             self.draw_preset_overlay(dt);
@@ -7487,6 +7489,12 @@ fn main() {
         cmd_tx,
         art_tx: mtx.clone(),
         start: Instant::now(),
+        anim_speed: std::env::var("ISLAND_ANIM_SPEED")
+            .ok()
+            .and_then(|v| v.trim().parse::<f32>().ok())
+            .filter(|v| v.is_finite())
+            .unwrap_or(1.0)
+            .clamp(0.05, 4.0),
         restore_music: false,
         hover: false,
         media_hover: false,
