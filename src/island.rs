@@ -309,7 +309,7 @@ pub struct Island {
     en_timer: bool,
     w: Spring,
     h: Spring,
-    r: Tween,
+    r: Spring,
     /// Seconds since the last state change. Drives the content cross-fade.
     trans: f32,
     /// The state that is fading out, and where both sides started.
@@ -422,7 +422,7 @@ pub struct Island {
     bar_switching: bool,
     bar_switch_dir: f32,
     /// Animated horizontal anchor (module centre) of the Top Bar dropdown.
-    bar_anchor_x: Tween,
+    bar_anchor_x: Spring,
     /// Top Bar workspace-switch animation: last active id, outgoing id and slide progress.
     bar_ws_active: i32,
     bar_ws_prev: i32,
@@ -637,7 +637,11 @@ impl Island {
                 s.w = SHELL_SPRING_W;
                 s
             },
-            r: Tween::new(20.0, MORPH, out_quint),
+            r: {
+                let mut s = Spring::new(20.0);
+                s.w = SHELL_SPRING_W;
+                s
+            },
             trans: MORPH,
             prev_state: St::Idle,
             out_a0: 0.0,
@@ -718,7 +722,11 @@ impl Island {
             bar_closing: false,
             bar_switching: false,
             bar_switch_dir: 0.0,
-            bar_anchor_x: Tween::new(SURF_W as f32 / 2.0, BAR_SWITCH, out_quint),
+            bar_anchor_x: {
+                let mut s = Spring::new(SURF_W as f32 / 2.0);
+                s.w = SHELL_SPRING_W * MORPH / BAR_SWITCH;
+                s
+            },
             bar_ws_active: i32::MIN,
             bar_ws_prev: i32::MIN,
             bar_ws_switch: Tween::new(1.0, 0.26, out_quint),
@@ -840,7 +848,7 @@ impl Island {
 
     /// Current island corner radius (logical px).
     pub fn radius(&self) -> f32 {
-        self.r.value()
+        self.r.value().max(0.0)
     }
 
     /// Jump the island to the settled geometry/content of the current state for `cx`. Used when
@@ -903,7 +911,7 @@ impl Island {
             let mut pm = Pixmap::new(pw, ph)?;
             pm.data_mut().fill(0);
             let _ = self.render(&mut pm, cx);
-            Some((pm, self.rect(), self.r.value()))
+            Some((pm, self.rect(), self.r.value().max(0.0)))
         }
     }
 
@@ -1677,22 +1685,16 @@ impl Island {
                         .unwrap_or(true)
                     {
                         self.bar_panel_anchor = Some(target);
-                        self.bar_anchor_x.dur = BAR_SWITCH;
-                        self.bar_anchor_x.ease = out_quint;
+                        self.bar_anchor_x.w = SHELL_SPRING_W * MORPH / BAR_SWITCH;
                         self.bar_anchor_x.set(target);
                     }
                     let switching = self.bar_switching && self.trans < self.morph_dur();
-                    let (dur, ease): (f32, crate::motion::Ease) = if switching {
-                        (BAR_SWITCH, out_quint)
-                    } else {
-                        (BAR_MORPH, out_cubic)
-                    };
+                    let dur = if switching { BAR_SWITCH } else { BAR_MORPH };
                     self.w.w = SHELL_SPRING_W * MORPH / dur;
                     self.w.set(w);
                     self.h.w = SHELL_SPRING_W * MORPH / dur;
                     self.h.set(h);
-                    self.r.dur = dur;
-                    self.r.ease = ease;
+                    self.r.w = SHELL_SPRING_W * MORPH / dur;
                     self.r.set(r);
                 }
             } else {
@@ -1711,8 +1713,7 @@ impl Island {
             self.w.set(w);
             self.h.w = SHELL_SPRING_W;
             self.h.set(h);
-            self.r.dur = MORPH;
-            self.r.ease = out_quint;
+            self.r.w = SHELL_SPRING_W;
             self.r.set(r);
         }
 
@@ -2111,7 +2112,7 @@ impl Island {
 
         // Content is laid out in the *animating* panel rect and scales about that content rect's
         // centre, so positions follow the morph.
-        let r = self.r.value();
+        let r = self.r.value().max(0.0);
         let th = cx.theme;
         // The appearance projection (Notch: 1:1 about the top centre) is one scene transform:
         // layout keeps its logical coordinates and the renderer draws the panel, its content,
@@ -2397,7 +2398,7 @@ impl Island {
         use crate::appearance::{BAR_PANEL_RADIUS, NOTCH_BG};
         let mut hits = Vec::new();
         let (ax, ay, aw, ah) = self.bar_panel_rect_for(surf_w);
-        let r = self.r.value().min(BAR_PANEL_RADIUS);
+        let r = self.r.value().max(0.0).min(BAR_PANEL_RADIUS);
 
         let cur_panel = bar_panel_state(self.state);
         let prev_panel = bar_panel_state(self.prev_state) && self.trans < self.morph_dur();
