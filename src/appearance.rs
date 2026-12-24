@@ -189,7 +189,9 @@ pub const NOTCH_BG: [u8; 3] = [6, 6, 8];
 /// Slightly raised neutral card colour used for content cards inside the notch.
 pub const NOTCH_CARD_BG: [u8; 3] = [18, 18, 22];
 /// Floating Bar translucent fill colour and opacity.
+#[allow(dead_code)]
 pub const FLOATING_BAR_BG: [u8; 3] = [8, 10, 15];
+#[allow(dead_code)]
 pub const FLOATING_BAR_BG_ALPHA: f32 = 0.86;
 
 /// Horizontal inset of the Floating Bar's rounded ends.
@@ -255,6 +257,7 @@ pub struct ShellShape {
 
 impl ShellShape {
     /// Flat Top Bar strip: full width, square corners, no center tab.
+    #[allow(dead_code)]
     pub fn flat(surf_w: f32, bar_h: f32) -> Self {
         ShellShape {
             left: 0.0,
@@ -277,6 +280,7 @@ impl ShellShape {
 
     /// Shell of a non-bar appearance island rect: Classic rounds all four corners, Notch and
     /// Curved Notch attach square at the top and round the bottom corners.
+    #[allow(dead_code)]
     pub fn island(preset: Appearance, rect: (f32, f32, f32, f32), r: f32) -> Self {
         let (x, y, w, h) = rect;
         let rad = r.max(0.0).min(w * 0.5).min(h * 0.5);

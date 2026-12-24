@@ -144,29 +144,49 @@ must be interruptible (cycling fast resumes from the current blend).
   is retargeted with `Tween::set`, so cycling Bar/Floating mid-flight resumes from the current
   blend; it is stepped in `step()`, checked in `animating()`/`morphing()`, and auto-snapped in
   `retarget()` when settled.
-- **Cross-bar morph (Classic / Notch / Curved Notch <-> Bar / Floating Bar)** uses a temporary
-  full-width overlay on the panel layer (`PresetOverlay` in `main.rs`), not the retract/reveal
-  wipe. `apply_config_with` starts it when `is_bar()` changes and neither side has a bar dropdown
-  open (`bar_panel_state`); otherwise the old `preset_exit`/`preset_reveal` path stays as fallback.
+- **Cross-bar switch (Classic / Notch / Curved Notch <-> Bar / Floating Bar) morphs through the
+  full-width `PresetOverlay`** (unless a Top Bar dropdown is open, or the panel width is not
+  configured yet, in which case it falls back to the `preset_exit`/`preset_reveal` retract/reveal).
+  `apply_config_with` starts the overlay, which morphs the shell shape from one preset into the
+  other over 400 ms `OutQuint` (e.g. Curved Notch's attached flare growing into the full Top Bar
+  strip) while the layer geometry is swapped underneath at the end. Switching Bar <-> Floating Bar
+  and Classic <-> Notch <-> Curved Notch still animate in place as described above.
   It captures content-only frames via `Island::snapshot_frame` (`Island::snapshot_only` skips the
   shell background; `bar_ui::draw_bar(..., chrome=false)` skips the bar background/outline), builds
   old/new `appearance::ShellShape` (`ShellShape::island` / `flat` / `floating`), and morphs the
   shell with `ShellShape::lerp` over 400 ms `OutQuint` while `panel_layer` is reconfigured to
-  margin 0 / full-width overlay height (input region empty). The old main surface is cleared to
-  transparent and reconfigured to the target geometry under the overlay; `request_frame` /
-  `frame()` keep the loop on the panel surface while the overlay is active. Old content fades out
-  in raw progress 0.25-0.70 and new content fades in 0.72-1.0, avoiding overlapping layouts and
-  edge clipping while the shell expands. When the target is Floating Bar its center tab is
-  scaled in only once the shell is essentially full width (and scaled out immediately when
-  leaving Floating), so the tab never lingers as a bottom notch/top seam on an intermediate pill.
-  At t=1 (`TimerEv::OverlayFinish`) the overlay waits for `overlay_target_layer_ready()` — the
-  main layer must actually be configured at the target dimensions, not a stale configure from
-  the old geometry — then applies the target config with `preset_overlay_finishing` (snaps look,
-  skips a second layer reconfigure), sets `snap_island_on_draw` so `Island::snap_to_target`
-  jumps w/h/r and content state (no second 400 ms rect morph after the overlay), draws the target
-  underneath the final overlay frame, and clears/restores the panel layer to its 1 px hidden
-  strip at margin `bar_height`. Config applies arriving during the overlay set
-  `config_reapply_pending` and run again after it finishes.
+  margin 0 / full-width overlay height (`overlay_height` covers both shells and any snapshot alpha
+  below them, e.g. tray popups, input region empty). The overlay is only started once the panel
+  layer's first configure has reported the output width (`panel_w` starts at 0, so an early switch
+  falls back to the retract/reveal path instead of guessing 1100 px); stale panel configures whose
+  size does not match the requested overlay canvas are ignored.
+  The old main surface is cleared to transparent but keeps its old geometry during the whole
+  transition; `request_frame` / `frame()` keep the loop on the panel surface while the overlay is
+  active. Both snapshots are clipped through the same morphed shell mask used for the background,
+  so old floating-bar content can never leak outside the shrinking pill. The target main-layer
+  geometry is applied only at handoff, and the frozen final overlay frame stays visible until the
+  target surface has configured and committed its first frame, then `hide_overlay_panel` clears and
+  shrinks the panel surface back to its hidden 1 px strip at margin `bar_height`, so the compositor
+  never shows stale surface content below the overlay. Old content dissolves in raw progress
+  0.0-0.20 while the shell is still morphing and new content fades in 0.18-0.70, so the outgoing
+  floating bar never stays pinned through the shape change and the incoming layout is already
+  visible while the shell settles. When the target is Floating Bar its center tab is scaled in only
+  once the shell is essentially full width (and scaled out immediately when leaving Floating), so
+  the tab never lingers as a bottom notch/top seam on an intermediate pill. At t=1
+  (`TimerEv::OverlayFinish`) the target config is applied with `preset_overlay_finishing` (snaps
+  look, keeps the panel surface up, reconfigures the main layer to the target geometry); the next
+  main configure sets `snap_island_on_draw` so `Island::snap_to_target` jumps w/h/r and content
+  state (no second 400 ms rect morph after the overlay), draws the target underneath the final
+  overlay frame, and `draw()` calls `hide_overlay_panel` once `layer_geometry_matches` confirms the
+  target geometry. Config applies arriving during the overlay set `config_reapply_pending` and run
+  again after it finishes.
+  The panel layer's `wp_viewport` destination must always track the logical panel size; under
+  fractional scaling Hyprland derives the layer geometry of a buffer-only commit from the viewport
+  destination. Never force `panel_h` ahead of the configure (it made the hidden 1 px configure
+  early-return without refreshing the viewport, so Hyprland kept the old geometry and skipped the
+  next overlay's configure, leaving `preset_overlay` unready/stuck). `set_panel_surface_size`
+  refreshes the destination even when the size is unchanged (`panel_size_apply`), and the overlay
+  configure filter (`overlay_configure_matches`) only accepts the requested canvas dimensions.
 - `retarget()` auto-snaps the look to `cx.cfg.appearance` whenever `preset_t` and `floating_t`
   are done, which keeps direct `Island` users/tests in sync; the App starts the morph before the
   next retarget.

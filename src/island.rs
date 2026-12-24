@@ -450,6 +450,10 @@ pub struct Island {
     preset_in: Tween,
     /// Outgoing appearance retracting into the top edge before a Top Bar geometry swap.
     preset_exit: Tween,
+    /// Curved Notch <-> Top Bar shell morph on the bar surface: 0 = notch, 1 = full bar.
+    notch_t: Tween,
+    /// Resting notch `(w, h, r)`, the far end of that morph.
+    pub notch_rest: (f32, f32, f32),
     mask: Mask,
 }
 
@@ -718,6 +722,8 @@ impl Island {
             snapshot_only: false,
             preset_in: Tween::new(1.0, PRESET_REVEAL, out_cubic),
             preset_exit: Tween::new(0.0, PRESET_EXIT, out_quad),
+            notch_t: Tween::new(1.0, PRESET_MORPH, out_cubic),
+            notch_rest: (appearance::NOTCH_W, appearance::NOTCH_H, appearance::NOTCH_H / 2.0),
             mask: Mask::new(SURF_W, SURF_H).expect("mask"),
         }
     }
@@ -891,6 +897,7 @@ impl Island {
     }
 
     /// Begin the enter/leave Top Bar reveal on the incoming surface.
+    #[allow(dead_code)]
     pub fn start_preset_reveal(&mut self) {
         self.preset_exit.jump(0.0);
         self.preset_in.dur = PRESET_REVEAL;
@@ -899,10 +906,66 @@ impl Island {
     }
 
     /// Retract the current appearance into the top edge before a Top Bar geometry swap.
+    #[allow(dead_code)]
     pub fn start_preset_exit(&mut self) {
         self.preset_exit.dur = PRESET_EXIT;
         self.preset_exit.ease = out_quad;
         self.preset_exit.restart(0.0, 1.0);
+    }
+
+    /// Stretch the notch into the bar (`to_bar`) or shrink the bar back into the notch.
+    pub fn start_notch_morph(&mut self, to_bar: bool) {
+        let (a, b) = if to_bar { (0.0, 1.0) } else { (1.0, 0.0) };
+        self.notch_t.restart(a, b);
+    }
+
+    pub fn cancel_notch_morph(&mut self) {
+        self.notch_t.jump(1.0);
+    }
+
+    pub fn notch_morph_value(&self) -> f32 {
+        self.notch_t.value()
+    }
+
+    /// Nothing is still opening, closing or morphing: safe to start the next stage of a switch.
+    pub fn collapsed(&self) -> bool {
+        self.trans >= self.morph_dur()
+            && self.w.done()
+            && self.h.done()
+            && self.r.done()
+            && self.notch_t.done()
+    }
+
+    /// Clip the finished bar strip to the in-between silhouette, blending from notch black.
+    fn draw_notch_morph(&self, pm: &mut Pixmap, bar_h: f32) {
+        let t = self.notch_t.value().clamp(0.0, 1.0);
+        if t >= 0.999 {
+            return;
+        }
+        let mix = |a: f32, b: f32| a + (b - a) * t;
+        let (nw, nh, nr) = self.notch_rest;
+        let w = mix(nw, self.surf_w);
+        let h = mix(nh.min(bar_h), bar_h);
+        let Some(mut mask) = Mask::new(pm.width(), pm.height()) else {
+            return;
+        };
+        let x = (self.surf_w - w) / 2.0;
+        if let Some(p) =
+            appearance::morph_clip_path(x, 0.0, w, h, mix(nr, 0.0), 0.0, 1.0 - t)
+        {
+            mask.fill_path(&p, FillRule::Winding, true, tf());
+        }
+        // bar content arrives in the second part of the stretch
+        let c = ((t - 0.2) / 0.6).clamp(0.0, 1.0);
+        let [br, bg, bb] = appearance::NOTCH_BG;
+        let notch = [br, bg, bb, 255];
+        for (px, m) in pm.data_mut().chunks_exact_mut(4).zip(mask.data()) {
+            let m = *m as f32 / 255.0;
+            for i in 0..4 {
+                let v = notch[i] as f32 * (1.0 - c) + px[i] as f32 * c;
+                px[i] = (v * m).round() as u8;
+            }
+        }
     }
 
     /// Abort a pending retract (the appearance switch was redirected or reverted).
@@ -1128,6 +1191,7 @@ impl Island {
             && self.floating_t.done()
             && self.preset_in.done()
             && self.preset_exit.done()
+            && self.notch_t.done()
             && !self.remeasure)
     }
 
@@ -1140,6 +1204,7 @@ impl Island {
             && self.preset_t.done()
             && self.floating_t.done()
             && self.preset_in.done()
+            && self.notch_t.done()
             && (!self.bar_mode || self.bar_anchor_x.done()))
     }
 
@@ -1942,6 +2007,7 @@ impl Island {
         self.floating_t.step(dt);
         self.preset_in.step(dt);
         self.preset_exit.step(dt);
+        self.notch_t.step(dt);
         self.notif_scroll_a.step(dt);
         self.dash_scroll_a.step(dt);
         self.cal_x.step(dt);
@@ -2308,6 +2374,7 @@ impl Island {
                 reveal_rows_from_top(pm, h * reveal, 10.0);
             }
         }
+        self.draw_notch_morph(pm, bar_h);
         hits
     }
 
@@ -10502,6 +10569,75 @@ mod tests {
         [d[i], d[i + 1], d[i + 2], d[i + 3]]
     }
 
+    fn alpha_bbox(pm: &Pixmap) -> Option<(u32, u32, u32, u32)> {
+        let (w, h) = (pm.width(), pm.height());
+        let d = pm.data();
+        let (mut x0, mut y0, mut x1, mut y1) = (w, h, 0, 0);
+        for y in 0..h {
+            for x in 0..w {
+                if d[((y * w + x) * 4) as usize + 3] != 0 {
+                    x0 = x0.min(x);
+                    y0 = y0.min(y);
+                    x1 = x1.max(x + 1);
+                    y1 = y1.max(y + 1);
+                }
+            }
+        }
+        if x1 == 0 {
+            None
+        } else {
+            Some((x0, y0, x1, y1))
+        }
+    }
+
+    fn assert_shell_close(
+        a: &crate::appearance::ShellShape,
+        b: &crate::appearance::ShellShape,
+        ctx: &str,
+    ) {
+        for (name, x, y) in [
+            ("left", a.left, b.left),
+            ("right", a.right, b.right),
+            ("top", a.top, b.top),
+            ("bottom", a.bottom, b.bottom),
+            ("r_tl", a.r_tl, b.r_tl),
+            ("r_tr", a.r_tr, b.r_tr),
+            ("r_bl", a.r_bl, b.r_bl),
+            ("r_br", a.r_br, b.r_br),
+            ("center", a.center, b.center),
+            ("tab_top", a.tab_top, b.tab_top),
+            ("tab_bottom", a.tab_bottom, b.tab_bottom),
+            ("tab_top_half", a.tab_top_half, b.tab_top_half),
+            ("tab_bottom_half", a.tab_bottom_half, b.tab_bottom_half),
+            ("tab_step", a.tab_step, b.tab_step),
+            ("tab_curve", a.tab_curve, b.tab_curve),
+        ] {
+            assert!(
+                (x - y).abs() < 1e-3,
+                "{ctx}: {name} differs: {x} vs {y} ({a:?} vs {b:?})"
+            );
+        }
+    }
+
+    /// Snapshot an appearance/state pair through the same `snapshot_frame` path the overlay uses,
+    /// returning the snapshot, its natural shell rect/radius, and the bar clock width.
+    fn overlay_snapshot(
+        preset: crate::appearance::Appearance,
+        overlay_w: f32,
+    ) -> (Pixmap, (f32, f32, f32, f32), f32, f32) {
+        let mut fx = Fx::new(preset);
+        fx.cfg.appearance = preset;
+        fx.cfg.clock_date = false;
+        let clock_w = crate::ui::width(&fx.fonts, &crate::ui::BAR_CLOCK, &fx.now.time_string());
+        let cx = fx.ctx();
+        let mut isl = Island::new();
+        isl.set_state(St::Idle, &fx.now);
+        let (pm, rect, r) = isl
+            .snapshot_frame(&cx, overlay_w, St::Idle)
+            .expect("snapshot frame");
+        (pm, rect, r, clock_w)
+    }
+
     #[test]
     fn top_bar_draws_a_full_width_strip_and_modules() {
         let _g = crate::gfx::lock_render();
@@ -10568,6 +10704,271 @@ mod tests {
             assert!(pm.width() > 0 && pm.height() > 0, "{preset:?}");
             assert!(rect.2 > 0.0 && rect.3 > 0.0, "{preset:?}");
         }
+    }
+
+    #[test]
+    fn snapshot_alpha_bounds_stay_within_each_forms_strip() {
+        let _g = crate::gfx::lock_render();
+        let gs = 1.25f32;
+        crate::gfx::set_gscale(gs);
+        let overlay_w = 1400.0f32;
+        for preset in [
+            crate::appearance::Appearance::Classic,
+            crate::appearance::Appearance::Notch,
+            crate::appearance::Appearance::CurvedNotch,
+            crate::appearance::Appearance::Bar,
+            crate::appearance::Appearance::Floating,
+        ] {
+            let (pm, rect, _r, _cw) = overlay_snapshot(preset, overlay_w);
+            let (x0, y0, x1, y1) = alpha_bbox(&pm).expect("snapshot has content");
+            assert!(x0 < x1 && y0 < y1, "{preset:?}");
+            if preset.is_bar() {
+                let bar_limit = ((crate::appearance::BAR_H + 2.0) * gs).ceil() as u32;
+                assert_eq!(pm.width(), ((overlay_w * gs).ceil() as u32).max(1));
+                assert_eq!(
+                    pm.height(),
+                    ((crate::appearance::BAR_H * gs).ceil() as u32).max(1)
+                );
+                assert!(
+                    y1 <= bar_limit,
+                    "{preset:?} snapshot paints below the bar strip: bottom row {y1} > {bar_limit}"
+                );
+                assert!(x1 <= pm.width());
+            } else {
+                assert_eq!(pm.width(), ((SURF_W as f32 * gs).ceil() as u32).max(1));
+                assert_eq!(pm.height(), ((SURF_H as f32 * gs).ceil() as u32).max(1));
+                // Resting Classic/Notch content is the clock inside the pill; no leftover
+                // surface or ghost content may survive below it.
+                let pill_bottom = ((rect.1 + rect.3) * gs).ceil() as u32 + 1;
+                assert!(
+                    y1 <= pill_bottom,
+                    "{preset:?} snapshot content reaches y={y1} below resting pill {rect:?}"
+                );
+                assert!(rect.0 >= 0.0 && rect.0 + rect.2 <= SURF_W as f32 + 0.01);
+            }
+        }
+        crate::gfx::set_gscale(1.0);
+    }
+
+    #[test]
+    fn cross_bar_overlay_frames_morph_cleanly_in_both_directions() {
+        let _g = crate::gfx::lock_render();
+        let overlay_w = 1400.0f32;
+        use crate::appearance::{Appearance, ShellShape};
+        for gs in [1.0f32, 1.25] {
+            crate::gfx::set_gscale(gs);
+            for (from, to) in [
+                (Appearance::Floating, Appearance::Classic),
+                (Appearance::Bar, Appearance::Classic),
+                (Appearance::Classic, Appearance::Floating),
+                (Appearance::Classic, Appearance::Bar),
+            ] {
+                let (old_pm, old_nat, old_r, old_clock) = overlay_snapshot(from, overlay_w);
+                let (new_pm, new_nat, new_r, new_clock) = overlay_snapshot(to, overlay_w);
+                let old_bar = from.is_bar();
+                let new_bar = to.is_bar();
+                let old_rect = crate::overlay_rect(old_bar, old_nat, overlay_w);
+                let new_rect = crate::overlay_rect(new_bar, new_nat, overlay_w);
+                let old_fmix = if from.is_floating() { 1.0 } else { 0.0 };
+                let new_fmix = if to.is_floating() { 1.0 } else { 0.0 };
+                let old_shape = if old_bar {
+                    crate::bar_shell_shape(from, overlay_w, old_rect.3, old_fmix, old_clock)
+                } else {
+                    ShellShape::island(from, old_rect, old_r)
+                };
+                let new_shape = if new_bar {
+                    crate::bar_shell_shape(to, overlay_w, new_rect.3, new_fmix, new_clock)
+                } else {
+                    ShellShape::island(to, new_rect, new_r)
+                };
+                let old_fill = crate::appearance_fill(from, old_fmix);
+                let new_fill = crate::appearance_fill(to, new_fmix);
+                let overlay_h = crate::overlay_height(old_rect, new_rect, &old_pm, &new_pm, gs);
+                assert!(overlay_h >= old_rect.1 + old_rect.3 - 0.01);
+                assert!(overlay_h >= new_rect.1 + new_rect.3 - 0.01);
+                let ow_px = ((overlay_w * gs).ceil() as u32).max(1);
+                let oh_px = ((overlay_h * gs).ceil() as u32).max(1);
+                let mut old_canvas = Pixmap::new(ow_px, oh_px).unwrap();
+                let mut new_canvas = Pixmap::new(ow_px, oh_px).unwrap();
+                old_canvas.data_mut().fill(0);
+                new_canvas.data_mut().fill(0);
+                let img_paint = tiny_skia::PixmapPaint::default();
+                let old_x = crate::overlay_canvas_offset(old_bar, overlay_w, gs);
+                let new_x = crate::overlay_canvas_offset(new_bar, overlay_w, gs);
+                old_canvas.draw_pixmap(
+                    old_x,
+                    0,
+                    old_pm.as_ref(),
+                    &img_paint,
+                    tiny_skia::Transform::identity(),
+                    None,
+                );
+                new_canvas.draw_pixmap(
+                    new_x,
+                    0,
+                    new_pm.as_ref(),
+                    &img_paint,
+                    tiny_skia::Transform::identity(),
+                    None,
+                );
+                let old_bbox = alpha_bbox(&old_canvas).expect("old canvas content");
+                let new_bbox = alpha_bbox(&new_canvas).expect("new canvas content");
+                let bar_limit = ((crate::appearance::BAR_H + 2.0) * gs).ceil() as u32;
+                if old_bar {
+                    assert!(
+                        old_bbox.3 <= bar_limit,
+                        "{from:?} old snapshot paints below its strip: {old_bbox:?}"
+                    );
+                }
+                if new_bar {
+                    assert!(
+                        new_bbox.3 <= bar_limit,
+                        "{to:?} new snapshot paints below its strip: {new_bbox:?}"
+                    );
+                }
+                assert!(old_bbox.3 <= oh_px && new_bbox.3 <= oh_px);
+
+                for &q in &[0.0f32, 0.05, 0.10, 0.18, 0.25, 0.5, 0.75, 0.9, 1.0] {
+                    let mut frame = Pixmap::new(ow_px, oh_px).unwrap();
+                    frame.data_mut().fill(0);
+                    let mut mask = tiny_skia::Mask::new(ow_px, oh_px).unwrap();
+                    let used = crate::draw_overlay_frame(
+                        &mut frame,
+                        &mut mask,
+                        old_canvas.as_ref(),
+                        new_canvas.as_ref(),
+                        old_shape,
+                        new_shape,
+                        old_fill,
+                        new_fill,
+                        q,
+                    );
+                    assert_eq!(
+                        (mask.width(), mask.height()),
+                        (frame.width(), frame.height()),
+                        "{from:?}->{to:?} q={q}: mask dimensions must match the frame"
+                    );
+                    let expected_shell = crate::overlay_shape(old_shape, new_shape, q);
+                    assert_shell_close(&used, &expected_shell, &format!("{from:?}->{to:?} q={q}"));
+                    let path = expected_shell.path().expect("shell path");
+                    let mut expected_mask = tiny_skia::Mask::new(ow_px, oh_px).unwrap();
+                    expected_mask.fill_path(
+                        &path,
+                        tiny_skia::FillRule::Winding,
+                        true,
+                        crate::gfx::tf(),
+                    );
+                    assert_eq!(
+                        mask.data(),
+                        expected_mask.data(),
+                        "{from:?}->{to:?} q={q}: clip mask must match the drawn shell (same tab scale)"
+                    );
+                    let mut visible = 0usize;
+                    for (i, p) in frame.data().chunks_exact(4).enumerate() {
+                        if expected_mask.data()[i] == 0 {
+                            assert_eq!(
+                                p[3], 0,
+                                "{from:?}->{to:?} q={q}: alpha {} outside shell at pixel {i}",
+                                p[3]
+                            );
+                        } else if p[3] != 0 {
+                            visible += 1;
+                        }
+                    }
+                    assert!(visible > 0, "{from:?}->{to:?} q={q}: frame is empty");
+                    if q == 0.0 {
+                        assert_shell_close(&used, &old_shape, &format!("{from:?}->{to:?} q=0"));
+                    }
+                    if q == 1.0 {
+                        assert_shell_close(&used, &new_shape, &format!("{from:?}->{to:?} q=1"));
+                        let bbox = alpha_bbox(&frame).expect("final overlay frame");
+                        let bottom = used.bottom * gs;
+                        assert!(
+                            (bbox.3 as f32 - bottom).abs() <= 2.5,
+                            "{from:?}->{to:?}: final frame bottom {:?} != target shell bottom {bottom}",
+                            bbox
+                        );
+                    }
+                }
+            }
+        }
+        crate::gfx::set_gscale(1.0);
+    }
+
+    #[test]
+    fn overlay_handoff_renders_the_settled_target_appearance() {
+        let _g = crate::gfx::lock_render();
+        crate::gfx::set_gscale(1.0);
+        // Classic target: snap the real island like the overlay handoff does and verify the
+        // settled pill geometry and opaque surface with nothing below it.
+        {
+            let fx = Fx::new(crate::appearance::Appearance::Classic);
+            let cx = fx.ctx();
+            let mut isl = Island::new();
+            isl.set_state(St::Idle, &fx.now);
+            isl.snap_to_target(&cx);
+            let (ax, ay, aw, ah) = isl.rect();
+            assert!((aw - 140.0).abs() < 0.6, "classic width {aw}");
+            assert!((ah - 40.0).abs() < 0.6, "classic height {ah}");
+            assert!((ay - 5.0).abs() < 0.01);
+            let mut pm = Pixmap::new(SURF_W, SURF_H).unwrap();
+            pm.data_mut().fill(0);
+            let mut snap = isl.clone();
+            snap.set_surf_size(SURF_W as f32, SURF_H as f32);
+            snap.resize_mask(SURF_W, SURF_H);
+            let _ = snap.render(&mut pm, &cx);
+            assert_eq!(
+                px(&pm, (ax + aw / 2.0) as u32, (ay + ah / 2.0) as u32)[3],
+                255
+            );
+            let bbox = alpha_bbox(&pm).expect("classic content");
+            assert!(
+                bbox.3 <= (ay + ah + 2.0) as u32,
+                "classic handoff leaves content below the pill: {bbox:?}"
+            );
+        }
+        // Floating target: the settled target strip is confined to the bar rows and keeps the
+        // rounded side margins transparent; no Classic-geometry ghost below it.
+        {
+            let mut fx = Fx::new(crate::appearance::Appearance::Floating);
+            fx.cfg.appearance = crate::appearance::Appearance::Floating;
+            let cx = fx.ctx();
+            let mut isl = Island::new();
+            isl.set_state(St::Idle, &fx.now);
+            isl.set_surf_size(1400.0, crate::appearance::BAR_H);
+            isl.snap_to_target(&cx);
+            let mut pm = Pixmap::new(1400, crate::appearance::BAR_H as u32).unwrap();
+            pm.data_mut().fill(0);
+            let _ = isl.render_bar_strip(&mut pm, &cx);
+            assert_eq!(px(&pm, 2, 10)[3], 0, "floating side margin must be clear");
+            assert!(px(&pm, 700, 18)[3] > 0, "floating bar body missing");
+            let bbox = alpha_bbox(&pm).expect("floating bar content");
+            assert!(bbox.3 as f32 <= (crate::appearance::BAR_H + 2.0).ceil());
+        }
+        // The reverse target (Classic) and forward target (Floating) share the same endpoints
+        // as the overlay shapes; a settled target rect matches the last overlay frame.
+        let floating = crate::appearance::ShellShape::floating(
+            1400.0,
+            crate::appearance::BAR_H,
+            180.0,
+            1.0,
+        )
+        .unwrap();
+        let classic = crate::appearance::ShellShape::island(
+            crate::appearance::Appearance::Classic,
+            (630.0, 5.0, 140.0, 40.0),
+            20.0,
+        );
+        assert_shell_close(
+            &crate::overlay_shape(floating, classic, 1.0),
+            &classic,
+            "floating->classic final",
+        );
+        assert_shell_close(
+            &crate::overlay_shape(classic, floating, 1.0),
+            &floating,
+            "classic->floating final",
+        );
     }
 
     #[test]
@@ -11916,6 +12317,28 @@ mod tests {
             255
         );
         assert!(isl.preset_exit.done());
+    }
+
+    #[test]
+    fn notch_morph_grows_from_centre_to_full_bar() {
+        let _g = crate::gfx::lock_render();
+        crate::gfx::set_gscale(1.0);
+        let mut isl = Island::new();
+        isl.set_surf_size(800.0, 36.0);
+        let frame = |isl: &Island| {
+            let mut pm = Pixmap::new(800, 36).unwrap();
+            pm.data_mut().fill(255);
+            isl.draw_notch_morph(&mut pm, 36.0);
+            pm
+        };
+        isl.start_notch_morph(true);
+        let pm = frame(&isl);
+        assert_eq!(px(&pm, 400, 10)[3], 255);
+        assert_eq!(px(&pm, 20, 10)[3], 0);
+        for _ in 0..40 {
+            isl.step(1.0 / 60.0);
+        }
+        assert_eq!(px(&frame(&isl), 20, 10)[3], 255);
     }
 
     fn rect_cy(h: f32) -> u32 {

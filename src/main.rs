@@ -299,6 +299,8 @@ enum TimerEv {
     UpdatePoll(u64),
     /// the outgoing appearance finished retracting into the top edge: swap to the pending one
     PresetSwap(u64),
+    /// a cross-bar appearance switch's blank frame did not report a frame callback: swap anyway
+    CrossBarSwap(u64),
     /// the overlay appearance morph reached t=1 and the target layer is configured: finish it
     OverlayFinish(u64),
     /// apply a config change that arrived while the overlay morph was running
@@ -378,6 +380,206 @@ fn appearance_fill(preset: appearance::Appearance, fmix: f32) -> ([u8; 3], f32) 
     }
 }
 
+/// Lowest non-transparent row (1-based pixel index) in a premultiplied pixmap, or 0 if empty.
+fn alpha_bottom(pm: &tiny_skia::Pixmap) -> u32 {
+    let w = pm.width() as usize;
+    let h = pm.height() as usize;
+    let data = pm.data();
+    for y in (0..h).rev() {
+        let row = &data[y * w * 4..(y + 1) * w * 4];
+        if row.chunks_exact(4).any(|p| p[3] != 0) {
+            return (y + 1) as u32;
+        }
+    }
+    0
+}
+
+/// Place a snapshot's natural shell rect in the full-width overlay panel surface. Bar snapshots
+/// already span the surface; Classic/Notch snapshots live in a fixed `SURF_W` layer centered on
+/// the output.
+fn overlay_rect(
+    bar: bool,
+    nat: (f32, f32, f32, f32),
+    overlay_w: f32,
+) -> (f32, f32, f32, f32) {
+    if bar {
+        (0.0, 0.0, overlay_w, nat.3)
+    } else {
+        let xoff = (overlay_w - SURF_W as f32) * 0.5;
+        (nat.0 + xoff, nat.1, nat.2, nat.3)
+    }
+}
+
+/// Horizontal pixel offset of a fixed-width Classic/Notch snapshot centered in the overlay.
+fn overlay_canvas_offset(bar: bool, overlay_w: f32, gs: f32) -> i32 {
+    if bar {
+        0
+    } else {
+        ((overlay_w - SURF_W as f32) * 0.5 * gs).round() as i32
+    }
+}
+
+/// Height of the overlay panel surface: covers both shells and any snapshot content that hangs
+/// below them (update/timer bubbles, tray popups), capped to the Classic layer height.
+fn overlay_height(
+    old_rect: (f32, f32, f32, f32),
+    new_rect: (f32, f32, f32, f32),
+    old_pm: &tiny_skia::Pixmap,
+    new_pm: &tiny_skia::Pixmap,
+    gs: f32,
+) -> f32 {
+    let content_bottom =
+        (alpha_bottom(old_pm).max(alpha_bottom(new_pm)) as f32 / gs.max(0.01)).max(0.0);
+    (old_rect.1 + old_rect.3)
+        .max(new_rect.1 + new_rect.3)
+        .max(content_bottom)
+        .max(24.0)
+        .ceil()
+        .min(SURF_H as f32)
+        .max(1.0)
+}
+
+/// Bar silhouette for a snapshot at the given Flat/Floating blend (`fmix`).
+fn bar_shell_shape(
+    preset: appearance::Appearance,
+    surf_w: f32,
+    bar_h: f32,
+    fmix: f32,
+    clock_w: f32,
+) -> appearance::ShellShape {
+    if preset.is_floating() {
+        appearance::ShellShape::floating(surf_w, bar_h, clock_w, fmix)
+            .unwrap_or_else(|| appearance::ShellShape::flat(surf_w, bar_h))
+    } else {
+        appearance::ShellShape::flat(surf_w, bar_h)
+    }
+}
+
+/// Shell shape of the cross-preset overlay at raw progress `q` (0..1). The Floating Bar's
+/// center tab is scaled in only once the shell is essentially full width (expanding toward
+/// Floating) and scaled out immediately (shrinking away), so it never lingers as a small
+/// bottom notch / top seam on an intermediate pill.
+fn overlay_shape(
+    old: appearance::ShellShape,
+    new: appearance::ShellShape,
+    q: f32,
+) -> appearance::ShellShape {
+    let q = q.clamp(0.0, 1.0);
+    let t = motion::out_quint(q);
+    let mut shell = appearance::ShellShape::lerp(old, new, t);
+    if old.has_tab() != new.has_tab() {
+        let k = if new.has_tab() {
+            ((q - 0.75) / 0.25).clamp(0.0, 1.0)
+        } else {
+            (1.0 - (q / 0.02)).clamp(0.0, 1.0)
+        };
+        shell = shell.scale_tab(k);
+    }
+    shell
+}
+
+/// Raw-progress content opacities of the cross-preset overlay: the outgoing layout dissolves
+/// during the fast start of the OutQuint shell morph, then the incoming layout fades up while
+/// the shell settles.
+fn overlay_content_alpha(q: f32) -> (f32, f32) {
+    let q = q.clamp(0.0, 1.0);
+    (
+        (1.0 - (q / 0.20).clamp(0.0, 1.0)).clamp(0.0, 1.0),
+        ((q - 0.18) / 0.52).clamp(0.0, 1.0),
+    )
+}
+
+/// Pixel dimensions of a logical panel surface at the current output scale.
+fn panel_pixel_size(w: u32, h: u32, gs: f32) -> (u32, u32) {
+    (
+        ((w as f32 * gs).ceil() as u32).max(1),
+        ((h as f32 * gs).ceil() as u32).max(1),
+    )
+}
+
+/// Whether a compositor configure matches the overlay canvas. Stale configures from the
+/// previous hidden strip / dropdown size must not mark the overlay ready. `false` also covers
+/// zero-sized configures.
+fn overlay_configure_matches(w: u32, h: u32, target_px: (u32, u32), gs: f32) -> bool {
+    if w == 0 || h == 0 {
+        return false;
+    }
+    panel_pixel_size(w, h, gs) == target_px
+}
+
+/// Apply a panel configure to the tracked logical size. Returns `(changed, new_size,
+/// viewport_destination)`. The viewport destination is returned even when the logical size is
+/// unchanged: under fractional scaling Hyprland derives the layer geometry of a buffer-only
+/// commit from the viewport destination, so a stale destination after a hidden 1 px commit lets
+/// the compositor keep the old geometry and silently skip the configure for the next overlay.
+fn panel_size_apply(current: (f32, f32), w: f32, h: f32) -> (bool, (f32, f32), (i32, i32)) {
+    let changed = (w - current.0).abs() >= 0.01 || (h - current.1).abs() >= 0.01;
+    (
+        changed,
+        (w, h),
+        (w.round() as i32, h.round() as i32),
+    )
+}
+
+/// Draw one cross-preset overlay frame `q` into `pm` using `mask` as the shell clip. Shell path,
+/// fill interpolation and clip mask all derive from the same `overlay_shape`, so content can
+/// never leak outside the visible shell. Returns the shell shape used.
+fn draw_overlay_frame(
+    pm: &mut tiny_skia::Pixmap,
+    mask: &mut tiny_skia::Mask,
+    old: tiny_skia::PixmapRef<'_>,
+    new: tiny_skia::PixmapRef<'_>,
+    old_shape: appearance::ShellShape,
+    new_shape: appearance::ShellShape,
+    old_fill: ([u8; 3], f32),
+    new_fill: ([u8; 3], f32),
+    q: f32,
+) -> appearance::ShellShape {
+    let q = q.clamp(0.0, 1.0);
+    let t = motion::out_quint(q);
+    gfx::reset_content_scale();
+    gfx::reset_local_transform();
+    gfx::reset_scene_scale();
+    let shell = overlay_shape(old_shape, new_shape, q);
+    mask.clear();
+    if let Some(path) = shell.path() {
+        let fill = mix_color(old_fill.0, new_fill.0, t);
+        let alpha = old_fill.1 + (new_fill.1 - old_fill.1) * t;
+        let mut paint = tiny_skia::Paint::default();
+        paint.set_color(gfx::rgba(fill, alpha));
+        paint.anti_alias = true;
+        pm.fill_path(&path, &paint, tiny_skia::FillRule::Winding, gfx::tf(), None);
+        mask.fill_path(&path, tiny_skia::FillRule::Winding, true, gfx::tf());
+        let base = tiny_skia::PixmapPaint::default();
+        let (old_a, new_a) = overlay_content_alpha(q);
+        if old_a > 0.001 {
+            let mut p = base;
+            p.opacity = old_a;
+            pm.draw_pixmap(
+                0,
+                0,
+                old,
+                &p,
+                tiny_skia::Transform::identity(),
+                Some(mask),
+            );
+        }
+        if new_a > 0.001 {
+            let mut p = base;
+            p.opacity = new_a;
+            pm.draw_pixmap(
+                0,
+                0,
+                new,
+                &p,
+                tiny_skia::Transform::identity(),
+                Some(mask),
+            );
+        }
+    }
+    shell
+}
+
 struct App {
     prof: Prof,
     prev_dmg: Option<(f32, f32)>,
@@ -430,6 +632,12 @@ struct App {
     preset_overlay: Option<PresetOverlay>,
     /// True while `apply_config` is applying the target at the end of an overlay morph.
     preset_overlay_finishing: bool,
+    /// Cross-bar appearance change waiting for the transparent blank frame to be presented
+    /// before the layer geometry is swapped (keyed by `deferred_cross_gen`).
+    deferred_cross_bar: Option<(u64, config::Config)>,
+    deferred_cross_gen: u64,
+    /// The outstanding main-layer frame callback belongs to a blank frame, not a redraw.
+    blank_frame_pending: bool,
     /// The overlay reached t=1 and applied the target config; keep its final frame on the panel
     /// layer until the main surface has committed the target appearance.
     overlay_handoff: bool,
@@ -607,6 +815,7 @@ impl App {
         self.draw();
     }
 
+    #[allow(dead_code)]
     fn ctx_for<'a>(&'a self, cfg: &'a config::Config, pos_s: f64) -> Ctx<'a> {
         Ctx {
             fonts: &self.fonts,
@@ -647,6 +856,7 @@ impl App {
         }
     }
 
+    #[allow(dead_code)]
     fn bar_clock_width(&self, cfg: &config::Config) -> f32 {
         let clock = if cfg.clock_date {
             format!(
@@ -661,31 +871,17 @@ impl App {
         ui::width(&self.fonts, &ui::BAR_CLOCK, &clock)
     }
 
-    fn bar_shell(
-        &self,
-        preset: appearance::Appearance,
-        surf_w: f32,
-        bar_h: f32,
-        fmix: f32,
-        clock_w: f32,
-    ) -> appearance::ShellShape {
-        if preset.is_floating() {
-            appearance::ShellShape::floating(surf_w, bar_h, clock_w, fmix)
-                .unwrap_or_else(|| appearance::ShellShape::flat(surf_w, bar_h))
-        } else {
-            appearance::ShellShape::flat(surf_w, bar_h)
-        }
-    }
-
     /// Capture old/new appearance frames and start the cross-bar overlay morph on the panel
     /// layer. Returns false when there is nothing to morph (or the surface is too small).
     fn start_preset_overlay(&mut self, target_cfg: config::Config, target_state: St) -> bool {
         let from = self.cfg.appearance;
         let to = target_cfg.appearance;
-        if from == to {
+        if from == to || self.panel_w < 1.0 {
+            // Before the panel layer's first configure the full output width is unknown; fall
+            // back to the retract/reveal swap rather than sizing the overlay to a guessed width.
             return false;
         }
-        let overlay_w = self.panel_w.max(1.0);
+        let overlay_w = self.panel_w;
         let gs = gfx::gscale();
         let pos_s = self.est_pos_us() as f64 / 1e6;
         let old_cfg = self.cfg.clone();
@@ -708,28 +904,8 @@ impl App {
         };
         let old_bar = from.is_bar();
         let new_bar = to.is_bar();
-        let old_rect = if old_bar {
-            (0.0, 0.0, overlay_w, old_rect_nat.3)
-        } else {
-            let xoff = (overlay_w - SURF_W as f32) * 0.5;
-            (
-                old_rect_nat.0 + xoff,
-                old_rect_nat.1,
-                old_rect_nat.2,
-                old_rect_nat.3,
-            )
-        };
-        let new_rect = if new_bar {
-            (0.0, 0.0, overlay_w, target_rect.3)
-        } else {
-            let xoff = (overlay_w - SURF_W as f32) * 0.5;
-            (
-                target_rect.0 + xoff,
-                target_rect.1,
-                target_rect.2,
-                target_rect.3,
-            )
-        };
+        let old_rect = overlay_rect(old_bar, old_rect_nat, overlay_w);
+        let new_rect = overlay_rect(new_bar, target_rect, overlay_w);
         let old_clock = if self.cfg.bar_clock {
             self.bar_clock_width(&self.cfg)
         } else {
@@ -746,24 +922,17 @@ impl App {
             } else {
                 0.0
             };
-            self.bar_shell(from, overlay_w, old_rect.3, fmix, old_clock)
+            bar_shell_shape(from, overlay_w, old_rect.3, fmix, old_clock)
         } else {
             appearance::ShellShape::island(from, old_rect, old_r)
         };
         let new_shape = if new_bar {
             let fmix = if to.is_floating() { 1.0 } else { 0.0 };
-            self.bar_shell(to, overlay_w, new_rect.3, fmix, new_clock)
+            bar_shell_shape(to, overlay_w, new_rect.3, fmix, new_clock)
         } else {
             appearance::ShellShape::island(to, new_rect, target_r)
         };
-        let old_bottom = old_rect.1 + old_rect.3;
-        let new_bottom = new_rect.1 + new_rect.3;
-        let overlay_h = old_bottom
-            .max(new_bottom)
-            .max(24.0)
-            .ceil()
-            .min(SURF_H as f32)
-            .max(1.0);
+        let overlay_h = overlay_height(old_rect, new_rect, &old_pm, &target_pm, gs);
         let ow_px = ((overlay_w * gs).ceil() as u32).max(1);
         let oh_px = ((overlay_h * gs).ceil() as u32).max(1);
         let Some(mut old_canvas) = tiny_skia::Pixmap::new(ow_px, oh_px) else {
@@ -774,16 +943,8 @@ impl App {
         };
         old_canvas.data_mut().fill(0);
         new_canvas.data_mut().fill(0);
-        let old_x = if old_bar {
-            0
-        } else {
-            ((overlay_w - SURF_W as f32) * 0.5 * gs).round() as i32
-        };
-        let new_x = if new_bar {
-            0
-        } else {
-            ((overlay_w - SURF_W as f32) * 0.5 * gs).round() as i32
-        };
+        let old_x = overlay_canvas_offset(old_bar, overlay_w, gs);
+        let new_x = overlay_canvas_offset(new_bar, overlay_w, gs);
         let img_paint = tiny_skia::PixmapPaint::default();
         old_canvas.draw_pixmap(
             old_x,
@@ -857,14 +1018,18 @@ impl App {
             .as_ref()
             .map(|p| (p.width(), p.height()))
             .unwrap_or((0, 0));
-        if let Some(ov) = self.preset_overlay.as_mut() {
-            if dims.0 > 0 && dims.1 > 0 {
-                if let Some(m) = tiny_skia::Mask::new(dims.0, dims.1) {
-                    ov.mask = m;
-                }
-            }
-            ov.ready = true;
+        let Some(ov) = self.preset_overlay.as_mut() else {
+            return;
+        };
+        // Ignore a late configure from the panel's hidden 1 px strip (or any previous height):
+        // only the configure answering this overlay's set_size may start the transition.
+        if dims.0 != ov.old.width() || dims.1 != ov.old.height() {
+            return;
         }
+        if let Some(m) = tiny_skia::Mask::new(dims.0, dims.1) {
+            ov.mask = m;
+        }
+        ov.ready = true;
         self.frame_pending = false;
         self.dirty = true;
         if self.configured {
@@ -900,6 +1065,8 @@ impl App {
                 canvas.fill(0);
                 let surf = self.layer.wl_surface().clone();
                 let _ = buffer.attach_to(&surf);
+                // no damage = compositor keeps the old texture
+                surf.damage_buffer(0, 0, bw, bh);
                 if let Ok(region) = Region::new(&self.compositor) {
                     self.layer
                         .wl_surface()
@@ -927,68 +1094,20 @@ impl App {
             ov.elapsed = (ov.elapsed + dt).min(0.4);
         }
         let q = (ov.elapsed / 0.4).clamp(0.0, 1.0);
-        let t = motion::out_quint(q);
         let done = ov.elapsed >= 0.4;
         if let Some(ppm) = self.panel_pixmap.as_mut() {
             ppm.data_mut().fill(0);
-            gfx::reset_content_scale();
-            gfx::reset_local_transform();
-            gfx::reset_scene_scale();
-            let mut shell = appearance::ShellShape::lerp(ov.old_shape, ov.new_shape, t);
-            let old_tab = ov.old_shape.has_tab();
-            let new_tab = ov.new_shape.has_tab();
-            if old_tab != new_tab {
-                // Let the center tab appear only once the shell is at full width (expanding to
-                // Floating), and disappear right after the first frame (shrinking away), so it
-                // never lingers as a small bottom notch or top seam on an intermediate pill.
-                let k = if new_tab {
-                    ((q - 0.75) / 0.25).clamp(0.0, 1.0)
-                } else {
-                    (1.0 - (q / 0.02)).clamp(0.0, 1.0)
-                };
-                shell = shell.scale_tab(k);
-            }
-            if let Some(path) = shell.path() {
-                let fill = mix_color(ov.old_fill.0, ov.new_fill.0, t);
-                let alpha = ov.old_fill.1 + (ov.new_fill.1 - ov.old_fill.1) * t;
-                let mut paint = tiny_skia::Paint::default();
-                paint.set_color(gfx::rgba(fill, alpha));
-                paint.anti_alias = true;
-                ppm.fill_path(&path, &paint, tiny_skia::FillRule::Winding, gfx::tf(), None);
-                ov.mask.clear();
-                ov.mask
-                    .fill_path(&path, tiny_skia::FillRule::Winding, true, gfx::tf());
-                let base = tiny_skia::PixmapPaint::default();
-                // Sequential content fades in raw time: the old content leaves first, the new
-                // content enters only once the OutQuint shell is essentially at its target size
-                // (q=0.72 -> shape t=0.998), so layouts never overlap or clip at the morph edge.
-                let old_a = (1.0 - ((q - 0.25) / 0.45).clamp(0.0, 1.0)).clamp(0.0, 1.0);
-                let new_a = ((q - 0.72) / 0.28).clamp(0.0, 1.0);
-                if old_a > 0.001 {
-                    let mut p = base;
-                    p.opacity = old_a;
-                    ppm.draw_pixmap(
-                        0,
-                        0,
-                        ov.old.as_ref(),
-                        &p,
-                        tiny_skia::Transform::identity(),
-                        Some(&ov.mask),
-                    );
-                }
-                if new_a > 0.001 {
-                    let mut p = base;
-                    p.opacity = new_a;
-                    ppm.draw_pixmap(
-                        0,
-                        0,
-                        ov.new.as_ref(),
-                        &p,
-                        tiny_skia::Transform::identity(),
-                        Some(&ov.mask),
-                    );
-                }
-            }
+            draw_overlay_frame(
+                ppm,
+                &mut ov.mask,
+                ov.old.as_ref(),
+                ov.new.as_ref(),
+                ov.old_shape,
+                ov.new_shape,
+                ov.old_fill,
+                ov.new_fill,
+                q,
+            );
         }
         self.preset_overlay = Some(ov);
         self.commit_overlay_panel();
@@ -1066,6 +1185,7 @@ impl App {
                     canvas.fill(0);
                     let surf = self.panel_layer.wl_surface().clone();
                     let _ = buffer.attach_to(&surf);
+                    surf.damage_buffer(0, 0, pw, ph);
                 }
             }
         }
@@ -1079,7 +1199,8 @@ impl App {
         self.panel_layer.set_size(0, 1);
         self.panel_layer.commit();
         self.panel_configured = false;
-        self.panel_h = 1.0;
+        // Do not force panel_h here: let the hidden-strip configure update both the tracked size
+        // and the viewport destination in lockstep (see panel_size_apply).
         self.panel_pixmap = None;
         self.panel_pool = None;
         self.panel_blank = false;
@@ -1401,14 +1522,16 @@ impl App {
         if w <= 0.0 || h <= 0.0 {
             return;
         }
-        if (w - self.panel_w).abs() < 0.01 && (h - self.panel_h).abs() < 0.01 {
+        let (changed, size, dest) = panel_size_apply((self.panel_w, self.panel_h), w, h);
+        // Always refresh the destination, even for a same-size configure: see panel_size_apply.
+        if let Some(vp) = &self.panel_viewport {
+            vp.set_destination(dest.0, dest.1);
+        }
+        if !changed {
             return;
         }
-        self.panel_w = w;
-        self.panel_h = h;
-        if let Some(vp) = &self.panel_viewport {
-            vp.set_destination(w.round() as i32, h.round() as i32);
-        }
+        self.panel_w = size.0;
+        self.panel_h = size.1;
         if self.cfg.appearance.is_bar()
             || self.panel_pixmap.is_some()
             || self.preset_overlay.is_some()
@@ -1437,6 +1560,43 @@ impl App {
         self.dirty = true;
     }
 
+    /// Paint the main layer surface fully transparent and commit once, before its geometry is
+    /// reconfigured. The compositor keeps showing the last committed buffer stretched into the
+    /// new layer geometry until the first new frame arrives, so a Classic buffer stretched over
+    /// the bar strip (or a bar buffer stretched over the full SURF_W panel) was a visible flash
+    /// on a cross-bar switch.
+    fn blank_main_surface(&mut self) {
+        let bw = self.pixmap.width() as i32;
+        let bh = self.pixmap.height() as i32;
+        if bw > 0 && bh > 0 {
+            if let Ok((buffer, canvas)) =
+                self.pool
+                    .create_buffer(bw, bh, bw * 4, wl_shm::Format::Argb8888)
+            {
+                canvas.fill(0);
+                let surf = self.layer.wl_surface().clone();
+                let _ = buffer.attach_to(&surf);
+                // no damage = compositor keeps the old texture
+                surf.damage_buffer(0, 0, bw, bh);
+                if let Ok(region) = Region::new(&self.compositor) {
+                    self.layer
+                        .wl_surface()
+                        .set_input_region(Some(region.wl_region()));
+                }
+                // frame request is surface state: must precede the commit
+                surf.frame(&self.qh, surf.clone());
+                self.layer.commit();
+            }
+        }
+        self.prev_dmg = None;
+        // Wait for this transparent frame to be presented before any geometry change: swapping
+        // the layer while the old look is still the last presented buffer makes the compositor
+        // stretch that old buffer into the new geometry (the cyan boxes flash).
+        self.frame_panel = false;
+        self.frame_pending = true;
+        self.blank_frame_pending = true;
+    }
+
     /// Leave Top Bar mode: make the panel surface fully transparent, shrink it back to its
     /// hidden 1 px strip, and release its panel-sized pixmap/pool.
     fn hide_panel_surface(&mut self) {
@@ -1454,6 +1614,7 @@ impl App {
                         canvas.fill(0);
                         let surf = self.panel_layer.wl_surface().clone();
                         let _ = buffer.attach_to(&surf);
+                        surf.damage_buffer(0, 0, sw, sh);
                     }
                 }
             }
@@ -1558,25 +1719,41 @@ impl App {
     fn apply_config_with(&mut self, c: config::Config) {
         let appearance_changed = self.cfg.appearance != c.appearance;
         let crosses_bar = self.cfg.appearance.is_bar() != c.appearance.is_bar();
-        // A Classic/Notch <-> Top Bar change first retracts the outgoing appearance into the top
-        // edge on the current surface; the actual swap runs from `TimerEv::PresetSwap`. While
-        // pending, repeated config applies either keep the target or cancel it (reverted / moved
-        // back to the current side), and the retract is aborted in the latter case.
+        // A change between the bar presets and Classic/Notch/Curved Notch retracts the old look,
+        // swaps the geometry, then unfolds the new one.
         if self.preset_swap_pending && !self.preset_swapping {
             if self.preset_overlay.is_some() {
+                // A cross-bar morph is already on screen: finish it, then apply the newest
+                // config instead of restarting halfway through the transition.
                 self.config_reapply_pending = true;
                 return;
             }
+            // still retracting toward the other side: let it finish, the swap reads the
+            // newest config
             if crosses_bar {
                 return;
             }
+            self.dirty = true;
             self.preset_swap_pending = false;
             self.preset_swap_gen += 1;
             self.island.cancel_preset_exit();
         }
+        // A config apply that arrived while a cross-bar switch was waiting for its blank frame:
+        // keep waiting with the newest target, or drop the wait when it reverted to this side.
+        if self.deferred_cross_bar.is_some() && !self.preset_swapping {
+            if crosses_bar {
+                self.deferred_cross_bar = Some((self.deferred_cross_gen, c));
+                return;
+            }
+            self.deferred_cross_bar = None;
+            self.deferred_cross_gen += 1;
+            self.blank_frame_pending = false;
+            self.frame_pending = false;
+        }
         if appearance_changed && crosses_bar && self.configured && !self.preset_swapping {
-            // Use the overlay morph when neither side has a Top Bar dropdown open (a dropdown
-            // lives on the panel surface, which the overlay repurposes for the transition).
+            // Morph the old shell into the new one on the full-width panel overlay whenever
+            // neither side has a Top Bar dropdown open (a dropdown lives on the panel surface,
+            // which the overlay repurposes for the transition).
             let old_bar_panel =
                 self.cfg.appearance.is_bar() && crate::island::bar_panel_state(self.island.state);
             let target_state = if self.cfg.appearance.is_bar()
@@ -1597,18 +1774,16 @@ impl App {
                     return;
                 }
             }
+            // Fallback when the overlay cannot start (e.g. panel width not configured yet):
+            // retract the outgoing look first; TimerEv::PresetSwap then swaps the geometry.
             self.preset_swap_pending = true;
             self.preset_swap_gen += 1;
-            let gen = self.preset_swap_gen;
+            let g = self.preset_swap_gen;
             self.island.start_preset_exit();
-            // Check after the retract duration; `PresetSwap` retries if the tween frame has not
-            // landed yet (see the handler: the old surface must be fully blank before the
-            // geometry swap or the compositor stretches its last buffer into the new layer).
-            self.schedule(
-                (crate::island::PRESET_EXIT * 1000.0) as u64,
-                TimerEv::PresetSwap(gen),
-            );
+            self.last_frame = None;
             self.redraw();
+            let ms = (island::PRESET_EXIT * 1000.0).ceil() as u64;
+            self.schedule(ms, TimerEv::PresetSwap(g));
             return;
         }
         let bar_height_changed = (self.cfg.bar_height - c.bar_height).abs() > 0.01;
@@ -1618,18 +1793,21 @@ impl App {
         self.cfg = c.clone();
         let now_bar = c.appearance.is_bar();
         // Drive the appearance transition: Classic / Notch / Curved Notch share one layer
-        // geometry and morph their shell in place; a switch into or out of the Top Bar swaps the
-        // surface geometry and plays the reveal on the incoming surface instead.
+        // geometry and morph their shell in place; a switch between the Top Bar presets and
+        // Classic/Notch swaps the surface geometry and snaps the shell (no transition animation).
         if !self.configured {
             self.island.set_appearance_look(c.appearance, false);
         } else if appearance_changed {
             if was_bar == now_bar {
                 self.island.set_appearance_look(c.appearance, true);
-            } else if self.preset_overlay_finishing {
-                self.island.set_appearance_look(c.appearance, false);
             } else {
                 self.island.set_appearance_look(c.appearance, false);
-                self.island.start_preset_reveal();
+                self.snap_island_on_draw = true;
+                // unfold the incoming look from the top edge; not after the overlay morph,
+                // which already ends on the finished look (unfolding again flashed it)
+                if !self.preset_overlay_finishing {
+                    self.island.start_preset_reveal();
+                }
             }
         }
         if appearance_changed || bar_height_changed {
@@ -1669,6 +1847,11 @@ impl App {
                     // Layer geometry: fixed centred buffer for Classic/Notch; full-width
                     // adjustable strip for the Top Bar. Height changes while in Bar also
                     // reconfigure the bar surface and move the panel surface's top margin.
+                    if was_bar != now_bar && !self.preset_swapping {
+                        // A cross-bar switch must never show the old look stretched into the new
+                        // layer geometry: detach the last buffer with a transparent commit first.
+                        self.blank_main_surface();
+                    }
                     configure_layer(&self.layer, c.appearance, c.bar_height);
                     self.layer.commit();
                     if (now_bar || was_bar) && !self.preset_overlay_finishing {
@@ -3523,6 +3706,17 @@ impl App {
             TimerEv::ReapplyConfig => {
                 self.apply_config();
             }
+            TimerEv::CrossBarSwap(g) => {
+                if g == self.deferred_cross_gen {
+                    if let Some((_, cfg)) = self.deferred_cross_bar.take() {
+                        self.blank_frame_pending = false;
+                        self.frame_pending = false;
+                        self.preset_swapping = true;
+                        self.apply_config_with(cfg);
+                        self.preset_swapping = false;
+                    }
+                }
+            }
             TimerEv::PresetSwap(g) => {
                 if g == self.preset_swap_gen && self.preset_swap_pending {
                     if !self.island.preset_exit_done() {
@@ -3538,11 +3732,12 @@ impl App {
                     self.preset_swap_pending = false;
                     let target = config::get();
                     if target.appearance.is_bar() != self.cfg.appearance.is_bar() {
-                        // Still crossing the bar boundary: apply the swap now (this starts the
-                        // incoming reveal on the new surface).
-                        self.preset_swapping = true;
-                        self.apply_config();
-                        self.preset_swapping = false;
+                        // Swap only once a blank frame has been presented.
+                        self.deferred_cross_gen += 1;
+                        let d = self.deferred_cross_gen;
+                        self.deferred_cross_bar = Some((d, target));
+                        self.blank_main_surface();
+                        self.schedule(80, TimerEv::CrossBarSwap(d));
                     } else {
                         self.island.cancel_preset_exit();
                         self.apply_config();
@@ -6376,6 +6571,16 @@ impl CompositorHandler for App {
         // a release came first and the morphs froze mid-flight.
         self.frame_pending = false;
         self.got_callback = true;
+        if self.blank_frame_pending {
+            self.blank_frame_pending = false;
+            if let Some((_, cfg)) = self.deferred_cross_bar.take() {
+                self.preset_swapping = true;
+                self.apply_config_with(cfg);
+                self.preset_swapping = false;
+            }
+            self.pump_frame();
+            return;
+        }
         self.pump_frame();
     }
     fn surface_enter(
@@ -6419,6 +6624,16 @@ impl LayerShellHandler for App {
     ) {
         let (w, h) = cfg.new_size;
         if layer == &self.panel_layer {
+            if let Some(ov) = self.preset_overlay.as_ref() {
+                // The panel layer may still deliver a configure from its previous hidden-strip /
+                // dropdown size after the overlay requested its canvas size. Do not mark the
+                // overlay ready or replace its allocation until the configure matches the
+                // canvas we asked for.
+                let target = (ov.old.width(), ov.old.height());
+                if !overlay_configure_matches(w, h, target, gfx::gscale()) {
+                    return;
+                }
+            }
             self.panel_configured = true;
             if w > 0 && h > 0 {
                 self.set_panel_surface_size(w as f32, h as f32);
@@ -7187,6 +7402,9 @@ fn main() {
         preset_swap_gen: 0,
         preset_overlay: None,
         preset_overlay_finishing: false,
+        deferred_cross_bar: None,
+        deferred_cross_gen: 0,
+        blank_frame_pending: false,
         overlay_handoff: false,
         config_reapply_pending: false,
         snap_island_on_draw: false,
@@ -7210,7 +7428,7 @@ fn main() {
         panel_viewport,
         _panel_frac: panel_frac,
         panel_configured: false,
-        panel_w: SURF_W as f32,
+        panel_w: 0.0,
         panel_h: 1.0,
         panel_pixmap: None,
         panel_pool: None,
@@ -7607,6 +7825,132 @@ mod frame_tests {
             super::App::combo_for_key(Keysym::Return, &m),
             Some("SUPER + RETURN".to_string())
         );
+    }
+
+    #[test]
+    fn overlay_height_covers_snapshot_content_below_the_island() {
+        let mut tall = tiny_skia::Pixmap::new(40, 100).unwrap();
+        tall.data_mut().fill(0);
+        // A bubble/tray popup painted well below the resting pill on the snapshot.
+        let i = (78 * 40 * 4) as usize;
+        tall.data_mut()[i..i + 4].copy_from_slice(&[10, 20, 30, 255]);
+        let mut empty = tiny_skia::Pixmap::new(40, 20).unwrap();
+        empty.data_mut().fill(0);
+        let h = super::overlay_height(
+            (0.0, 5.0, 140.0, 40.0),
+            (600.0, 0.0, 140.0, 36.0),
+            &tall,
+            &empty,
+            1.0,
+        );
+        assert_eq!(h, 79.0, "overlay height must include snapshot content below both shells");
+        assert_eq!(super::alpha_bottom(&empty), 0);
+        let tiny = tiny_skia::Pixmap::new(4, 4).unwrap();
+        assert_eq!(
+            super::overlay_height(
+                (0.0, 0.0, 10.0, 5.0),
+                (0.0, 0.0, 10.0, 6.0),
+                &tiny,
+                &empty,
+                1.0
+            ),
+            24.0,
+            "overlay height keeps its minimum for empty tiny surfaces"
+        );
+        // Fractional scale: pixel-row content is converted back to logical rows.
+        let h = super::overlay_height(
+            (0.0, 5.0, 140.0, 25.0),
+            (0.0, 0.0, 140.0, 20.0),
+            &tall,
+            &empty,
+            2.0,
+        );
+        assert_eq!(h, 40.0, "79 px at 2x is 39.5 logical rows, rounded up");
+    }
+
+    #[test]
+    fn overlay_shell_interpolates_geometry_and_tab_scale() {
+        use crate::appearance::{Appearance, ShellShape};
+        let floating = ShellShape::floating(1400.0, 36.0, 180.0, 1.0).unwrap();
+        let classic = ShellShape::island(Appearance::Classic, (630.0, 5.0, 140.0, 40.0), 20.0);
+        let classic_w = classic.right - classic.left;
+        let mut prev_w = floating.right - floating.left;
+        for step in 1..=20 {
+            let q = step as f32 / 20.0;
+            let s = super::overlay_shape(floating, classic, q);
+            let w = s.right - s.left;
+            assert!(w <= prev_w + 0.01, "q={q}: shrinking width must not grow");
+            assert!(w >= classic_w - 0.01, "q={q}: narrowed past the target pill");
+            assert!((s.center - classic.center).abs() < 0.01);
+            prev_w = w;
+        }
+        // Shrinking away, the tab is gone right after the first frame.
+        assert!(super::overlay_shape(floating, classic, 0.0).has_tab());
+        assert!(!super::overlay_shape(floating, classic, 0.02).has_tab());
+
+        let mut prev_w = classic.right - classic.left;
+        for step in 1..=20 {
+            let q = step as f32 / 20.0;
+            let s = super::overlay_shape(classic, floating, q);
+            let w = s.right - s.left;
+            assert!(w >= prev_w - 0.01, "q={q}: growing width must not shrink");
+            assert!((s.center - floating.center).abs() < 0.01);
+            if q < 0.75 {
+                assert!(!s.has_tab(), "q={q}: floating tab appeared before full width");
+            }
+            prev_w = w;
+        }
+        assert!(super::overlay_shape(classic, floating, 1.0).has_tab());
+        assert_eq!(super::overlay_shape(classic, floating, 0.0).left, classic.left);
+        assert_eq!(super::overlay_shape(classic, floating, 1.0).right, floating.right);
+    }
+
+    #[test]
+    fn overlay_content_alpha_dissolves_old_before_revealing_new() {
+        assert_eq!(super::overlay_content_alpha(0.0), (1.0, 0.0));
+        let (old, new) = super::overlay_content_alpha(0.20);
+        assert_eq!(old, 0.0, "outgoing content is gone by the end of the fast shell start");
+        assert!(new > 0.0 && new < 0.1, "incoming content only just starts at q=0.20: {new}");
+        let (old, new) = super::overlay_content_alpha(0.70);
+        assert_eq!(old, 0.0);
+        assert_eq!(new, 1.0, "incoming content is fully opaque once the shell settles");
+        assert_eq!(super::overlay_content_alpha(1.0), (0.0, 1.0));
+        let mut prev_old = 1.0;
+        let mut prev_new = 0.0;
+        for step in 0..=100 {
+            let q = step as f32 / 100.0;
+            let (old, new) = super::overlay_content_alpha(q);
+            assert!(old <= prev_old + 1e-6, "old alpha must be monotonic at q={q}");
+            assert!(new >= prev_new - 1e-6, "new alpha must be monotonic at q={q}");
+            assert!(old + new <= 1.36, "old and new must not overlap in full: q={q}");
+            prev_old = old;
+            prev_new = new;
+        }
+    }
+
+    #[test]
+    fn panel_configure_lifecycle_never_keeps_a_stale_viewport_destination() {
+        // Hidden 1 px configure after a tall overlay: the size changed and the destination moves.
+        let (changed, size, dest) = super::panel_size_apply((1536.0, 45.0), 1536.0, 1.0);
+        assert!(changed);
+        assert_eq!(size, (1536.0, 1.0));
+        assert_eq!(dest, (1536, 1));
+        // Same-size configure (e.g. the tracked height was already forced to 1): no realloc is
+        // needed, but the destination must still be corrected so the next overlay size request
+        // differs from the geometry Hyprland derives from a buffer-only commit.
+        let (changed, size, dest) = super::panel_size_apply((1536.0, 1.0), 1536.0, 1.0);
+        assert!(!changed);
+        assert_eq!(size, (1536.0, 1.0));
+        assert_eq!(dest, (1536, 1));
+        // A matching 45 px overlay configure at 1.25 scale maps to the 57 px overlay canvas;
+        // stale 1 px / previous-size configures must be rejected.
+        assert_eq!(super::panel_pixel_size(1536, 45, 1.25), (1920, 57));
+        assert!(super::overlay_configure_matches(1536, 45, (1920, 57), 1.25));
+        assert!(!super::overlay_configure_matches(1536, 1, (1920, 57), 1.25));
+        assert!(!super::overlay_configure_matches(1536, 44, (1920, 57), 1.25));
+        assert!(!super::overlay_configure_matches(0, 45, (1920, 57), 1.25));
+        assert!(!super::overlay_configure_matches(1536, 45, (1920, 57), 1.0));
+        assert!(super::overlay_configure_matches(1400, 45, (1400, 45), 1.0));
     }
 
     #[test]
