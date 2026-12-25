@@ -247,7 +247,11 @@ impl App {
                 hypr::set_persistent_workspaces(Some(want));
                 self.ws_rules = Some(want);
             }
-        } else if self.ws_rules.take().is_some() {
+        } else {
+            // Always clear (not only when this process previously enabled them): a stale
+            // persistent rule from an earlier run would otherwise keep the extra workspaces
+            // alive, and the Classic/Notch workspace popup would still show them.
+            self.ws_rules = None;
             hypr::set_persistent_workspaces(None);
         }
         // tray
