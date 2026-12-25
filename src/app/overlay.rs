@@ -1,4 +1,5 @@
 use crate::*;
+use super::surfaces::panel_pixel_size;
 
 /// Cross-bar appearance morph rendered on the panel layer while both the old and new surfaces
 /// swap geometry underneath. `t` runs 0..1 over the standard 400 ms OutQuint appearance morph;

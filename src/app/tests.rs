@@ -1,5 +1,6 @@
 use crate::*;
 use super::overlay::*;
+use super::surfaces::*;
 
 mod frame_tests {
     use super::{copy_swizzled, frame_ready};
