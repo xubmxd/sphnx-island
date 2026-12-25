@@ -49,7 +49,7 @@ const BADGE_TEXT: TextStyle = TextStyle {
     tracking: 0.0,
 };
 
-fn floating_bg(th: &Theme) -> [u8; 3] {
+pub(crate) fn floating_bg(th: &Theme) -> [u8; 3] {
     if th.pywal_enabled() {
         th.c[0]
     } else {
@@ -57,7 +57,7 @@ fn floating_bg(th: &Theme) -> [u8; 3] {
     }
 }
 
-fn floating_accent(th: &Theme) -> [u8; 3] {
+pub(crate) fn floating_accent(th: &Theme) -> [u8; 3] {
     if th.pywal_enabled() {
         th.c[5]
     } else {
@@ -65,7 +65,7 @@ fn floating_accent(th: &Theme) -> [u8; 3] {
     }
 }
 
-fn floating_white(th: &Theme) -> [u8; 3] {
+pub(crate) fn floating_white(th: &Theme) -> [u8; 3] {
     if th.pywal_enabled() {
         th.c[15]
     } else {
@@ -940,8 +940,10 @@ pub fn draw_bar(
     // curved center-tab seams, painted last so no module covers it.
     if let Some(s) = shape.as_ref().filter(|_| chrome) {
         let border = mix_col(floating_accent(th), floating_white(th), 0.42);
-        let mut paint = Paint::default();
-        paint.anti_alias = true;
+        let mut paint = Paint {
+            anti_alias: true,
+            ..Paint::default()
+        };
         paint.set_color(rgba(border, 0.16 * fmix));
         let glow = Stroke {
             width: 3.2,

@@ -2388,39 +2388,60 @@ impl Island {
         // the content and retracts back up into the bar on close. The shell stays opaque on
         // close while the content dissolves and settles toward the bar edge with it.
         let presence = presence.clamp(0.0, 1.0);
+        let floating = self.bar_floating() > 0.5;
         let bg_a = if closing { 1.0 } else { presence };
         let reveal_h = ah * presence;
-        if presence > 0.002 && reveal_h > 0.5 {
-            let flush_left = self.bar_panel_left_flush();
-            let flush_right = self.bar_panel_right_flush();
-            let shape = if flush_left {
-                crate::appearance::bar_popup_path_left_flush(ax, ay, aw, reveal_h, r)
-            } else if flush_right {
-                crate::appearance::bar_popup_path_right_flush(ax, ay, aw, reveal_h, r)
+        if presence > 0.002 && (floating || reveal_h > 0.5) {
+            let dy = if floating { -8.0 * (1.0 - presence) } else { 0.0 };
+            let (shape, bx0, bx1, by0, by1) = if floating {
+                let shape = rrect_path(ax, ay + dy, aw, ah, r);
+                let pad = 4.0;
+                (
+                    shape,
+                    ax - pad,
+                    ax + aw + pad,
+                    ay + dy - pad,
+                    ay + dy + ah + pad,
+                )
             } else {
-                crate::appearance::bar_popup_path(ax, ay, aw, reveal_h, r)
-            };
-            let flare = crate::appearance::bar_shoulder(aw, ah).0;
-            let (bx0, bx1) = if flush_left {
-                (ax, ax + aw + flare)
-            } else if flush_right {
-                (ax - flare, ax + aw)
-            } else {
-                (ax - flare, ax + aw + flare)
+                let flush_left = self.bar_panel_left_flush();
+                let flush_right = self.bar_panel_right_flush();
+                let shape = if flush_left {
+                    crate::appearance::bar_popup_path_left_flush(ax, ay, aw, reveal_h, r)
+                } else if flush_right {
+                    crate::appearance::bar_popup_path_right_flush(ax, ay, aw, reveal_h, r)
+                } else {
+                    crate::appearance::bar_popup_path(ax, ay, aw, reveal_h, r)
+                };
+                let flare = crate::appearance::bar_shoulder(aw, ah).0;
+                let (bx0, bx1) = if flush_left {
+                    (ax, ax + aw + flare)
+                } else if flush_right {
+                    (ax - flare, ax + aw)
+                } else {
+                    (ax - flare, ax + aw + flare)
+                };
+                (shape, bx0, bx1, ay, ay + ah)
             };
             if let Some(p) = &shape {
                 let mut paint = Paint::default();
-                paint.set_color(rgba(NOTCH_BG, bg_a));
+                let fill = if floating {
+                    crate::bar_ui::floating_bg(cx.theme)
+                } else {
+                    NOTCH_BG
+                };
+                let alpha = if floating { presence } else { bg_a };
+                paint.set_color(rgba(fill, alpha));
                 paint.anti_alias = true;
                 pm.fill_path(p, &paint, FillRule::Winding, tf(), None);
             }
             let out_first = z_rank(self.prev_state) < z_rank(self.state);
-            let phits = self.draw_content_pair(pm, cx, ax, ay, aw, ah, out_first);
+            let phits = self.draw_content_pair(pm, cx, ax, ay + dy, aw, ah, out_first);
             hits.extend(phits);
             // While the shell is still unfolding or retracting, dissolve the content into the
             // panel colour along the moving bottom edge so the clip mask never guillotines a
             // row of glyphs at full opacity.
-            if reveal_h < ah - 0.5 {
+            if !floating && reveal_h < ah - 0.5 {
                 let feather = 20.0_f32.min(reveal_h * 0.45);
                 if feather > 0.5 {
                     draw_edge_feather(pm, ax, ay + reveal_h - feather, aw, feather);
@@ -2431,8 +2452,31 @@ impl Island {
                 self.mask.fill_path(p, FillRule::Winding, true, tf());
             }
             let gs = gscale();
-            apply_mask_rect(pm, &self.mask, bx0 * gs, ay * gs, bx1 * gs, (ay + ah) * gs);
-            clear_outside_rect(pm, bx0 * gs, ay * gs, bx1 * gs, (ay + ah) * gs);
+            apply_mask_rect(pm, &self.mask, bx0 * gs, by0 * gs, bx1 * gs, by1 * gs);
+            clear_outside_rect(pm, bx0 * gs, by0 * gs, bx1 * gs, by1 * gs);
+            if floating {
+                if let Some(p) = &shape {
+                    let border = mix_rgb(
+                        crate::bar_ui::floating_accent(cx.theme),
+                        crate::bar_ui::floating_white(cx.theme),
+                        0.42,
+                    );
+                    let mut paint = Paint::default();
+                    paint.anti_alias = true;
+                    paint.set_color(rgba(border, 0.16 * presence));
+                    let glow = Stroke {
+                        width: 3.2,
+                        ..Stroke::default()
+                    };
+                    pm.stroke_path(p, &paint, &glow, tf(), None);
+                    paint.set_color(rgba(border, 0.72 * presence));
+                    let line = Stroke {
+                        width: 1.4,
+                        ..Stroke::default()
+                    };
+                    pm.stroke_path(p, &paint, &line, tf(), None);
+                }
+            }
         }
 
         // Tray tooltip/menu: draw with `cy` shifted so their screen coordinates map into this
