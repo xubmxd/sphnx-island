@@ -1,4 +1,5 @@
 use crate::*;
+use super::overlay::*;
 
 impl CompositorHandler for App {
     fn scale_factor_changed(
