@@ -37,7 +37,14 @@ pub(crate) fn configure_layer(layer: &LayerSurface, preset: appearance::Appearan
     // (`Appearance::top_offset`), so Classic/Notch/Curved Notch share one layer geometry and a
     // preset switch never reconfigures or moves the layer surface.
     layer.set_margin(0, 0, 0, 0);
-    layer.set_exclusive_zone(preset.exclusive_zone());
+    // The Top Bar's exclusive zone must follow the configured height; keeping the default
+    // BAR_H made taller bars overlap the window gap by the extra height.
+    let zone = if preset.is_bar() {
+        bar_h.clamp(28.0, 56.0).ceil() as i32
+    } else {
+        preset.exclusive_zone()
+    };
+    layer.set_exclusive_zone(zone);
 }
 
 impl App {
