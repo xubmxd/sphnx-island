@@ -185,6 +185,8 @@ pub const BAR_H: f32 = 36.0;
 /// Gap between the top bar's bottom edge and an open dropdown panel: 0 so Top Bar popups are
 /// attached to the bar as a notch-style tab (square top corners, rounded bottom corners).
 pub const BAR_GAP: f32 = 0.0;
+/// Vertical gap between the Floating Bar capsule and a detached dropdown card.
+pub const FLOAT_POPUP_GAP: f32 = 6.0;
 /// Bottom-corner radius of an attached notch-style dropdown panel in the top bar layout.
 pub const BAR_PANEL_RADIUS: f32 = 20.0;
 /// Opaque near-black panel colour. Classic and both Notch presets share this exact black so the
