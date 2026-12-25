@@ -88,6 +88,9 @@ impl App {
         }
         let bar_height_changed = (self.cfg.bar_height - c.bar_height).abs() > 0.01;
         let was_bar = self.cfg.appearance.is_bar();
+        // The height only drives the Top Bar's layer geometry. Changing it while Classic /
+        // Notch / Curved Notch is active must not reconfigure that layer.
+        let bar_height_changed = bar_height_changed && (was_bar || c.appearance.is_bar());
         let saver_changed = self.cfg.power_saver != c.power_saver;
         let bubble_before = self.cfg.update_bubble;
         self.cfg = c.clone();
