@@ -783,7 +783,11 @@ impl Island {
     /// Bottom edge (logical y) of the current panel's *target* size in Bar mode: the Top Bar
     /// surface grows to fit this when a panel opens, before the 400 ms morph starts.
     pub fn bar_panel_target_bottom(&self) -> f32 {
-        crate::appearance::BAR_GAP + self.h.to
+        let mut bottom = crate::appearance::BAR_GAP + self.h.to;
+        if self.bar_mode && self.bar_floating() > 0.5 {
+            bottom += crate::appearance::FLOAT_POPUP_GAP + 4.0;
+        }
+        bottom
     }
 
     pub fn set_bar_controls_source(&mut self, brightness: bool) {
@@ -2015,7 +2019,23 @@ impl Island {
     pub fn bar_panel_rect_for(&self, surf_w: f32) -> (f32, f32, f32, f32) {
         let w = self.w.value().max(0.0);
         let (x, y) = if self.bar_mode {
-            if self.bar_panel_left_flush() {
+            let floating = self.bar_floating() > 0.5;
+            if floating {
+                let bar_h = self.surf_h;
+                let m = crate::appearance::floating_margin(bar_h);
+                let max_x = (surf_w - w - m).max(m);
+                let x = if self.bar_panel_left_flush() {
+                    m
+                } else if self.bar_panel_right_flush() {
+                    max_x
+                } else {
+                    match self.bar_panel_anchor {
+                        Some(_) => (self.bar_anchor_x.value() - w / 2.0).clamp(m, max_x),
+                        None => (surf_w - w) / 2.0,
+                    }
+                };
+                (x, crate::appearance::BAR_GAP + crate::appearance::FLOAT_POPUP_GAP)
+            } else if self.bar_panel_left_flush() {
                 // Start menu: completely flush against the left screen edge.
                 (0.0, crate::appearance::BAR_GAP)
             } else if self.bar_panel_right_flush() {
