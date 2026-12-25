@@ -143,12 +143,15 @@ fn draw_calendar(
     let ch = 287.0;
     let cy0 = card_y + (card_h - ch) / 2.0;
     let notch = cx.cfg.appearance.is_notch();
+    let floating = cx.cfg.appearance.is_floating();
     let surface = if notch {
         appearance::card_bg(cx.cfg.appearance, th.c[0])
     } else {
         th.c[0]
     };
-    fill_rrect(pm, x, cy0, CAL_W, ch, 24.0, rgba(surface, a));
+    if !floating {
+        fill_rrect(pm, x, cy0, CAL_W, ch, 24.0, rgba(surface, a));
+    }
     if notch {
         // cards sit on the black notch panel: a hairline keeps their edges readable
         stroke_rrect(
@@ -484,12 +487,15 @@ fn draw_left(
     let th = cx.theme;
     let cal = cx.cal;
     let a = p.a;
+    let floating = cx.cfg.appearance.is_floating();
     let surface = if cx.cfg.appearance.is_notch() {
         appearance::card_bg(cx.cfg.appearance, th.c[0])
     } else {
         lighter(th.c[0])
     };
-    fill_rrect(pm, x, y, CARD_W, h, 24.0, rgba(surface, a));
+    if !floating {
+        fill_rrect(pm, x, y, CARD_W, h, 24.0, rgba(surface, a));
+    }
     stroke_rrect(
         pm,
         x + 0.5,
@@ -597,12 +603,15 @@ fn draw_note(
     if a <= 0.001 {
         return;
     }
+    let floating = cx.cfg.appearance.is_floating();
     let surface = if cx.cfg.appearance.is_notch() {
         appearance::card_bg(cx.cfg.appearance, th.c[0])
     } else {
         lighter(th.c[0])
     };
-    fill_rrect(pm, x, y, CARD_W, h, 24.0, rgba(surface, a));
+    if !floating {
+        fill_rrect(pm, x, y, CARD_W, h, 24.0, rgba(surface, a));
+    }
     stroke_rrect(
         pm,
         x + 0.5,
