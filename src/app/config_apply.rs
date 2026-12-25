@@ -237,9 +237,11 @@ impl App {
             self.lyrics_changed(ch);
         }
         self.sync_lyrics_flag();
-        // persistent workspaces: keep 1..N alive in Hyprland while the toggle is on, and clear
-        // the rules we added when it is turned off or the count changes.
-        if c.bar_ws_persistent {
+        // persistent workspaces belong to the Top Bar presets only: keep 1..N alive in Hyprland
+        // while the toggle and a bar appearance are active, and clear the rules we added when
+        // it is turned off, the count changes, or Classic/Notch/Curved Notch is selected.
+        let keep_ws = c.bar_ws_persistent && c.appearance.is_bar();
+        if keep_ws {
             let want = c.bar_ws_count.clamp(1, 10);
             if self.ws_rules != Some(want) {
                 hypr::set_persistent_workspaces(Some(want));
