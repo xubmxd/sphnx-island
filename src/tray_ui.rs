@@ -194,6 +194,7 @@ pub fn draw_popups(pm: &mut Pixmap, cx: &Ctx, p: &TrayParams, hits: &mut Vec<Hit
     if n == 0 {
         return out;
     }
+    let floating = cx.cfg.appearance.is_floating();
     let by = p.cy - BUBBLE / 2.0;
     let gap = if p.bar_attached { 2.0 } else { 6.0 };
 
@@ -228,27 +229,49 @@ pub fn draw_popups(pm: &mut Pixmap, cx: &Ctx, p: &TrayParams, hits: &mut Vec<Hit
                 let room = ((p.surf_w - w) / 2.0).max(0.0);
                 let margin = (8.0 + fx).min(room).max(0.0);
                 bx = bx.clamp(margin, (p.surf_w - w - margin).max(margin));
+            } else if floating {
+                let margin = crate::appearance::floating_margin(cx.cfg.bar_height);
+                bx = bx.clamp(margin, (p.surf_w - w - margin).max(margin));
             }
             let ty = by + BUBBLE + gap;
             let a = p.tip_a.clamp(0.0, 1.0);
-            let bg = crate::appearance::surface_bg(cx.cfg.appearance, th.c[0]);
+            let bg = if floating {
+                crate::bar_ui::floating_bg(th)
+            } else {
+                crate::appearance::surface_bg(cx.cfg.appearance, th.c[0])
+            };
             let tr = if p.bar_attached { 10.0 } else { 8.0 };
             if let Some(path) = popup_path(bx, ty, w, h, tr, p.bar_attached) {
                 let mut paint = Paint::default();
                 paint.set_color(rgba(bg, a));
                 paint.anti_alias = true;
                 pm.fill_path(&path, &paint, FillRule::Winding, tf(), None);
+                if floating {
+                    let border = crate::bar_ui::mix_col(
+                        crate::bar_ui::floating_accent(th),
+                        crate::bar_ui::floating_white(th),
+                        0.42,
+                    );
+                    paint.set_color(rgba(border, 0.72 * a));
+                    let line = Stroke {
+                        width: 1.4,
+                        ..Stroke::default()
+                    };
+                    pm.stroke_path(&path, &paint, &line, tf(), None);
+                }
             }
-            popup_stroke(
-                pm,
-                bx + 0.5,
-                ty + if p.bar_attached { 0.0 } else { 0.5 },
-                w - 1.0,
-                h - 1.0,
-                tr,
-                p.bar_attached,
-                rgba([255, 255, 255], 0.12 * a),
-            );
+            if !floating {
+                popup_stroke(
+                    pm,
+                    bx + 0.5,
+                    ty + if p.bar_attached { 0.0 } else { 0.5 },
+                    w - 1.0,
+                    h - 1.0,
+                    tr,
+                    p.bar_attached,
+                    rgba([255, 255, 255], 0.12 * a),
+                );
+            }
             let mut y = ty + 6.0;
             if !title.is_empty() {
                 let t = ui::elide_to(cx.fonts, &TIP_TITLE, &title, w - 20.0);
@@ -335,6 +358,8 @@ fn draw_menu(
         let fx = crate::appearance::bar_shoulder(MENU_W, col_h + 16.0).0;
         let room = ((p.surf_w - MENU_W) / 2.0).max(0.0);
         (8.0 + fx).min(room).max(0.0)
+    } else if cx.cfg.appearance.is_floating() {
+        crate::appearance::floating_margin(cx.cfg.bar_height)
     } else {
         8.0
     };
@@ -345,24 +370,44 @@ fn draw_menu(
 
     // entrance / exit: fade + settle from 0.95, origin top (180 ms OutQuint)
     set_local_transform(0.95 + 0.05 * t, mx + MENU_W / 2.0, my, 0.0);
-    let bg = crate::appearance::surface_bg(cx.cfg.appearance, th.c[0]);
+    let floating = cx.cfg.appearance.is_floating();
+    let bg = if floating {
+        crate::bar_ui::floating_bg(th)
+    } else {
+        crate::appearance::surface_bg(cx.cfg.appearance, th.c[0])
+    };
     let mr = 12.0;
     if let Some(path) = popup_path(mx, my, MENU_W, h, mr, p.bar_attached) {
         let mut paint = Paint::default();
         paint.set_color(rgba(bg, t));
         paint.anti_alias = true;
         pm.fill_path(&path, &paint, FillRule::Winding, tf(), None);
+        if floating {
+            let border = crate::bar_ui::mix_col(
+                crate::bar_ui::floating_accent(th),
+                crate::bar_ui::floating_white(th),
+                0.42,
+            );
+            paint.set_color(rgba(border, 0.72 * t));
+            let line = Stroke {
+                width: 1.4,
+                ..Stroke::default()
+            };
+            pm.stroke_path(&path, &paint, &line, tf(), None);
+        }
     }
-    popup_stroke(
-        pm,
-        mx + 0.5,
-        my + if p.bar_attached { 0.0 } else { 0.5 },
-        MENU_W - 1.0,
-        h - 1.0,
-        mr,
-        p.bar_attached,
-        rgba([255, 255, 255], 0.12 * t),
-    );
+    if !floating {
+        popup_stroke(
+            pm,
+            mx + 0.5,
+            my + if p.bar_attached { 0.0 } else { 0.5 },
+            MENU_W - 1.0,
+            h - 1.0,
+            mr,
+            p.bar_attached,
+            rgba([255, 255, 255], 0.12 * t),
+        );
+    }
 
     if rows.is_empty() {
         let msg = if cx.tray.menu_loading {

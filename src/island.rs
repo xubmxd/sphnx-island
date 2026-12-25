@@ -2488,17 +2488,22 @@ impl Island {
         {
             let p = tray_ui::TrayParams {
                 right: self.tray_right,
-                cy: -18.0,
+                cy: -18.0
+                    + if floating {
+                        crate::appearance::FLOAT_POPUP_GAP
+                    } else {
+                        0.0
+                    },
                 appear: &[],
                 tip_a: self.tray_tip.value(),
                 tip_idx: self.tray_tip_idx,
                 menu_a: self.tray_menu_a.value(),
                 menu_idx: self.tray_menu_idx,
                 surf_w,
-                bar_attached: true,
+                bar_attached: !floating,
             };
             let out = tray_ui::draw_popups(pm, cx, &p, &mut hits);
-            self.tray_popup_bottom = out.bottom;
+            self.tray_popup_bottom = out.bottom + if floating { 4.0 } else { 0.0 };
             self.tray_menu_rect = out.menu;
         }
         // Leaving the Top Bar with a panel/popup open: retract them upward with the bar.
