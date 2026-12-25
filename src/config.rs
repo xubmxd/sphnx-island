@@ -1028,6 +1028,34 @@ pub fn choice_cycle(c: &mut Config, id: u8) {
     }
 }
 
+/// Move a `RowKind::Choice` setting to its previous option.
+pub fn choice_cycle_prev(c: &mut Config, id: u8) {
+    match id {
+        C_APPEARANCE => c.appearance = c.appearance.prev(),
+        C_NOTIF_TIMEOUT => {
+            let cur = TIMEOUT_CHOICES
+                .iter()
+                .position(|v| *v == c.notification_timeout_ms)
+                .unwrap_or(0);
+            c.notification_timeout_ms =
+                TIMEOUT_CHOICES[(cur + TIMEOUT_CHOICES.len() - 1) % TIMEOUT_CHOICES.len()];
+        }
+        C_BAR_HEIGHT => {
+            let cur = BAR_HEIGHT_CHOICES
+                .iter()
+                .position(|v| (*v - c.bar_height).abs() < 0.01)
+                .unwrap_or(0);
+            c.bar_height =
+                BAR_HEIGHT_CHOICES[(cur + BAR_HEIGHT_CHOICES.len() - 1) % BAR_HEIGHT_CHOICES.len()];
+        }
+        C_BAR_WS_COUNT => {
+            let cur = c.bar_ws_count.clamp(1, 10);
+            c.bar_ws_count = if cur <= 1 { 10 } else { cur - 1 };
+        }
+        _ => {}
+    }
+}
+
 pub fn text_set(c: &mut Config, id: u8, v: String) {
     let v = v.trim().to_string();
     if v.is_empty() && id != X_TRAY_HIDDEN {

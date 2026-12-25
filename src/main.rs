@@ -4486,6 +4486,13 @@ impl App {
                 self.cfg_mtime = config::mtime();
                 self.apply_config();
             }
+            Some(Act::SetChoicePrev(id)) => {
+                let mut c = config::get();
+                config::choice_cycle_prev(&mut c, id);
+                config::save(&c);
+                self.cfg_mtime = config::mtime();
+                self.apply_config();
+            }
             Some(Act::SetText(id)) => {
                 self.dash.set_edit = Some(id);
                 self.dash.set_buf = config::text_get(&self.cfg, id);
@@ -4761,9 +4768,13 @@ impl App {
         let now = self.now;
         match cmd.trim() {
             "appearance" | "getAppearance" => return self.cfg.appearance.slug().into(),
-            "nextAppearance" | "cycleAppearance" => {
+            "nextAppearance" | "cycleAppearance" | "cycleAppearanceForward" => {
                 let next = self.cfg.appearance.next();
                 return self.set_appearance_ipc(next);
+            }
+            "prevAppearance" | "previousAppearance" | "cycleAppearanceBack" => {
+                let prev = self.cfg.appearance.prev();
+                return self.set_appearance_ipc(prev);
             }
             other if other.starts_with("setAppearance") => {
                 let arg = other.strip_prefix("setAppearance").unwrap_or("").trim();

@@ -1824,7 +1824,10 @@ impl Island {
                 }
             }
             crate::config::RowKind::Choice => {
-                let hov = cx.hover == Some(Act::SetChoice(row.id));
+                let hov = matches!(
+                    cx.hover,
+                    Some(Act::SetChoice(id) | Act::SetChoicePrev(id)) if id == row.id
+                );
                 let bg = if hov { 0.09 } else { 0.05 };
                 fill_rrect(pm, px, y, pw, h, 12.0, rgba([255, 255, 255], bg * a));
                 let ty = if hint.is_empty() {
@@ -1858,7 +1861,7 @@ impl Island {
                 }
                 let val = crate::config::choice_get(cx.cfg, row.id);
                 let vw = text_width(&cx.fonts.bold, 12.0, &val);
-                let bw = vw + 28.0;
+                let bw = vw + 46.0;
                 let bx = px + pw - 16.0 - bw;
                 let by = y + (h - 24.0) / 2.0;
                 fill_rrect(pm, bx, by, bw, 24.0, 12.0, rgba([255, 255, 255], 0.08 * a));
@@ -1872,9 +1875,17 @@ impl Island {
                     1.0,
                     rgba([255, 255, 255], 0.12 * a),
                 );
-                Self::bold(pm, cx, 12.0, bx + 10.0, by + 12.0, th.c[15], a, &val);
+                chevron(pm, bx + 9.0, by + 12.0, 3.0, true, rgba(th.c[8], a));
+                Self::bold(pm, cx, 12.0, bx + 23.0, by + 12.0, th.c[15], a, &val);
                 chevron(pm, bx + bw - 9.0, by + 12.0, 3.0, false, rgba(th.c[8], a));
                 if hb > hy {
+                    hits.push(Hit {
+                        x: bx,
+                        y: hy,
+                        w: 22.0,
+                        h: hb - hy,
+                        act: Act::SetChoicePrev(row.id),
+                    });
                     hits.push(Hit {
                         x: px,
                         y: hy,

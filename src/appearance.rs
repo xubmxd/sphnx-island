@@ -98,6 +98,10 @@ impl Appearance {
         Self::ALL[(self.index() + 1) % Self::ALL.len()]
     }
 
+    pub fn prev(self) -> Self {
+        Self::ALL[(self.index() + Self::ALL.len() - 1) % Self::ALL.len()]
+    }
+
     /// The notch presets and the top bar attach to the very top edge with zero layer margin.
     pub fn top_attached(self) -> bool {
         self.is_notch() || self.is_bar()

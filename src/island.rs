@@ -161,6 +161,7 @@ pub enum Act {
     SetCat(u8),
     SetToggle(u8),
     SetChoice(u8),
+    SetChoicePrev(u8),
     SetText(u8),
     SetAction(u8),
     SetAudioDevice(u8, u16),
