@@ -64,6 +64,11 @@ impl Theme {
         t
     }
 
+    /// Whether the pywal palette is currently enabled.
+    pub fn pywal_enabled(&self) -> bool {
+        self.pywal
+    }
+
     /// Switch between pywal and the Tide palette. Returns true when the colours changed.
     pub fn set_pywal(&mut self, on: bool) -> bool {
         if self.pywal == on {

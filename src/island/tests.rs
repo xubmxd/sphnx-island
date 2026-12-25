@@ -1706,7 +1706,8 @@ fn overlay_handoff_renders_the_settled_target_appearance() {
 fn floating_bar_draws_rounded_sides_clock_tab_and_outline() {
     let _g = crate::gfx::lock_render();
     crate::gfx::set_gscale(1.0);
-    let fx = Fx::new(crate::appearance::Appearance::Floating);
+    let mut fx = Fx::new(crate::appearance::Appearance::Floating);
+    fx.theme.set_pywal(false);
     let w = 1400.0f32;
     let mut isl = Island::new();
     isl.set_surf_size(w, crate::appearance::BAR_H);

@@ -35,7 +35,6 @@ pub struct BarLayout {
 
 const PAD_X: f32 = 10.0;
 const FLOATING_BG: [u8; 3] = [8, 10, 15];
-const FLOATING_BG_ALPHA: f32 = 0.86;
 const FLOATING_BLUE: [u8; 3] = [92, 142, 214];
 const FLOATING_WHITE: [u8; 3] = [248, 250, 255];
 const FLOATING_SUN: [u8; 3] = [184, 168, 240];
@@ -50,8 +49,36 @@ const BADGE_TEXT: TextStyle = TextStyle {
     tracking: 0.0,
 };
 
-fn floating_accent(_th: &Theme) -> [u8; 3] {
-    FLOATING_BLUE
+fn floating_bg(th: &Theme) -> [u8; 3] {
+    if th.pywal_enabled() {
+        th.c[0]
+    } else {
+        FLOATING_BG
+    }
+}
+
+fn floating_accent(th: &Theme) -> [u8; 3] {
+    if th.pywal_enabled() {
+        th.c[5]
+    } else {
+        FLOATING_BLUE
+    }
+}
+
+fn floating_white(th: &Theme) -> [u8; 3] {
+    if th.pywal_enabled() {
+        th.c[15]
+    } else {
+        FLOATING_WHITE
+    }
+}
+
+fn floating_sun(th: &Theme) -> [u8; 3] {
+    if th.pywal_enabled() {
+        th.c[3]
+    } else {
+        FLOATING_SUN
+    }
 }
 
 fn module_bg(
@@ -89,9 +116,9 @@ fn mix_col(a: [u8; 3], b: [u8; 3], t: f32) -> [u8; 3] {
 fn fg(active: bool, th: &Theme, mix: f32) -> [u8; 3] {
     let plain = if active { th.c[5] } else { th.c[15] };
     let floating = if active {
-        FLOATING_WHITE
+        floating_white(th)
     } else {
-        mix_col(th.c[15], [255, 255, 255], 0.65)
+        mix_col(th.c[15], floating_white(th), 0.65)
     };
     mix_col(plain, floating, mix)
 }
@@ -254,9 +281,8 @@ pub fn draw_bar(
     if chrome {
         if let Some(s) = &shape {
             let mut paint = Paint::default();
-            let fill = mix_col(NOTCH_BG, FLOATING_BG, fmix);
-            let alpha = 1.0 + (FLOATING_BG_ALPHA - 1.0) * fmix;
-            paint.set_color(rgba(fill, alpha));
+            let fill = mix_col(NOTCH_BG, floating_bg(th), fmix);
+            paint.set_color(rgba(fill, 1.0));
             paint.anti_alias = true;
             pm.fill_path(&s.fill, &paint, FillRule::Winding, tf(), None);
         } else {
@@ -446,9 +472,9 @@ pub fn draw_bar(
         let float_sun = if !enabled {
             th.c[8]
         } else if active {
-            FLOATING_WHITE
+            floating_white(th)
         } else {
-            FLOATING_SUN
+            floating_sun(th)
         };
         let sun_col = mix_col(plain_sun, float_sun, fmix);
         crate::island::draw_sun(pm, rx + 6.0 + 10.0, cy, bv, rgba(sun_col, 1.0));
@@ -516,9 +542,9 @@ pub fn draw_bar(
         let hovered = cx.hover == Some(Act::BarUpdates);
         module_bg(pm, rx, w, cy, active, hovered, th, fmix);
         let float_updates = if active {
-            FLOATING_WHITE
+            floating_white(th)
         } else {
-            mix_col(th.c[15], [255, 255, 255], 0.65)
+            mix_col(th.c[15], floating_white(th), 0.65)
         };
         let col = mix_col(if active { th.c[5] } else { th.c[3] }, float_updates, fmix);
         up_arrow(pm, rx + 6.0 + 6.0, cy, rgba(col, 1.0));
@@ -643,16 +669,16 @@ pub fn draw_bar(
             let hovered = cx.hover == Some(Act::BarWorkspace(*id));
             let plain_dim = if hovered { th.c[15] } else { th.c[8] };
             let float_dim = if hovered {
-                FLOATING_WHITE
+                floating_white(th)
             } else {
                 mix_col(
-                    mix_col(th.c[15], [255, 255, 255], 0.65),
-                    [255, 255, 255],
+                    mix_col(th.c[15], floating_white(th), 0.65),
+                    floating_white(th),
                     0.35,
                 )
             };
             let dim = mix_col(plain_dim, float_dim, fmix);
-            let active_col = mix_col(th.c[0], FLOATING_WHITE, fmix);
+            let active_col = mix_col(th.c[0], floating_white(th), fmix);
             let col = if active {
                 if prev.is_some() && t < 0.999 {
                     mix_col(dim, active_col, t)
@@ -845,7 +871,7 @@ pub fn draw_bar(
             true,
             1.0,
             mix_col(th.c[5], floating_accent(th), fmix),
-            mix_col(th.c[8], mix_col(th.c[15], [255, 255, 255], 0.65), fmix),
+            mix_col(th.c[8], mix_col(th.c[15], floating_white(th), 0.65), fmix),
             16.0,
         );
         hits.push(Hit {
@@ -913,7 +939,7 @@ pub fn draw_bar(
     // Floating Bar outline: soft glow + crisp light-periwinkle rim around the silhouette and its
     // curved center-tab seams, painted last so no module covers it.
     if let Some(s) = shape.as_ref().filter(|_| chrome) {
-        let border = mix_col(floating_accent(th), [255, 255, 255], 0.42);
+        let border = mix_col(floating_accent(th), floating_white(th), 0.42);
         let mut paint = Paint::default();
         paint.anti_alias = true;
         paint.set_color(rgba(border, 0.16 * fmix));
