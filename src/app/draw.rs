@@ -402,6 +402,7 @@ impl App {
         // Input regions: the bar strip captures clicks on the bar (the Floating Bar trims the
         // transparent side margins, following the Bar <-> Floating morph); the panel surface
         // only captures its visible panel card and tray menu.
+        let floating = self.island.bar_floating() > 0.5;
         if let Ok(region) = Region::new(&self.compositor) {
             let bar_h = self.cfg.bar_height;
             let margin = (appearance::floating_margin(bar_h) * self.island.bar_floating()).floor();
@@ -418,8 +419,19 @@ impl App {
         if let Ok(region) = Region::new(&self.compositor) {
             if self.island.bar_panel_visible() {
                 let (x, y, w, h) = self.island.bar_panel_rect_for(self.panel_w);
-                let flank = appearance::bar_shoulder(w, h).0;
-                if self.island.bar_panel_left_flush() {
+                let flank = if floating {
+                    0.0
+                } else {
+                    appearance::bar_shoulder(w, h).0
+                };
+                if floating {
+                    region.add(
+                        x.floor() as i32,
+                        y.floor() as i32,
+                        w.ceil() as i32 + 1,
+                        h.ceil() as i32 + 1,
+                    );
+                } else if self.island.bar_panel_left_flush() {
                     region.add(
                         0,
                         y.floor() as i32,
@@ -444,7 +456,11 @@ impl App {
                 }
             }
             if let Some((x, y, w, h)) = self.island.tray_menu_rect {
-                let flank = appearance::bar_shoulder(w, h).0;
+                let flank = if floating {
+                    0.0
+                } else {
+                    appearance::bar_shoulder(w, h).0
+                };
                 region.add(
                     (x - flank).floor() as i32,
                     y.floor() as i32,
@@ -502,13 +518,17 @@ impl App {
                         let sw_log = self.panel_w;
                         let (mut x0, mut x1) = if self.island.bar_panel_visible() {
                             let (rx, _, rw, rh) = self.island.bar_panel_rect_for(self.panel_w);
-                            let flank = appearance::bar_shoulder(rw, rh).0;
-                            if self.island.bar_panel_left_flush() {
-                                (0.0, rx + rw + flank)
-                            } else if self.island.bar_panel_right_flush() {
-                                ((rx - flank).max(0.0), sw_log)
+                            if floating {
+                                (rx - 4.0, rx + rw + 4.0)
                             } else {
-                                (rx - flank, rx + rw + flank)
+                                let flank = appearance::bar_shoulder(rw, rh).0;
+                                if self.island.bar_panel_left_flush() {
+                                    (0.0, rx + rw + flank)
+                                } else if self.island.bar_panel_right_flush() {
+                                    ((rx - flank).max(0.0), sw_log)
+                                } else {
+                                    (rx - flank, rx + rw + flank)
+                                }
                             }
                         } else {
                             (sw_log / 2.0, sw_log / 2.0)
