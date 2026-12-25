@@ -3073,6 +3073,74 @@ fn notch_morph_grows_from_centre_to_full_bar() {
     assert_eq!(px(&frame(&isl), 20, 10)[3], 255);
 }
 
+#[test]
+fn floating_bar_popups_are_detached_and_clamped() {
+    let _g = crate::gfx::lock_render();
+    crate::gfx::set_gscale(1.0);
+    let fx = Fx::new(crate::appearance::Appearance::Floating);
+    let surf_w = 1400.0f32;
+    let bar_h = 40.0f32;
+    let m = crate::appearance::floating_margin(bar_h);
+    let gap = crate::appearance::BAR_GAP + crate::appearance::FLOAT_POPUP_GAP;
+    let make = |state: St, fx: &Fx| {
+        let mut isl = Island::new();
+        isl.set_surf_size(surf_w, bar_h);
+        isl.set_appearance_look(crate::appearance::Appearance::Floating, false);
+        isl.set_state(state, &fx.now);
+        let cx = fx.ctx();
+        isl.retarget(&cx);
+        for _ in 0..30 {
+            isl.step(1.0 / 60.0);
+        }
+        isl
+    };
+
+    let start = make(St::AppLauncher, &fx);
+    let (x, y, _, _) = start.bar_panel_rect_for(surf_w);
+    assert!((x - m).abs() < 0.6, "start menu left edge: {x} vs {m}");
+    assert!((y - gap).abs() < 0.6, "start menu y: {y} vs {gap}");
+
+    let settings = make(St::Settings, &fx);
+    let (x, y, w, _) = settings.bar_panel_rect_for(surf_w);
+    assert!(
+        ((x + w) - (surf_w - m)).abs() < 0.6,
+        "settings right edge: {} vs {}",
+        x + w,
+        surf_w - m
+    );
+    assert!((y - gap).abs() < 0.6);
+
+    for state in [
+        St::Dashboard,
+        St::Settings,
+        St::AppLauncher,
+        St::OmniCalendar,
+        St::MusicExpanded,
+        St::Updates,
+        St::TimerSetup,
+        St::BarVolume,
+        St::BarBattery,
+        St::BarNotifs,
+    ] {
+        let isl = make(state, &fx);
+        let (x, y, w, h) = isl.bar_panel_rect_for(surf_w);
+        assert!((y - gap).abs() < 0.6, "{state:?} y: {y} vs {gap}");
+        assert!(x >= m - 0.6, "{state:?} crosses left limit: {x} < {m}");
+        assert!(
+            x + w <= surf_w - m + 0.6,
+            "{state:?} crosses right limit: {} > {}",
+            x + w,
+            surf_w - m
+        );
+        assert!(
+            isl.bar_panel_target_bottom() >= y + h - 0.6,
+            "{state:?} target bottom {} < panel bottom {}",
+            isl.bar_panel_target_bottom(),
+            y + h
+        );
+    }
+}
+
 fn rect_cy(h: f32) -> u32 {
     (h / 2.0) as u32
 }
